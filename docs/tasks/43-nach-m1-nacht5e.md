@@ -31,3 +31,12 @@ Nur Testdateien.
 3. **42A L1 (beide Prüfer):** Kommentar von `TestSwapWords` (im Volllauf prüft nur der Schritt 386 die volle Matrix); ein kleiner Test, dass `raceEnabled` zum Build passt (etwa über `debug.ReadBuildInfo`, wie in 39A `raceBuild`), in `internal/ceremony`; Kommentar „0x01“ berichtigen.
 
 Zwei Prüfer.
+
+## Nacharbeit 43B2
+
+Ausgangspunkt 2857eb7 (`docs/tasks/patches/43b-2857eb7.patch` auf a2a7087). Ergebnis: genau ein Commit auf a2a7087 mit 43B insgesamt. Quelle: `scratchpad/rev43b/notes.md`.
+
+1. **N1 (niedrig):** `makeSocket` entfernt nach jedem Fehler außer `bind` den Pfad, auch wenn `socket` oder `setsockopt` scheitern (EMFILE), und damit einen Eintrag, der vorher dort lag. Abhilfe (vom Prüfer geprüft): vor dem `t.Chdir` `os.Lstat(path)`; nur entfernen, wenn vorher nichts dort lag; Doc-Satz angleichen. Ein Test mit vorhandenem Eintrag und scheiterndem `socket` (etwa über den Haken `socketListen` oder ein enges `RLIMIT_NOFILE` in einem Kindprozess), der den alten Fehler zeigt.
+2. Hinweise nach Wahl: `TestCheckRelease` mit relativem TMPDIR (`release27b_test.go`, nur wenn billig).
+
+Läufe wie in Paket 43B. Commit-Zeile zusätzlich `Task: docs/tasks/43-nach-m1-nacht5e.md (Nacharbeit 43B2)`.
