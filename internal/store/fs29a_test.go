@@ -59,9 +59,17 @@ func (r *mult8Reader29a) Read(p []byte) (int, error) {
 // TestReadAtMostFirstRead (review 28D2, finding 1): with a Stat size of
 // zero (or below), the first read asks for min(512, limit) bytes, as
 // io.ReadAll does, not for one byte; with a Stat size it asks for
-// size+1 bytes, at most limit. A reader that refuses counts that are
-// not a multiple of 8 (as /proc/self/pagemap) gives the same result as
-// io.ReadAll over io.LimitReader.
+// size+1 bytes, at most limit. For the limits and lengths checked here
+// (max from 7 bytes to 64 KiB, up to 1 MiB of data), a reader that
+// refuses counts that are not a multiple of 8 (as /proc/self/pagemap)
+// gives the same result as io.ReadAll over io.LimitReader. That does
+// not hold for every limit, since only the first read is the same
+// (review 29A, finding 1; backlog 116): with exactly 8 MiB of data,
+// this reader gives EINVAL where io.ReadAll gives the content for many
+// limits above 8 MiB, 16 MiB among them; with the real pagemap of a
+// 386 process (about 8 MiB), review 29A found that for 30 of 471 other
+// limits, all between about 8.5 and 16 MiB, none of them the limit of
+// a caller (TestReadFileLimitedSpecialLikeOld). EINVAL is fail closed.
 func TestReadAtMostFirstRead(t *testing.T) {
 	for _, c := range []struct{ size, limit, want int64 }{
 		{0, 1, 1}, {0, 8, 8}, {0, 100, 100}, {0, 512, 512}, {0, 513, 512},

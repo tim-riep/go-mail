@@ -351,9 +351,10 @@ func RemoveDurable(path string) error {
 // end of the file (or growth) without another allocation. A file that
 // grew after Stat is still read to at most max+1 bytes, the buffer
 // doubling up to max+1 (see readAtMost), about twice max+1 allocated
-// in all; one that shrank is returned with the bytes read. A result
-// much smaller than its buffer is copied where the copy keeps the sum
-// within twice max+1 (always when the file shrank).
+// in all (in requested bytes; the allocator rounds up); one that shrank
+// is returned with the bytes read. A short result, much smaller than
+// its buffer, is copied where the copy keeps the sum within twice
+// max+1 (always when the file shrank).
 func ReadFileLimited(path string, max int64) ([]byte, error) {
 	f, fi, err := OpenRegular(path)
 	if err != nil {
@@ -411,10 +412,20 @@ var readLimitedHook func(path string)
 // 28D F1), and the byte that shows the end of the file needs no buffer
 // of its own.
 //
-// A result much smaller than its buffer (more than 4 KiB and more than
-// half of it unused) is copied, so a caller that keeps it does not keep
-// the buffer (review 28D F2), but only while the buffers and the copy
-// add up to at most twice limit (review 28D2 R1, review 29A R1):
+// The bounds here count requested bytes, the sizes passed to make. The
+// size classes and page rounding of the allocator add to them, more
+// with more buffers: a few KiB above twice limit in the heap for small
+// limits (at most about 8 KiB up to a limit of 32 KiB), and for each
+// buffer above 32 KiB up to one page (8 KiB) more, about 34 KiB at a
+// limit of 256 KiB and 64 KiB at 4 MiB (task 41 B2; review 29A2 found
+// 16.6 KiB for the limits it measured, the allocation tests allow
+// 24 KiB for the cases they check).
+//
+// A short result, one much smaller than its buffer (more than 4 KiB and
+// more than half of it unused), is copied, so a caller that keeps it
+// does not keep the buffer (review 28D F2), but only while the buffers
+// and the copy add up to at most twice limit (review 28D2 R1, review
+// 29A R1):
 //   - If the buffer did not grow (the file shrank after Stat), or grew
 //     to limit in one step, the copy always fits: such a result holds
 //     at most about twice its bytes.
@@ -422,10 +433,13 @@ var readLimitedHook func(path string)
 //     sum above twice limit, as in the worst case of review 28D2 R1
 //     (the doubling full just below half of limit, then limit, then the
 //     end; a copy there made about 2.5 times limit).
-//   - A result that is not copied holds less than three times its
-//     bytes, and at most limit: its buffer is limit, the buffers before
-//     were full and add up to less than twice its bytes, and these with
-//     limit and the copy would be above twice limit.
+//   - A short result that is not copied holds less than three times
+//     its bytes, and at most limit: its buffer is limit, the buffers
+//     before were full and add up to less than twice its bytes, and
+//     these with limit and the copy would be above twice limit. That
+//     too counts requested bytes; in the heap, after rounding, it is
+//     up to about 3.7 times (limits just above 32 KiB), for the limits
+//     of the callers at most about 3.4 times (backlog 116, task 41 B2).
 //
 // With this growth both bounds (twice limit in all, twice its bytes
 // held) cannot be had at once; the one of the allocation wins. Never to

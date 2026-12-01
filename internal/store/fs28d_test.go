@@ -4,13 +4,20 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // writeFile28d writes data to a new file named name in dir.
@@ -30,14 +37,20 @@ func hook28d(t *testing.T, fn func(path string)) {
 	t.Cleanup(func() { readLimitedHook = nil })
 }
 
-// The two tests on readAtMost with a reader that refuses an empty
-// buffer stand before the tests of this file that read a real file
-// (review 28D2, finding 2): should the loop of readAtMost pass an empty
-// buffer to Read again, an os.File answers (0, nil) and those tests
-// would hang until the timeout; these two fail at once, so the FAIL is
-// in the output before the hang (and with -failfast there is no hang).
-// That holds for the source order only: with -shuffle a file test may
-// run first and hang without a FAIL before it (review 29A, finding 5).
+// Should the loop of readAtMost pass an empty buffer to Read again, an
+// os.File answers (0, nil) and every test that reads a real file would
+// hang until the timeout (review 28D2, finding 2). The check of
+// TestReadAtMostNoEmptyRead therefore runs once more when the test
+// binary starts, before any test and so in every order, -shuffle
+// included (review 29A, finding 5: by source order alone a file test
+// could run first and hang without a FAIL before it). It runs with a
+// deadline of its own, noEmptyReadDeadline29a, so that a change that
+// loops without calling Read at all stops there as well: -timeout does
+// not cover init, go test would end such a hang only a minute after
+// the timeout, with SIGQUIT. If the check fails, the reason goes to
+// stderr and the test binary exits with status 1 before the first
+// test, instead of hanging in one; go test reports the package as
+// failed with that output.
 
 // errEmptyRead29a is returned by noEmptyRead29a for an empty buffer.
 var errEmptyRead29a = errors.New("read into an empty buffer")
@@ -73,13 +86,15 @@ func (r *noEmptyRead29a) Read(p []byte) (int, error) {
 	return k, nil
 }
 
-// TestReadAtMostNoEmptyRead (review 28D2, finding 2): readAtMost never
-// passes an empty buffer to Read and never a buffer larger than limit,
-// at the limit, one byte below and above it and after growing. A
-// change that brings back an endless loop (the loop up to limit
-// inclusive, the jump to limit-1) fails here at once, not by the
-// timeout.
-func TestReadAtMostNoEmptyRead(t *testing.T) {
+// noEmptyReadDeadline29a bounds checkNoEmptyRead29a, which takes some
+// milliseconds (about 30 under race).
+const noEmptyReadDeadline29a = time.Minute
+
+// checkNoEmptyRead29a passes the cases of TestReadAtMostNoEmptyRead to
+// readAtMost and returns the first case where Read got an empty buffer
+// or one larger than limit, readAtMost failed, or the result is wrong;
+// nil if there is none.
+func checkNoEmptyRead29a() error {
 	for _, limit := range []int64{1, 2, 511, 512, 513, 1024, 1025, 4097, 65537} {
 		for _, size := range []int64{0, 1, limit / 3, limit - 1} {
 			for _, n := range []int64{0, limit - 1, limit, limit + 1, 3 * limit} {
@@ -88,14 +103,112 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
 					got, err := readAtMost(r, size, limit)
 					desc := fmt.Sprintf("limit %d, size %d, %d bytes, pieces of %d", limit, size, n, chunk)
 					if r.empty || r.oversized || err != nil {
-						t.Fatalf("%s: empty read %t, buffer above limit %t, %v", desc, r.empty, r.oversized, err)
+						return fmt.Errorf("%s: empty read %t, buffer above limit %t, %v", desc, r.empty, r.oversized, err)
 					}
 					if want := min(n, limit); int64(len(got)) != want || int64(cap(got)) > limit {
-						t.Fatalf("%s: %d bytes in a buffer of %d, want %d", desc, len(got), cap(got), want)
+						return fmt.Errorf("%s: %d bytes in a buffer of %d, want %d", desc, len(got), cap(got), want)
 					}
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// checkNoEmptyReadBy29a runs checkNoEmptyRead29a and waits for it at
+// most d. On the deadline it returns an error and leaves the check
+// running: readAtMost then loops without returning, which no reader
+// can stop.
+func checkNoEmptyReadBy29a(d time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- checkNoEmptyRead29a() }()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("readAtMost did not return within %v", d)
+	}
+}
+
+// fsizeChildEnv41b is the value of fsizeChildEnv (fsroot36a_linux_test.go,
+// a file for Linux only; TestNoEmptyReadChildEnv compares the two). The
+// test process sets it for each child of inFsizeChild.
+const fsizeChildEnv41b = "GOMAIL_STORE_TEST_FSIZE_CHILD"
+
+// init runs the check of TestReadAtMostNoEmptyRead before any test (see
+// above): a failure ends the test binary here, with status 1, rather
+// than in a test that hangs. It leaves the check out in a child of
+// inFsizeChild (task 41 B2): the test process that starts the child is
+// the same test binary and ran the check at its own start, and
+// TestWriteTempInErrorSwapped starts 39 children, each of which paid
+// for it again. Flags are not parsed yet in init, so the variable
+// alone tells the child; one set from outside the test leaves out only
+// this check at the start, TestReadAtMostNoEmptyRead still runs it.
+func init() {
+	if os.Getenv(fsizeChildEnv41b) != "" {
+		return
+	}
+	if err := checkNoEmptyReadBy29a(noEmptyReadDeadline29a); err != nil {
+		fmt.Fprintf(os.Stderr, "store tests stop before the first test: the check of TestReadAtMostNoEmptyRead failed, "+
+			"so a test that reads a real file could hang: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// TestReadAtMostNoEmptyRead (review 28D2, finding 2): readAtMost never
+// passes an empty buffer to Read and never a buffer larger than limit,
+// at the limit, one byte below and above it and after growing. A
+// change that brings back an endless loop (Read with an empty buffer,
+// as when the room is cut to one byte below limit) fails here at once,
+// not by the timeout, and the same check at the start of the test
+// binary (init above) stops it before any test that reads a real file
+// could hang, in every order of the tests (review 29A, finding 5).
+func TestReadAtMostNoEmptyRead(t *testing.T) {
+	if err := checkNoEmptyReadBy29a(noEmptyReadDeadline29a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestNoEmptyReadChildEnv: fsizeChildEnv41b, by which init leaves out
+// its check in a child of inFsizeChild, is the name of the variable the
+// test process sets for the child, fsizeChildEnv; that constant is
+// declared in a file for Linux only, so the test reads it from the
+// source. Were the two different, the children would only run the
+// check again.
+func TestNoEmptyReadChildEnv(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "fsroot36a_linux_test.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vals []string
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, sp := range gd.Specs {
+			vs := sp.(*ast.ValueSpec)
+			for i, n := range vs.Names {
+				if n.Name != "fsizeChildEnv" {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					t.Fatalf("fsizeChildEnv at %s is not a string literal", fset.Position(n.Pos()))
+				}
+				v, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vals = append(vals, v)
+			}
+		}
+	}
+	if len(vals) != 1 || vals[0] != fsizeChildEnv41b {
+		t.Fatalf("fsizeChildEnv in fsroot36a_linux_test.go is %q, want once %q", vals, fsizeChildEnv41b)
 	}
 }
 
@@ -107,7 +220,8 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
 // the Stat size is above it. The message is fixed, without content,
 // and true also for a file of exactly maxCap bytes, whose end was not
 // seen (review 29A, finding 2): not "more than N bytes". That readAtMost
-// passes math.MaxInt as the cap is not tested: on 64 bit it shows only
+// passes math.MaxInt as the cap is checked in the source by
+// TestReadAtMostPassesMaxInt: by its behaviour it shows on 64 bit only
 // with a buffer above 2 GiB (review 29A, finding 4).
 func TestReadAtMostCapFull(t *testing.T) {
 	const maxCap = 4096
@@ -132,6 +246,129 @@ func TestReadAtMostCapFull(t *testing.T) {
 			t.Fatalf("%+v: %d bytes, %v, empty read %t, buffer above the cap %t", c, len(got), err, r.empty, r.oversized)
 		}
 	}
+}
+
+// TestReadAtMostPassesMaxInt (review 29A, finding 4; backlog 116):
+// readAtMost is readAtMostCap with math.MaxInt as the largest buffer,
+// so that only the range of int stops the growth and ReadFileLimited
+// reads a file up to its limit on 64 bit. By its behaviour that shows
+// only above 2 GiB: a smaller cap, math.MaxInt32 say, gives the same
+// result for every smaller buffer, and a test that read more than
+// 2 GiB is out of the question here. So the test parses fs.go and
+// requires the body of readAtMost to be exactly
+// "return readAtMostCap(r, size, limit, math.MaxInt)", with the
+// parameters (r, size, limit) in this order and "math" the standard
+// package imported under its own name. Nor may other code of the
+// package go around readAtMost with a smaller cap (task 41 B2, a
+// mutant of the review of 41B: ReadFileLimited calling readAtMostCap
+// with math.MaxInt32): outside of its declaration and the body of
+// readAtMost in fs.go, no file of the package but the tests may name
+// readAtMostCap, every build constraint included. What readAtMostCap
+// does with the cap is tested by TestReadAtMostCapFull. A change of
+// readAtMost that is the same in behaviour but different in the source
+// fails here as well; then this test is to be changed with it. The
+// test reads the source from the package directory, the working
+// directory of go test.
+func TestReadAtMostPassesMaxInt(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "fs.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported := false
+	for _, im := range f.Imports {
+		if path, err := strconv.Unquote(im.Path.Value); err == nil && path == "math" {
+			if im.Name != nil {
+				t.Fatalf("fs.go imports math as %s", im.Name.Name)
+			}
+			imported = true
+		}
+	}
+	if !imported {
+		t.Fatal("fs.go does not import math")
+	}
+	var fn *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "readAtMost" {
+			if fn != nil {
+				t.Fatal("fs.go declares readAtMost twice")
+			}
+			fn = fd
+		}
+	}
+	if fn == nil {
+		t.Fatal("fs.go does not declare readAtMost")
+	}
+	var params []string
+	for _, field := range fn.Type.Params.List {
+		for _, n := range field.Names {
+			params = append(params, n.Name)
+		}
+	}
+	if fmt.Sprint(params) != "[r size limit]" {
+		t.Fatalf("readAtMost has the parameters %v, want [r size limit]", params)
+	}
+	var body bytes.Buffer
+	if err := format.Node(&body, fset, fn.Body); err != nil {
+		t.Fatal(err)
+	}
+	ok := false
+	if len(fn.Body.List) == 1 {
+		if ret, isRet := fn.Body.List[0].(*ast.ReturnStmt); isRet && len(ret.Results) == 1 {
+			if call, isCall := ret.Results[0].(*ast.CallExpr); isCall && call.Ellipsis == token.NoPos &&
+				isIdent41b(call.Fun, "readAtMostCap") && len(call.Args) == 4 &&
+				isIdent41b(call.Args[0], "r") && isIdent41b(call.Args[1], "size") && isIdent41b(call.Args[2], "limit") {
+				if sel, isSel := call.Args[3].(*ast.SelectorExpr); isSel && isIdent41b(sel.X, "math") && sel.Sel.Name == "MaxInt" {
+					ok = true
+				}
+			}
+		}
+	}
+	if !ok {
+		t.Fatalf("readAtMost at %s is %s, want { return readAtMostCap(r, size, limit, math.MaxInt) }",
+			fset.Position(fn.Pos()), body.String())
+	}
+	allowed := map[*ast.Ident]bool{
+		fn.Body.List[0].(*ast.ReturnStmt).Results[0].(*ast.CallExpr).Fun.(*ast.Ident): true,
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		pf := f
+		if name != "fs.go" {
+			if pf, err = parser.ParseFile(fset, name, nil, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files++
+		for _, d := range pf.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "readAtMostCap" {
+				allowed[fd.Name] = true
+			}
+		}
+		ast.Inspect(pf, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "readAtMostCap" && !allowed[id] {
+				t.Errorf("%s names readAtMostCap: only readAtMost in fs.go may call it", fset.Position(id.Pos()))
+			}
+			return true
+		})
+	}
+	if files < 2 {
+		t.Fatalf("%d files of the package besides the tests, want them all", files)
+	}
+}
+
+// isIdent41b reports whether e is the identifier name.
+func isIdent41b(e ast.Expr, name string) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == name
 }
 
 // TestReadFileLimitedBounds (backlog 105): a file of exactly max bytes
