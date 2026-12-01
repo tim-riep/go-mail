@@ -760,3 +760,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 19:53 UTC: 39A Prüfer 1 abnahmefähig (L1, L2 niedrig). 39B Prüfer abnahmefähig (L1 niedrig); Schritte gofmt, vet und `internal/e2e` auf `src-n39b` (abcf5cf) laufen, danach Merge.
 - 19:59 UTC: **39B zusammengeführt** als 09e282e (Schritte `internal/e2e` auf `src-n39b` grün). 39C Prüfer 1 abnahmefähig (nur Hinweise).
 - 20:08 UTC: **39A zusammengeführt** als 28ff8c2 und **39C** als 0007f50 (je zwei Prüfer abnahmefähig, nur niedrig; Store-Schritte auf `src-n39a` und `src-n39c` grün; Vektoren unverändert). Auftrag 39 damit vollständig. Niedrige Reste (39A L1/L2, 39B L1/H1, 39C N1) für Auftrag 40.
+- 20:09 UTC: Auftrag 40 (`docs/tasks/40-nach-m1-nacht5b.md`: 40A Store-Testgerüst und `fillExt4`, zwei Prüfer; 40B `EACCES` als Nicht-root in eigener Linux-Datei und Kommentare, ein Prüfer) und Doku-Nachzug 39g gestartet. `fr-n38`: 21 Schritte ok.
