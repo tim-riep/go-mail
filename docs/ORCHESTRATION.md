@@ -766,3 +766,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 20:26 UTC: Check-in 20:24 ohne Befund. Prüfer 39g abnahmefähig (N1–N4 niedrig). Zusammengeführt als a7b432f.
 - 20:27 UTC: 40B fertig (48c3a03 auf d1a95b4; neue Datei `release40_linux_test.go` mit `asUser` (gesperrter Thread, roher setresuid nur für diesen Thread, Umweg um den Haupt-Thread, Dumpable-Flag wiederhergestellt) und `TestReleaseSwitchesLinkStatEACCES`; Kommentare 39B H1/L1); Patch `docs/tasks/patches/40b-48c3a03.patch`. Wegen der prozessweiten Nebenwirkung (Dumpable-Flag) **zwei Prüfer statt einem** (Entscheidung des Orchestrators).
 - 20:32 UTC: 40A von beiden Prüfern abnahmefähig (nur niedrig). **Zusammengeführt** als 8d3446f; Store-Schritte grün.
+- 20:33 UTC: Auftrag 41 (`docs/tasks/41-nach-m1-nacht5c.md`): 41A `publish` Nr. 123, 41B `ReadFileLimited` Nr. 116, 41C Tests aus 28C Nr. 114; je zwei Prüfer; nur Tests und Kommentare. Gestartet parallel zur Prüfung von 40B.
