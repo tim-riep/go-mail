@@ -790,3 +790,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 22:28 UTC: **42A zusammengeführt** als c4d6cf7 (Ceremony-Schritte grün).
 - 22:42 UTC: 41g fertig (0f840eb auf 63ac64c); Patch `docs/tasks/patches/41g-0f840eb.patch`. Ein Prüfer läuft. 20-notes 29A2: Berichtigung der Zahl 16,6 KiB vermerkt (Orchestrator).
 - 22:44 UTC: 42B2 abnahmefähig (niedrig: seltener falscher Fehlschlag nur bei Prioritätsumkehr). Schritte `internal/e2e` auf `src-n42b` laufen, danach Merge.
+- 22:49 UTC: **42B zusammengeführt** als ed2000e. Auftrag 42 vollständig (42A teilweise, Rest offen). Nächster Schritt: Volllauf `fr-n42` auf dem neuen Stand.
