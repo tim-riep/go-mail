@@ -26,16 +26,21 @@ import (
 // first reviewer): the error path of writeTempIn with a temporary name
 // swapped by another process, and FD_CLOEXEC of held.
 
-// fsizeChildEnv and the flag -gomail.fsizechild mark the child process
-// of inFsizeChild: the test process passes both with the same token,
-// made by crypto/rand for each child (task 37 A point 6). The flag is
-// only on the command line of the child; a variable fsizeChildEnv set
-// from outside (with go test, the flag is empty) never makes the test
-// process take itself for the child, and the child is not told apart
-// by a value anyone can guess.
-const fsizeChildEnv = "GOMAIL_STORE_TEST_FSIZE_CHILD"
+// fsizeChildEnv and the flag fsizeChildFlag (-gomail.fsizechild) mark
+// the child process of inFsizeChild: the test process passes both with
+// the same token, made by crypto/rand for each child (task 37 A point
+// 6). The flag is only on the command line of the child; a variable
+// fsizeChildEnv set from outside (with go test, the flag is empty)
+// never makes the test process take itself for the child, and the
+// child is not told apart by a value anyone can guess. The check at
+// the start of the test binary (init in fs28d_test.go) tells the child
+// by the same two, from the arguments as they are (task 43 C point 1).
+const (
+	fsizeChildEnv  = "GOMAIL_STORE_TEST_FSIZE_CHILD"
+	fsizeChildFlag = "gomail.fsizechild"
+)
 
-var fsizeChildToken = flag.String("gomail.fsizechild", "",
+var fsizeChildToken = flag.String(fsizeChildFlag, "",
 	"token of the child of inFsizeChild (store tests only)")
 
 // Limits of the child of inFsizeChild: it gets at most fsizeChildMax as
@@ -132,10 +137,17 @@ func fsizeChildEnviron(token string, race bool) []string {
 // before that of t (fsizeChildGrace), and gets SIGKILL when the thread
 // that started it ends (Pdeathsig; this goroutine keeps the thread
 // until the child is waited for). The caller sets mayskip only where
-// this process found itself that t may skip (deviceSkips).
+// this process found itself that t may skip (deviceSkips). In the
+// child it fails t if the check at the start of the test binary ran
+// there (startChecked43c, task 43 C point 1).
 func inFsizeChild(t *testing.T, mayskip bool) bool {
 	t.Helper()
 	if isFsizeChild() {
+		// init leaves out its check here (leaveOutStartCheck43c) by
+		// the variable and the flag as passed below.
+		if startChecked43c {
+			t.Fatal("the check at the start of the test binary ran in the child of inFsizeChild")
+		}
 		return true
 	}
 	parts := strings.Split(t.Name(), "/")
@@ -160,7 +172,7 @@ func inFsizeChild(t *testing.T, mayskip bool) bool {
 	// -test.v=test2json marks the framing lines of the child for
 	// fsizeChildVerdict.
 	args := []string{"-test.run=" + strings.Join(parts, "/"), "-test.count=1", "-test.v=test2json",
-		"-test.timeout=" + budget.String(), "-gomail.fsizechild=" + token}
+		"-test.timeout=" + budget.String(), "-" + fsizeChildFlag + "=" + token}
 	if f := flag.Lookup("test.gocoverdir"); f != nil && f.Value.String() != "" {
 		args = append(args, "-test.gocoverdir="+f.Value.String())
 	}

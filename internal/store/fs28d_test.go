@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -132,22 +134,46 @@ func checkNoEmptyReadBy29a(d time.Duration) error {
 	}
 }
 
-// fsizeChildEnv41b is the value of fsizeChildEnv (fsroot36a_linux_test.go,
-// a file for Linux only; TestNoEmptyReadChildEnv compares the two). The
-// test process sets it for each child of inFsizeChild.
-const fsizeChildEnv41b = "GOMAIL_STORE_TEST_FSIZE_CHILD"
+// fsizeChildEnv41b and fsizeChildFlag43c are the values of
+// fsizeChildEnv and fsizeChildFlag (fsroot36a_linux_test.go, a file for
+// Linux only; TestNoEmptyReadChildEnv compares them). The test process
+// sets the variable for each child of inFsizeChild and passes the flag
+// with the same token, as one argument "-gomail.fsizechild=<token>".
+const (
+	fsizeChildEnv41b  = "GOMAIL_STORE_TEST_FSIZE_CHILD"
+	fsizeChildFlag43c = "gomail.fsizechild"
+)
+
+// startChecked43c is set by init once the check at the start has run
+// and passed: true in the test process, false in a child of
+// inFsizeChild (TestNoEmptyReadChildEnv and inFsizeChild require it).
+var startChecked43c bool
+
+// leaveOutStartCheck43c reports whether init leaves out its check in a
+// process with the arguments args (os.Args without the program) and
+// the value env of fsizeChildEnv41b: only where env is set and args
+// hold the flag of the child with env as its value, as inFsizeChild
+// passes it (task 43 C point 1; review of task 41 B2, N1 of the second
+// reviewer). Flags are not parsed yet in init, so the arguments are
+// read as they are; another spelling of the flag runs the check again,
+// which costs time only. A variable set from outside alone (go test
+// passes no such flag) leaves the check in: the test process must not
+// take itself for a child here either (task 37 A point 6), and without
+// the check at the start a test that reads a real file could hang until
+// -timeout, under -shuffle with no FAIL before it.
+func leaveOutStartCheck43c(args []string, env string) bool {
+	return env != "" && slices.Contains(args, "-"+fsizeChildFlag43c+"="+env)
+}
 
 // init runs the check of TestReadAtMostNoEmptyRead before any test (see
 // above): a failure ends the test binary here, with status 1, rather
 // than in a test that hangs. It leaves the check out in a child of
-// inFsizeChild (task 41 B2): the test process that starts the child is
-// the same test binary and ran the check at its own start, and
-// TestWriteTempInErrorSwapped starts 39 children, each of which paid
-// for it again. Flags are not parsed yet in init, so the variable
-// alone tells the child; one set from outside the test leaves out only
-// this check at the start, TestReadAtMostNoEmptyRead still runs it.
+// inFsizeChild (task 41 B2, leaveOutStartCheck43c): the test process
+// that starts the child is the same test binary and ran the check at
+// its own start, and TestWriteTempInErrorSwapped starts 39 children,
+// each of which paid for it again.
 func init() {
-	if os.Getenv(fsizeChildEnv41b) != "" {
+	if leaveOutStartCheck43c(os.Args[1:], os.Getenv(fsizeChildEnv41b)) {
 		return
 	}
 	if err := checkNoEmptyReadBy29a(noEmptyReadDeadline29a); err != nil {
@@ -155,6 +181,7 @@ func init() {
 			"so a test that reads a real file could hang: %v\n", err)
 		os.Exit(1)
 	}
+	startChecked43c = true
 }
 
 // TestReadAtMostNoEmptyRead (review 28D2, finding 2): readAtMost never
@@ -171,19 +198,24 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
 	}
 }
 
-// TestNoEmptyReadChildEnv: fsizeChildEnv41b, by which init leaves out
-// its check in a child of inFsizeChild, is the name of the variable the
-// test process sets for the child, fsizeChildEnv; that constant is
-// declared in a file for Linux only, so the test reads it from the
-// source. Were the two different, the children would only run the
-// check again.
+// TestNoEmptyReadChildEnv: fsizeChildEnv41b and fsizeChildFlag43c, by
+// which init leaves out its check in a child of inFsizeChild, are the
+// name of the variable the test process sets for the child,
+// fsizeChildEnv, and the name of the flag it passes, fsizeChildFlag;
+// those constants are declared in a file for Linux only, so the test
+// reads them from the source (and on Linux finds the flag registered
+// under that name). Were they different, the children would only run
+// the check again. The test process, where this test runs, ran the
+// check at its start also when the variable is set from outside, and
+// leaveOutStartCheck43c leaves it out only for the variable together
+// with the flag of the child holding its value (task 43 C point 1).
 func TestNoEmptyReadChildEnv(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "fsroot36a_linux_test.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var vals []string
+	vals := map[string][]string{}
 	for _, d := range f.Decls {
 		gd, ok := d.(*ast.GenDecl)
 		if !ok || gd.Tok != token.CONST {
@@ -192,23 +224,61 @@ func TestNoEmptyReadChildEnv(t *testing.T) {
 		for _, sp := range gd.Specs {
 			vs := sp.(*ast.ValueSpec)
 			for i, n := range vs.Names {
-				if n.Name != "fsizeChildEnv" {
+				if n.Name != "fsizeChildEnv" && n.Name != "fsizeChildFlag" {
 					continue
+				}
+				if len(vs.Values) != len(vs.Names) {
+					t.Fatalf("%s at %s has no value of its own", n.Name, fset.Position(n.Pos()))
 				}
 				lit, ok := vs.Values[i].(*ast.BasicLit)
 				if !ok || lit.Kind != token.STRING {
-					t.Fatalf("fsizeChildEnv at %s is not a string literal", fset.Position(n.Pos()))
+					t.Fatalf("%s at %s is not a string literal", n.Name, fset.Position(n.Pos()))
 				}
 				v, err := strconv.Unquote(lit.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
-				vals = append(vals, v)
+				vals[n.Name] = append(vals[n.Name], v)
 			}
 		}
 	}
-	if len(vals) != 1 || vals[0] != fsizeChildEnv41b {
-		t.Fatalf("fsizeChildEnv in fsroot36a_linux_test.go is %q, want once %q", vals, fsizeChildEnv41b)
+	consts := map[string]string{"fsizeChildEnv": fsizeChildEnv41b, "fsizeChildFlag": fsizeChildFlag43c}
+	for name, want := range consts {
+		if v := vals[name]; len(v) != 1 || v[0] != want {
+			t.Errorf("%s in fsroot36a_linux_test.go is %q, want once %q", name, v, want)
+		}
+	}
+	if runtime.GOOS == "linux" && flag.Lookup(fsizeChildFlag43c) == nil {
+		t.Errorf("no flag -%s", fsizeChildFlag43c)
+	}
+	if !startChecked43c {
+		t.Errorf("the check at the start did not run in the test process (%s=%q, arguments %q)",
+			fsizeChildEnv41b, os.Getenv(fsizeChildEnv41b), os.Args[1:])
+	}
+	const tok = "0123456789abcdef0123456789abcdef"
+	arg := "-" + fsizeChildFlag43c + "=" + tok
+	for _, c := range []struct {
+		args []string
+		env  string
+		want bool
+	}{
+		{[]string{"-test.run=^TestX$", arg, "-test.v=test2json"}, tok, true},
+		{[]string{arg}, tok, true},
+		{nil, tok, false},
+		{[]string{"-test.run=^TestX$", "-test.v=test2json"}, tok, false},
+		{[]string{arg}, "", false},
+		{[]string{arg}, "1", false},
+		{[]string{"-" + fsizeChildFlag43c + "=", "-test.count=1"}, "", false},
+		{[]string{"-" + fsizeChildFlag43c + "=1"}, tok, false},
+		{[]string{"-" + fsizeChildFlag43c, tok}, tok, false},
+		{[]string{"-" + arg}, tok, false},
+		{[]string{"-test.run=" + arg}, tok, false},
+		{[]string{arg + "0"}, tok, false},
+		{[]string{"-x" + fsizeChildFlag43c + "=" + tok}, tok, false},
+	} {
+		if got := leaveOutStartCheck43c(c.args, c.env); got != c.want {
+			t.Errorf("arguments %q, variable %q: leaves out %v, want %v", c.args, c.env, got, c.want)
+		}
 	}
 }
 

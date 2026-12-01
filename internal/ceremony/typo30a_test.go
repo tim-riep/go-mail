@@ -51,8 +51,11 @@ func swapWords(t testing.TB, words []string, i int) []string {
 // word with the whole list (keys.LookupWord, constant time); under the
 // race detector, every word took 21 s instead of 3 s for words 1 and 4
 // (on a busy machine). The race detector finds nothing here (one
-// goroutine, no shared state); the other runs (go test, GOARCH=386)
-// check every word (task 42A).
+// goroutine, no shared state); each run without it checks every word
+// (task 42A): go test without -race, and GOARCH=386, where -race is not
+// available. Of the steps of the full run (race and race with tags,
+// GOARCH=386 with tags), only GOARCH=386 does (review of task 42 A, L1
+// of the first reviewer). TestRaceEnabled checks raceEnabled.
 func TestSwapWords(t *testing.T) {
 	for i := 0; i < shamir.ShareWords-2; i++ {
 		if raceEnabled && i != 0 && i != 3 {
@@ -141,8 +144,10 @@ func equalWordsShare(t *testing.T, i, j int) []string {
 	// Threshold 2 and index 0x81: word 1 copied to word 3 makes the
 	// threshold at least 4, to word 4 clears all bits of the index but
 	// the first; word 2 copied to word 3 makes it 0x47, to word 4 the
-	// index 0xe8, word 3 to word 4 the index 0x80 (0x01 with the bit
-	// facing a zero bit cleared). ShareFromWords below checks.
+	// index 0xe8, word 3 to word 4 the index 0x80. Copied to word 30,
+	// word 3 loses its last two bits, which face the two zero bits there:
+	// the last of the threshold (0 already) and the first of the index,
+	// which leaves the index 0x01. ShareFromWords below checks.
 	p := make([]byte, shamir.ShareSize)
 	p[0], p[1], p[2], p[3], p[4] = 1, 0x5a, 0x3c, 2, 0x81
 	y := sha256.Sum256([]byte("task 33C share"))

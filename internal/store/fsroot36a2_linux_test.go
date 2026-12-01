@@ -172,22 +172,50 @@ func mountSmallExt4(t *testing.T) string {
 // then empty files with names as long as a temporary name in sub until
 // its directory has no room for another entry; then it removes free of
 // them, which leaves room for free entries in sub and none for a new
-// block of the directory.
-//
-// Then it probes what the test needs and skips it, with the reason,
-// where the file system is not as mountSmallExt4 means it to be: sub
-// is one block of 1 KiB (no entries in the inode, no index, no second
-// block), and it has room for free entries of that length again and
-// then none for a rename to another name of that length (aside). The
-// entries of the probe are removed again. That leaves the room as it
-// was unless a block became free between the fill and the probe (seen
-// with make_hugefiles in mke2fs.conf, after writeback; review of task
-// 39 C, N1 of the second reviewer): the rename of the probe then gives
-// sub a second block and fails all the same, so the size of sub is
-// checked again after the probe. A block that becomes free after that
-// check is not seen.
+// block of the directory. It skips t, with the reason, where the file
+// system is not as the test needs it (fillExt4Why).
 func fillExt4(t *testing.T, mnt, sub string, free int) {
 	t.Helper()
+	if why := fillExt4Why(t, mnt, sub, free, nil); why != "" {
+		t.Skip("file system not as needed: " + why)
+	}
+}
+
+// fillExt4Why fills the file system of mnt as fillExt4 and returns why
+// it is not as mountSmallExt4 means it to be, or "" if it is; during,
+// if not nil, runs after each entry of the fill with the number of
+// entries so far (TestFillExt4BlockFreed).
+//
+// It probes what the test needs: sub is one block of 1 KiB (no entries
+// in the inode, no index, no second block), and it has room for free
+// entries of that length again and then none for a rename to another
+// name of that length (aside). The entries of the probe are removed
+// again. A block that becomes free after the big file filled the file
+// system (seen with make_hugefiles in mke2fs.conf, after writeback;
+// review of task 39 C, N1 of the second reviewer) can give sub a second
+// block:
+//   - during the fill: sub, one block before it, has more after it; a
+//     directory of one block grows only into a free block (bigalloc is
+//     off, mountSmallExt4), and the reason says so (task 43 C point 2;
+//     review of task 40 A, L1 of the second reviewer). With one free
+//     block the fill ends at the entries of one full block, and sub has
+//     2048 bytes: the block became its second, and the one more that
+//     its index needs was not there (TestFillExt4BlockFreed);
+//   - between the fill and the probe: the rename of the probe gives sub
+//     a second block and fails all the same, so the size of sub is
+//     checked again after the probe.
+//
+// A block that becomes free after that check is not seen.
+func fillExt4Why(t *testing.T, mnt, sub string, free int, during func(n int)) string {
+	t.Helper()
+	fi, err := os.Lstat(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 1024 {
+		return fmt.Sprintf("its directory has %d bytes before the fill, "+
+			"not one block of 1 KiB (inline data?)", fi.Size())
+	}
 	f, err := os.Create(filepath.Join(mnt, "big"))
 	if err != nil {
 		t.Fatal(err)
@@ -214,18 +242,19 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 			break
 		}
 		g.Close()
+		if during != nil {
+			during(i + 1)
+		}
 	}
-	fi, err := os.Lstat(sub)
-	if err != nil {
+	if fi, err := os.Lstat(sub); err != nil {
 		t.Fatal(err)
-	}
-	if fi.Size() != 1024 {
-		t.Skipf("file system not as needed: its directory has %d bytes after %d entries, "+
-			"not one block of 1 KiB (inline data, an index or more blocks?)", fi.Size(), i)
+	} else if fi.Size() != 1024 {
+		return fmt.Sprintf("its directory grew from one block of 1 KiB to %d bytes during the fill "+
+			"(%d entries): a block became free after the big file filled the file system", fi.Size(), i)
 	}
 	if i < 2*free+10 {
-		t.Skipf("file system not as needed: its directory of one block took only %d entries "+
-			"before ENOSPC, fewer than the %d the test needs", i, 2*free+10)
+		return fmt.Sprintf("its directory of one block took only %d entries before ENOSPC, "+
+			"fewer than the %d the test needs", i, 2*free+10)
 	}
 	for j := 0; j < free; j++ {
 		if err := os.Remove(name(2 + 2*j)); err != nil {
@@ -236,7 +265,7 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 	for j := 0; j < free; j++ {
 		g, err := os.OpenFile(probe(j), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if errors.Is(err, syscall.ENOSPC) {
-			t.Skipf("file system not as needed: its directory has room for %d entries, not %d", j, free)
+			return fmt.Sprintf("its directory has room for %d entries, not %d", j, free)
 		}
 		if err != nil {
 			t.Fatalf("probe: %v", err)
@@ -245,7 +274,7 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 	}
 	switch err := os.Rename(probe(0), probe(free)); {
 	case err == nil:
-		t.Skipf("file system not as needed: its directory has room for more than %d entries", free)
+		return fmt.Sprintf("its directory has room for more than %d entries", free)
 	case !errors.Is(err, syscall.ENOSPC):
 		t.Fatalf("probe: %v", err)
 	}
@@ -257,8 +286,41 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 	if fi, err := os.Lstat(sub); err != nil {
 		t.Fatal(err)
 	} else if fi.Size() != 1024 {
-		t.Skipf("file system not as needed: its directory has %d bytes after the probe, "+
+		return fmt.Sprintf("its directory has %d bytes after the probe, "+
 			"not one block of 1 KiB (a block became free after the fill?)", fi.Size())
+	}
+	return ""
+}
+
+// TestFillExt4BlockFreed (task 43 C point 2): when a block becomes free
+// during the fill of fillExt4 (here: the end of the big file is cut off
+// by one block after the first entry), the reason names that cause, not
+// inline data or an index. Skipped, with the reason, where
+// mountSmallExt4 skips.
+func TestFillExt4BlockFreed(t *testing.T) {
+	mnt := mountSmallExt4(t)
+	sub := filepath.Join(mnt, "d")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	big := filepath.Join(mnt, "big")
+	why := fillExt4Why(t, mnt, sub, 2, func(n int) {
+		if n != 1 {
+			return
+		}
+		fi, err := os.Stat(big)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(big, (fi.Size()-1)/1024*1024); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Log(why)
+	const start = "its directory grew from one block of 1 KiB to "
+	const end = ": a block became free after the big file filled the file system"
+	if !strings.HasPrefix(why, start) || !strings.HasSuffix(why, end) {
+		t.Fatalf("reason %q, want %q…%q", why, start, end)
 	}
 }
 
