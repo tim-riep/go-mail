@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tim-riep/go-mail/internal/keys"
 	"github.com/tim-riep/go-mail/internal/shamir"
 )
 
@@ -38,13 +39,32 @@ func swapWords(t testing.TB, words []string, i int) []string {
 // TestSwapWords: swapWords breaks the checksum of shares whose word i+1
 // equals a later word j+1, where swapping the two changes nothing, for
 // i = 0 (TestInitProbeFails, cmd/gomail-ceremony) and i = 3
-// (cmd/gomailctl) and every later j up to the last word, so that a helper
-// swapping with any fixed later word unchecked fails here (task 33C;
-// before, only words 1 and 2); and of random shares.
+// (cmd/gomailctl) and, without the race detector, every other i up to
+// word 28, and every later j up to the last word, so that a helper
+// swapping with any fixed later word unchecked fails here (task 33C for
+// i = 0 and 3, task 42A for the other words; before task 33C, only words
+// 1 and 2). Every word but the last, word 29 too (equal to word 30, it
+// leaves swapWords no word to swap with), is checked on the shares of a
+// fixed split (fixedShares); words 1 and 4 on random shares as well.
+//
+// Each check decodes a share with ShareFromWords, which compares each
+// word with the whole list (keys.LookupWord, constant time); under the
+// race detector, every word took 21 s instead of 3 s for words 1 and 4
+// (on a busy machine). The race detector finds nothing here (one
+// goroutine, no shared state); the other runs (go test, GOARCH=386)
+// check every word (task 42A).
 func TestSwapWords(t *testing.T) {
-	for _, i := range []int{0, 3} {
+	for i := 0; i < shamir.ShareWords-2; i++ {
+		if raceEnabled && i != 0 && i != 3 {
+			continue
+		}
 		for j := i + 1; j < shamir.ShareWords; j++ {
 			checkSwap(t, fmt.Sprintf("words %d and %d equal", i+1, j+1), equalWordsShare(t, i, j), i)
+		}
+	}
+	for n, ws := range fixedShares(t) {
+		for i := 0; i < shamir.ShareWords-1; i++ {
+			checkSwap(t, fmt.Sprintf("fixed share %d", n+1), ws, i)
 		}
 	}
 	secret := sha256.Sum256([]byte("task 30A share"))
@@ -83,19 +103,24 @@ func checkSwap(t *testing.T, what string, words []string, i int) {
 }
 
 // equalWordsShare returns the words of a share whose words i+1 and j+1
-// are equal (i < j; word i+1 ends before bit 160). The binary form of a
-// share (version 1, identifier, threshold, index, y) has 296 bits; the
-// checksum, the first 4 bytes of SHA-256("gomail/v1/share" || 0x00 ||
-// binary form), and two zero bits follow. Word i+1 is copied to the bits
-// of word j+1 in the binary form, and its bits facing the two zero bits
-// are cleared; where word j+1 lies in the checksum, bytes 20 to 23 (in y,
-// apart from both words) count up until it matches. The words are those
-// of Share.Words.
+// are equal (i < j). The binary form of a share (version 1, identifier,
+// threshold, index, y) has 296 bits; the checksum, the first 4 bytes of
+// SHA-256("gomail/v1/share" || 0x00 || binary form), and two zero bits
+// follow. The bits of word i+1 in the binary form are copied to those of
+// word j+1 there, and those facing the two zero bits are cleared; where
+// word j+1 reaches into the checksum (from word 27 on), four bytes in y
+// apart from both words count up until the two match: bytes 20 to 23
+// (bits 160 to 191) if word i+1 ends before them, else bytes 5 to 8 (bits
+// 40 to 71, before word 15). The words are those of Share.Words.
 func equalWordsShare(t *testing.T, i, j int) []string {
 	t.Helper()
 	const payload = shamir.ShareSize * 8
-	if i >= j || i*11+11 > 160 || j >= shamir.ShareWords {
+	if i < 0 || i >= j || j >= shamir.ShareWords {
 		t.Fatalf("words %d and %d", i+1, j+1)
+	}
+	count := 20
+	if i*11+11 > count*8 {
+		count = 5
 	}
 	bit := func(b []byte, n int) byte {
 		if n/8 >= len(b) {
@@ -115,7 +140,9 @@ func equalWordsShare(t *testing.T, i, j int) []string {
 	}
 	// Threshold 2 and index 0x81: word 1 copied to word 3 makes the
 	// threshold at least 4, to word 4 clears all bits of the index but
-	// the first.
+	// the first; word 2 copied to word 3 makes it 0x47, to word 4 the
+	// index 0xe8, word 3 to word 4 the index 0x80 (0x01 with the bit
+	// facing a zero bit cleared). ShareFromWords below checks.
 	p := make([]byte, shamir.ShareSize)
 	p[0], p[1], p[2], p[3], p[4] = 1, 0x5a, 0x3c, 2, 0x81
 	y := sha256.Sum256([]byte("task 33C share"))
@@ -125,32 +152,36 @@ func equalWordsShare(t *testing.T, i, j int) []string {
 		switch {
 		case to < payload:
 			set(p, to, bit(p, from))
-		case to >= payload+32:
+		case to >= payload+32 && from < payload:
 			set(p, from, 0)
 		}
 	}
+	var b []byte
 	for n := uint32(1); ; n++ {
 		h := sha256.New()
 		h.Write([]byte("gomail/v1/share\x00"))
 		h.Write(p)
-		b := h.Sum(append([]byte(nil), p...))[:shamir.ShareSize+4]
+		b = h.Sum(append([]byte(nil), p...))[:shamir.ShareSize+4]
 		if word(b, i) == word(b, j) {
 			break
 		}
 		if j*11+11 <= payload || n == 1<<20 {
 			t.Fatalf("words %d and %d: no match", i+1, j+1)
 		}
-		binary.BigEndian.PutUint32(p[20:24], n)
+		binary.BigEndian.PutUint32(p[count:count+4], n)
 	}
-	s, err := shamir.ShareFromBytes(p)
-	if err != nil {
-		t.Fatalf("words %d and %d: %v", i+1, j+1, err)
+	// The words of payload and checksum, without the lookup in constant
+	// time of Share.Words; ShareFromWords shows they are the words of p.
+	list := keys.Wordlist()
+	words := make([]string, shamir.ShareWords)
+	for k := range words {
+		words[k] = list[word(b, k)]
 	}
-	words := s.Words()
 	if words[i] != words[j] {
 		t.Fatalf("words %d and %d differ: %q %q", i+1, j+1, words[i], words[j])
 	}
-	if _, err := shamir.ShareFromWords(words); err != nil {
+	s, err := shamir.ShareFromWords(words)
+	if err != nil || !bytes.Equal(s.Bytes(), p) {
 		t.Fatalf("words %d and %d: %v", i+1, j+1, err)
 	}
 	return words
