@@ -745,3 +745,10 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
 - Niedrige Funde und Hinweise in die Liste bzw. den nächsten Doku-Nachzug statt weiterer Runden (Gründe je in 20-notes).
 
 **Wie es weitergeht:** (1) Entscheidungen zu Nr. 128, V2 und 29B H1; danach 29B neu umsetzen, Volllauf, Merge, Doku. (2) Offene Entscheidungen aus 27g. (3) Weitere Punkte der Liste ohne Haltepunkt (oben).
+
+## 16. Fortsetzung bis 02.12.2026, 10:00 Uhr MEZ (Anweisung 01.12.: „Mach weiter bis morgen 10 Uhr“)
+
+Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g); sie bleiben Haltepunkte. Stopp um 09:00 UTC (trig_01U8HfbVCCrvFjJMBh9ogvxS), stündlicher Check-in (trig_01VYCqrfntDwRXJAHZNHoDqT).
+
+- 19:25 UTC: Neuer Container (uptime 0), Scratchpad erhalten, Stand 684b76f unverändert, go1.26.10 vorhanden; `gh` statt des GitHub-MCP. Volllauf `fr-n38` auf 684b76f (Code gleich 2671814) gestartet als Grundlinie im neuen Container.
+- 19:30 UTC: Auftrag 39 (`docs/tasks/39-nach-m1-nacht5.md`): 39A Rest von Nr. 130 (Testgerüst, zwei Prüfer), 39B Nr. 129 H2 und Reste aus 38A (Test, ein Prüfer), 39C Rest von Nr. 127 (Kommentare in `fsroot.go`, `TestDropTempNoSpace`; zwei Prüfer). Dazu Doku-Nachzug 38g (`docs/tasks/38g-docs.md`). Alle vier parallel.
