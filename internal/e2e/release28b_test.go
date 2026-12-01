@@ -1465,7 +1465,9 @@ func TestReleaseEnvReadsErrors(t *testing.T) {
 // (release40_linux_test.go, Linux only) shows it for a test run as
 // root, on a thread of its own under another user; the calls it needs
 // do not exist on every system this file builds for (Windows among
-// them).
+// them). Since task 42 (Nacharbeit 42B2) the case EACCES, like that
+// test, wants the error of os.Stat at _x (releaseStatErr), not only
+// EACCES.
 func TestReleaseSwitchesLinkStat(t *testing.T) {
 	const mainGo = "package main\n\nfunc main() {}\n"
 	for _, n := range [][2]string{{"_l", "_m"}, {".l", ".m"}, {"testdata", "z"}} {
@@ -1497,12 +1499,13 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
 			t.Skip("run as root: os.Stat follows a link into a directory without search permission, EACCES cannot be made here; TestReleaseSwitchesLinkStatEACCES shows it under another user (Linux)")
 		}
 		_, root := releaseLockedLink(t)
-		if _, err := os.Stat(filepath.Join(root, "_x")); !errors.Is(err, syscall.EACCES) {
+		link := filepath.Join(root, "_x")
+		if _, err := os.Stat(link); !errors.Is(err, syscall.EACCES) {
 			t.Skipf("os.Stat of the link: %v; this system does not deny the search, EACCES cannot be made", err)
 		}
 		reads, problems, err := releaseEnvReads(root)
-		if !errors.Is(err, syscall.EACCES) {
-			t.Errorf("releaseEnvReads, a link _x into a directory without search permission: %q, %q, %v; want the error EACCES", reads, problems, err)
+		if !releaseStatErr(err, link, syscall.EACCES) {
+			t.Errorf("releaseEnvReads, a link _x into a directory without search permission: %q, %q, %v; want the error EACCES of os.Stat at %s", reads, problems, err, link)
 		}
 	})
 
@@ -1536,6 +1539,16 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
 			}
 		}
 	}
+}
+
+// releaseStatErr reports whether err, an error of releaseEnvReads, is
+// the error e of os.Stat at the symbolic link link: a *fs.PathError with
+// the operation stat and the path link, not only e (an error of
+// skippedTagged at the target, lstat inside the directory without search
+// permission, is EACCES too: mutant S2 of the second review of 42B).
+func releaseStatErr(err error, link string, e syscall.Errno) bool {
+	var pe *fs.PathError
+	return errors.Is(err, e) && errors.As(err, &pe) && pe.Op == "stat" && pe.Path == link
 }
 
 // releaseLockedLink makes the tree of the case EACCES of
@@ -1680,6 +1693,108 @@ func TestReleaseSwitchesVanishSearch(t *testing.T) {
 			if fi, err := os.Stat(filepath.Join(top, "env_tagged.go")); err != nil || !fi.Mode().IsRegular() {
 				t.Errorf("%s: %s not back after the walk: %v", what, top, err)
 			}
+		}
+	}
+}
+
+// TestReleaseSwitchesWalkRest (task 42 package 42B, list after M1 no.
+// 125): three things the walk does today, held as a test, with every
+// problem compared whole.
+//
+// Both tags: a file under a directory _* whose build constraint names
+// gomail_test and gomail_dev is one problem whose text names both, in
+// the order of releaseTags whatever the order in the file (mutant T20 of
+// the first review of 33B, which named the first tag alone, passed every
+// other case); so is a file whose two // +build lines name one each.
+//
+// .git: a file *.go under .git, such as the reference of a branch named
+// x.go (.git/refs/heads/x.go, a commit hash), is searched like any file
+// under a directory .*, does not parse and so is a problem (fail closed;
+// not changed, only held here). Its other files (HEAD) are none.
+//
+// vendor: a directory named vendor in the module is skipped, at the root
+// of the module and below it (internal/b/vendor), with a tagged file
+// that reads the environment and a symbolic link to a directory in it:
+// nothing there is read or a problem. Under a directory _* or .*,
+// skippedTagged knows no vendor: a tagged file under _t/vendor is a
+// problem, and so is a symbolic link named vendor to a directory under
+// .u (releaseEnvReads lets one in the module pass, see
+// TestReleaseEnvReadsWalk). The name read is the one of cmd/a.
+func TestReleaseSwitchesWalkRest(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "mod")
+	outside := filepath.Join(dir, "outside")
+	writeTree(t, dir, map[string]string{
+		"mod/cmd/a/main.go":                      "package main\n\nfunc main() {}\n",
+		"mod/cmd/a/env_tagged.go":                taggedEnvFile("GOMAIL_TEST_A"),
+		"mod/internal/_t/both.go":                "//go:build gomail_dev && gomail_test\n\npackage t\n",
+		"mod/internal/_t/plus.go":                "// +build gomail_dev\n// +build gomail_test\n\npackage t\n",
+		"mod/internal/_t/vendor/v/env_tagged.go": taggedEnvFile("GOMAIL_TEST_SKIPPED_VENDOR"),
+		"mod/internal/.u/plain.go":               "package u\n",
+		"mod/.git/HEAD":                          "ref: refs/heads/x.go\n",
+		"mod/.git/refs/heads/x.go":               "0d8e5bd51f1fbd8a2a0e8c86ab2b5ac3a2c5f6a1\n",
+		"mod/vendor/example.com/v/env_tagged.go": taggedEnvFile("GOMAIL_TEST_VENDOR"),
+		"mod/internal/b/b.go":                    "package b\n",
+		"mod/internal/b/vendor/v/env_tagged.go":  taggedEnvFile("GOMAIL_TEST_NESTED_VENDOR"),
+		"outside/pkg/env_tagged.go":              taggedEnvFile("GOMAIL_TEST_OUTSIDE"),
+	})
+	// Without symbolic links (Windows without the right to make them)
+	// the cases with links are left out, the others still run (task 42,
+	// Nacharbeit 42B2). Links made before one failed lie under vendor
+	// and change nothing.
+	linked := true
+	for _, l := range []string{"vendor/example.com/l", "internal/b/vendor/l", "internal/.u/vendor"} {
+		if err := os.Symlink(filepath.Join(outside, "pkg"), filepath.Join(root, filepath.FromSlash(l))); err != nil {
+			t.Logf("no symbolic links here, the cases with links are left out: %v", err)
+			linked = false
+			break
+		}
+	}
+	// skipped is the whole text of a problem of skippedTagged under the
+	// directory top (below root) at the entry at, what was found, as a
+	// pattern.
+	skipped := func(top, at, what string) *regexp.Regexp {
+		top = filepath.Join(root, filepath.FromSlash(top))
+		at = filepath.Join(top, filepath.FromSlash(at))
+		return regexp.MustCompile("^" + regexp.QuoteMeta(at+": ") + what + regexp.QuoteMeta("; go build ./... skips "+top+", but a program may import it, this test does not read it") + "$")
+	}
+	both := regexp.QuoteMeta("build constraint names gomail_test and gomail_dev")
+	want := []*regexp.Regexp{
+		skipped("internal/_t", "both.go", both),
+		skipped("internal/_t", "plus.go", both),
+		skipped("internal/_t", "vendor/v/env_tagged.go", regexp.QuoteMeta("build constraint names gomail_test")),
+		// The error of go/parser in parentheses.
+		skipped(".git", "refs/heads/x.go", `does not parse \(.*x\.go:1:1: expected 'package', found .*\)`),
+	}
+	if linked {
+		want = append(want, skipped("internal/.u", "vendor", regexp.QuoteMeta("symbolic link to a directory")))
+	}
+	reads, problems, err := releaseEnvReads(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, r := range reads {
+		names = append(names, r.name)
+	}
+	if got := strings.Join(names, " "); got != "GOMAIL_TEST_A" {
+		t.Errorf("names read: %s, want GOMAIL_TEST_A", got)
+	}
+	if len(problems) != len(want) {
+		t.Errorf("%d problems, want %d: %q", len(problems), len(want), problems)
+	}
+	for _, w := range want {
+		n := 0
+		for _, p := range problems {
+			if w.MatchString(p) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%d problems matching %s, want 1: %q", n, w, problems)
 		}
 	}
 }
