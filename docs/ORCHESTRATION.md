@@ -785,3 +785,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 22:19 UTC: 42B2 fertig (309fb0b auf f4f4085; Frist für den Start von f, Dumpable vor `asUser` muss 1 sein, `releaseStatErr` auch als Nicht-root, Kommentare, WalkRest ohne Links); Patch `docs/tasks/patches/42b2-309fb0b.patch`. Nachprüfung läuft (mit Blick auf den offenen Punkt „Thread sperren dauert unter extremer Last über 1 s“). 42A Prüfer 1 abnahmefähig (L1 Kommentar).
 - 22:21 UTC: 42A von beiden Prüfern abnahmefähig (je L1 niedrig). Schritte `internal/ceremony` auf `src-n42a` laufen, danach Merge.
 - 22:25 UTC: Check-in ohne Befund (uptime 3 h). **Volllauf `fr-n38` auf 684b76f (Code gleich 2671814): 67/67 grün** (Grundlinie im neuen Container). Nach den Merges von 41C, 42A und 42B folgt ein Volllauf auf dem neuen Stand.
+- 22:26 UTC: **41C zusammengeführt** als 7dcd941 (Client-Schritte grün). Auftrag 41 damit vollständig.
