@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,12 +35,18 @@ import (
 // by a value anyone can guess.
 const fsizeChildEnv = "GOMAIL_STORE_TEST_FSIZE_CHILD"
 
-var fsizeChildToken = flag.String("gomail.fsizechild", "", "token of the child of inFsizeChild (store tests only)")
+var fsizeChildToken = flag.String("gomail.fsizechild", "",
+	"token of the child of inFsizeChild (store tests only)")
 
 // Limits of the child of inFsizeChild: it gets at most fsizeChildMax as
-// its own -test.timeout, and fsizeChildGrace before the deadline of the
-// test process (twice: one for the child to report its timeout before
-// it is killed, one for the test process to report it).
+// its own -test.timeout, and three times fsizeChildGrace lie between
+// that timeout and the deadline of the test process (task 39 A point
+// 3): one for the child to report its timeout before the context kills
+// it, one for WaitDelay (another process may hold the pipe of the
+// output open after the kill), and one for the test process to report
+// the case. So the child is waited
+// for fsizeChildGrace before the deadline of the test process at the
+// latest.
 const (
 	fsizeChildMax   = 3 * time.Minute
 	fsizeChildGrace = 10 * time.Second
@@ -52,32 +60,75 @@ func isFsizeChild() bool {
 
 // fsizeMark is the line that limitFileSize logs in the child once it
 // has lowered the limit; the test process requires it with the token
-// of the child on a PASS, as proof that the body ran there.
+// of the child on a PASS and on a SKIP, as proof that the body ran
+// there.
 func fsizeMark(token string) string {
 	return "RLIMIT_FSIZE lowered in the child " + token
+}
+
+// raceBuild reports whether this test binary was built with -race (its
+// build settings).
+func raceBuild() bool {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range bi.Settings {
+		if s.Key == "-race" {
+			return s.Value == "true"
+		}
+	}
+	return false
+}
+
+// fsizeChildEnviron returns the environment of the child of
+// inFsizeChild with token: that of this process without fsizeChildEnv,
+// and fsizeChildEnv with token. With race, GORACE starts with
+// atexit_sleep_ms=0, followed by GORACE of this process if set (task
+// 39 A point 2): the race runtime of the child does not sleep a second
+// before it exits (the default, to let reports of other goroutines
+// through; a race during the test fails it in the child anyway). The
+// values of this process stay; since a later value wins, so does an
+// atexit_sleep_ms set here.
+func fsizeChildEnviron(token string, race bool) []string {
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, fsizeChildEnv+"=") && (!race || !strings.HasPrefix(e, "GORACE=")) {
+			env = append(env, e)
+		}
+	}
+	if race {
+		gorace := "atexit_sleep_ms=0"
+		if v := os.Getenv("GORACE"); v != "" {
+			gorace += " " + v
+		}
+		env = append(env, "GORACE="+gorace)
+	}
+	return append(env, fsizeChildEnv+"="+token)
 }
 
 // inFsizeChild reports whether this process is the child of
 // inFsizeChild, in which the test t runs itself. In the test process
 // itself it runs t in a child process (this test binary, running only
 // t) and fails t with the output of the child unless the child passed
-// t with the mark of limitFileSize, or skips t with the SKIP line and
-// the reason when the child skipped t; it returns false then. A test
-// that lowers RLIMIT_FSIZE (limitFileSize) runs only in such a child:
-// the limit holds for the whole process, and with the test cache on,
-// go test makes the test process write each file it opens or stats and
-// each variable it reads to a log file of its own (-test.testlogfile);
-// under the lowered limit that write fails and the package fails
-// although every test passed (task 36 A3). The child gets no
-// -test.testlogfile, writes its output only to a pipe, and gets the
-// environment of this process, so the variables it reads are those
-// read here; it gets -test.gocoverdir of this process if set, so that
-// what runs only in the child counts for -cover and -coverprofile. The
-// child has a deadline fsizeChildGrace before that of t and its own
-// -test.timeout another fsizeChildGrace before, and gets SIGKILL when
-// the thread that started it ends (Pdeathsig; this goroutine keeps the
-// thread until the child is waited for).
-func inFsizeChild(t *testing.T) bool {
+// t with the mark of limitFileSize, or skipped t with that mark and
+// mayskip is true; it skips t then with the SKIP line and the reason,
+// and returns false. A test that lowers RLIMIT_FSIZE (limitFileSize)
+// runs only in such a child: the limit holds for the whole process, and
+// with the test cache on, go test makes the test process write each
+// file it opens or stats and each variable it reads to a log file of
+// its own (-test.testlogfile); under the lowered limit that write fails
+// and the package fails although every test passed (task 36 A3). The
+// child gets no -test.testlogfile, writes its output only to a pipe,
+// and gets the environment of this process (fsizeChildEnviron), so the
+// variables it reads are those read here; it gets -test.gocoverdir of
+// this process if set, so that what runs only in the child counts for
+// -cover and -coverprofile, and -test.short and -test.cpu as below. The
+// child has its own -test.timeout and a deadline of its context, both
+// before that of t (fsizeChildGrace), and gets SIGKILL when the thread
+// that started it ends (Pdeathsig; this goroutine keeps the thread
+// until the child is waited for).
+func inFsizeChild(t *testing.T, mayskip bool) bool {
 	t.Helper()
 	if isFsizeChild() {
 		return true
@@ -94,25 +145,31 @@ func inFsizeChild(t *testing.T) bool {
 	budget := fsizeChildMax
 	if d, ok := t.Deadline(); ok {
 		left := time.Until(d)
-		if left-2*fsizeChildGrace <= 0 {
+		if left-3*fsizeChildGrace <= 0 {
 			t.Fatalf("%v left until the deadline, too little for the child", left)
 		}
-		budget = min(budget, left-2*fsizeChildGrace)
+		budget = min(budget, left-3*fsizeChildGrace)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), budget+fsizeChildGrace)
 	defer cancel()
-	args := []string{"-test.run=" + strings.Join(parts, "/"), "-test.count=1", "-test.v",
+	// -test.v=test2json marks the framing lines of the child for
+	// fsizeChildVerdict.
+	args := []string{"-test.run=" + strings.Join(parts, "/"), "-test.count=1", "-test.v=test2json",
 		"-test.timeout=" + budget.String(), "-gomail.fsizechild=" + token}
 	if f := flag.Lookup("test.gocoverdir"); f != nil && f.Value.String() != "" {
 		args = append(args, "-test.gocoverdir="+f.Value.String())
 	}
-	cmd := exec.CommandContext(ctx, os.Args[0], args...)
-	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, fsizeChildEnv+"=") {
-			cmd.Env = append(cmd.Env, e)
-		}
+	// -test.short as here, and of -test.cpu only the value of this run
+	// (task 39 A point 4): the test process runs t once for each value,
+	// and the child runs t once.
+	if testing.Short() {
+		args = append(args, "-test.short")
 	}
-	cmd.Env = append(cmd.Env, fsizeChildEnv+"="+token)
+	if f := flag.Lookup("test.cpu"); f != nil && f.Value.String() != "" {
+		args = append(args, "-test.cpu="+strconv.Itoa(runtime.GOMAXPROCS(0)))
+	}
+	cmd := exec.CommandContext(ctx, os.Args[0], args...)
+	cmd.Env = fsizeChildEnviron(token, raceBuild())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.WaitDelay = fsizeChildGrace
 	runtime.LockOSThread()
@@ -121,7 +178,7 @@ func inFsizeChild(t *testing.T) bool {
 	if err != nil && ctx.Err() != nil {
 		err = fmt.Errorf("%w (%w after %v)", err, ctx.Err(), budget+fsizeChildGrace)
 	}
-	skip, verr := fsizeChildVerdict(t.Name(), token, out, err)
+	skip, verr := fsizeChildVerdict(t.Name(), token, mayskip, out, err)
 	switch {
 	case verr != nil:
 		t.Fatal(verr)
@@ -131,35 +188,86 @@ func inFsizeChild(t *testing.T) bool {
 	return false
 }
 
+// fsizeLogLine is the start of a log line of a test (t.Log, t.Skip and
+// so on) in the output of the child; the further lines of a log of
+// several lines are indented by four more spaces.
+var fsizeLogLine = regexp.MustCompile(`^    [^ \t:]+\.go:[0-9]+: `)
+
 // fsizeChildVerdict judges the output out and the error runErr of the
-// child of inFsizeChild that ran the test name with token: an error
-// with the output of the child unless it passed name, with the PASS
-// line at the start of a line (after the indent) and the mark of
-// limitFileSize with token as a log line; or, when it skipped name,
-// the SKIP line and the log lines of the child but the mark (the
-// reason), and no error.
-func fsizeChildVerdict(name, token string, out []byte, runErr error) (skip string, err error) {
+// child of inFsizeChild that ran the test name with token; mayskip
+// tells whether name may skip. The child runs with -test.v=test2json:
+// each line of the framing of testing (=== RUN, --- PASS, --- SKIP and
+// so on) starts with the marker of test2json (^V), and no log line of
+// the child does, nor a further line of a log of several lines (task
+// 39 A point 5). So only the child itself, not a log, makes a PASS or
+// SKIP line. The verdict is an error with the output of the child
+// unless the child passed name, with its PASS line and the mark of
+// limitFileSize with token as a log line of its own; or, when the child
+// skipped name, the SKIP line and the reason (skipReason), and no error
+// if the mark is there and name may skip (task 39 A point 1: the body
+// ran up to limitFileSize; a child that skips without it, or a test
+// that skips but may not, fails).
+func fsizeChildVerdict(name, token string, mayskip bool, out []byte,
+	runErr error) (skip string, err error) {
 	if runErr != nil {
-		return "", fmt.Errorf("child: %v\n%s", runErr, out)
+		return "", fmt.Errorf("child: %v\n%s", runErr, quoteChild(out))
 	}
-	q := regexp.QuoteMeta(name)
-	logLine := regexp.MustCompile(`^[ \t]+[^ \t:]+\.go:[0-9]+: `)
-	if m := regexp.MustCompile(`(?m)^[ \t]*--- SKIP: ` + q + ` \([^)\n]*\)$`).Find(out); m != nil {
-		lines := []string{strings.TrimLeft(string(m), " \t")}
-		for _, l := range strings.Split(string(out), "\n") {
-			if logLine.MatchString(l) && !strings.HasSuffix(l, ": "+fsizeMark(token)) {
-				lines = append(lines, l)
-			}
+	result := func(r string) []byte {
+		q := regexp.QuoteMeta(name)
+		return regexp.MustCompile(`(?m)^\x16--- ` + r + `: ` + q + ` \([^)\n]*\)$`).Find(out)
+	}
+	m := regexp.QuoteMeta(fsizeMark(token))
+	mark := regexp.MustCompile(`(?m)^    [^ \t:]+\.go:[0-9]+: ` + m + `$`).Match(out)
+	if line := result("SKIP"); line != nil {
+		switch {
+		case !mayskip:
+			return "", fmt.Errorf("child skipped %s, which may not skip:\n%s", name, quoteChild(out))
+		case !mark:
+			return "", fmt.Errorf("child skipped %s without the mark of limitFileSize:\n%s",
+				name, quoteChild(out))
 		}
-		return strings.Join(lines, "\n"), nil
+		return "child: " + string(line[1:]) + skipReason(token, out), nil
 	}
-	if !regexp.MustCompile(`(?m)^[ \t]*--- PASS: ` + q + ` \([^)\n]*\)$`).Match(out) {
-		return "", fmt.Errorf("child did not pass %s:\n%s", name, out)
+	if result("PASS") == nil {
+		return "", fmt.Errorf("child did not pass %s:\n%s", name, quoteChild(out))
 	}
-	if !regexp.MustCompile(`(?m)^[ \t]+[^ \t:]+\.go:[0-9]+: ` + regexp.QuoteMeta(fsizeMark(token)) + `$`).Match(out) {
-		return "", fmt.Errorf("child passed %s without the mark of limitFileSize:\n%s", name, out)
+	if !mark {
+		return "", fmt.Errorf("child passed %s without the mark of limitFileSize:\n%s",
+			name, quoteChild(out))
 	}
 	return "", nil
+}
+
+// skipReason returns the reason of a SKIP in out, the output of the
+// child of inFsizeChild with token: each log line of the child but the
+// mark, with its further lines, each line behind "\n| " without the
+// indent of four spaces of testing.
+func skipReason(token string, out []byte) string {
+	var b strings.Builder
+	keep := false
+	for _, l := range strings.Split(string(out), "\n") {
+		switch {
+		case fsizeLogLine.MatchString(l):
+			keep = !strings.HasSuffix(l, ": "+fsizeMark(token))
+		case !strings.HasPrefix(l, "        "):
+			keep = false
+		}
+		if keep {
+			b.WriteString("\n| " + l[4:])
+		}
+	}
+	return b.String()
+}
+
+// quoteChild returns out, the output of the child of inFsizeChild, with
+// each line behind "| " and without the markers of test2json (task 39
+// A point 6): test2json reads a line "--- PASS: " or "--- FAIL: " (also
+// indented) or "=== RUN" in the output of this process as an event of
+// the tests of this process, unless it requires a marker (go test
+// -json, once it has seen one); behind "| ", no line of the child is.
+func quoteChild(out []byte) string {
+	s := strings.TrimSuffix(strings.ReplaceAll(string(out), "\x16", ""), "\n")
+	return "| " + strings.ReplaceAll(s, "\n", "\n| ")
 }
 
 // requireFsizeChild fails t at once unless this process is the child
@@ -202,7 +310,8 @@ func limitFileSize(t *testing.T) (restore func()) {
 			t.Errorf("RLIMIT_FSIZE not put back: %v", err)
 		}
 	}
-	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 0, Max: old.Max}); err != nil {
+	limit := syscall.Rlimit{Cur: 0, Max: old.Max}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Error(err)
 		return func() {}
 	}
@@ -211,41 +320,111 @@ func limitFileSize(t *testing.T) (restore func()) {
 	return restore
 }
 
-// TestFsizeChildVerdict (task 37 A points 3, 4 and 7): the test process
-// takes a PASS of the child only from a PASS line at the start of a line
-// with the mark of the token, and shows on a SKIP only the SKIP line and
-// the reason.
+// TestFsizeChildVerdict (task 37 A points 3, 4 and 7; task 39 A points
+// 1, 5 and 6): the test process takes a PASS or a SKIP of the child
+// only from a line of the framing (with the marker of test2json) and
+// with the mark of the token as a log line of its own, a SKIP only from
+// a test that may skip, and shows on a SKIP only the SKIP line and the
+// reason, also of several lines. The output of the child is in the
+// error and in the reason only behind "| ".
 func TestFsizeChildVerdict(t *testing.T) {
-	const name, tok = "TestX/create/fifo", "0123abcd"
-	run := "=== RUN   TestX\n=== RUN   TestX/create\n=== RUN   TestX/create/fifo\n"
-	mark := "    fsroot36a_linux_test.go:208: " + fsizeMark(tok) + "\n"
-	pass := "--- PASS: TestX (0.01s)\n    --- PASS: TestX/create (0.01s)\n        --- PASS: TestX/create/fifo (0.01s)\nPASS\n"
+	const name, tok, m = "TestX/create/device", "0123abcd", "\x16"
+	run := m + "=== RUN   TestX\n" + m + "=== RUN   TestX/create\n" + m + "=== RUN   " + name + "\n"
+	mark := "    fsroot36a_linux_test.go:300: " + fsizeMark(tok) + "\n"
+	end := m + "=== NAME  TestX/create\n" + m + "--- PASS: TestX/create (0.01s)\n" +
+		m + "=== NAME  TestX\n" + m + "--- PASS: TestX (0.01s)\n" + m + "=== NAME  \n" + m + "PASS\n"
+	pass := m + "--- PASS: " + name + " (0.01s)\n" + end
+	skipped := m + "--- SKIP: " + name + " (0.00s)\n" + end
+	reason := "    fsroot36a_linux_test.go:322: no device without CAP_MKNOD\n"
+	const skipLine = "child: --- SKIP: " + name + " (0.00s)"
+	framing := regexp.MustCompile(`(?m)^(\x16| *--- | *=== )`)
 	for _, c := range []struct {
 		what, out string
 		runErr    error
+		mayskip   bool
 		skip      string
 		ok        bool
 	}{
-		{"pass", run + mark + pass, nil, "", true},
-		{"exit error", run + mark + pass, errors.New("exit status 1"), "", false},
-		{"no PASS line", run + mark + "--- PASS: TestX (0.01s)\nPASS\n", nil, "", false},
-		{"PASS line in a log", run + mark + "    x_test.go:1: --- PASS: TestX/create/fifo (0.01s)\nPASS\n", nil, "", false},
-		{"PASS of another test", run + mark + "        --- PASS: TestX/create/fifo2 (0.01s)\nPASS\n", nil, "", false},
-		{"no mark", run + pass, nil, "", false},
-		{"mark of another token", run + "    fsroot36a_linux_test.go:208: " + fsizeMark("ffff") + "\n" + pass, nil, "", false},
-		{"mark not a log line", run + fsizeMark(tok) + "\n" + pass, nil, "", false},
-		{"skip", run + mark + "    fsroot36a_linux_test.go:168: no device without CAP_MKNOD\n" +
-			"--- PASS: TestX (0.01s)\n    --- PASS: TestX/create (0.01s)\n        --- SKIP: TestX/create/fifo (0.00s)\nPASS\n", nil,
-			"--- SKIP: TestX/create/fifo (0.00s)\n    fsroot36a_linux_test.go:168: no device without CAP_MKNOD", true},
-		{"SKIP line in a log", run + mark + "    x_test.go:1: --- SKIP: TestX/create/fifo (0.00s)\n" + pass, nil,
-			"", true},
+		{"pass", run + mark + pass, nil, false, "", true},
+		{"pass of a test that may skip", run + mark + pass, nil, true, "", true},
+		{"exit error", run + mark + pass, errors.New("exit status 1"), true, "", false},
+		{"no PASS line", run + mark + end, nil, true, "", false},
+		{"PASS line without the marker", run + mark + "--- PASS: " + name + " (0.01s)\n" + end,
+			nil, true, "", false},
+		{"PASS line in a log",
+			run + mark + "    x_test.go:1: " + m + "--- PASS: " + name + " (0.01s)\n" + end,
+			nil, true, "", false},
+		{"PASS line in a further line of a log",
+			run + mark + "    x_test.go:1: a\n        --- PASS: " + name + " (0.01s)\n" + end,
+			nil, true, "", false},
+		{"PASS of another test", run + mark + m + "--- PASS: " + name + "2 (0.01s)\n" + end,
+			nil, true, "", false},
+		{"no mark", run + pass, nil, true, "", false},
+		{"mark of another token",
+			run + "    fsroot36a_linux_test.go:300: " + fsizeMark("ffff") + "\n" + pass,
+			nil, true, "", false},
+		{"mark not a log line", run + fsizeMark(tok) + "\n" + pass, nil, true, "", false},
+		{"mark in a further line of a log",
+			run + "    x_test.go:1: a\n        fsroot36a_linux_test.go:300: " + fsizeMark(tok) + "\n" + pass,
+			nil, true, "", false},
+		{"skip", run + mark + reason + skipped, nil, true,
+			skipLine + "\n| fsroot36a_linux_test.go:322: no device without CAP_MKNOD", true},
+		{"skip of several lines",
+			run + mark + "    x_test.go:1: no device\n        without CAP_MKNOD\n" +
+				"    x_test.go:2: and\n        --- PASS: " + name + " (0.01s)\n" + skipped, nil, true,
+			skipLine + "\n| x_test.go:1: no device\n|     without CAP_MKNOD\n| x_test.go:2: and\n" +
+				"|     --- PASS: " + name + " (0.01s)", true},
+		{"skip without the mark", run + reason + skipped, nil, true, "", false},
+		{"skip of a test that may not skip", run + mark + reason + skipped, nil, false, "", false},
+		{"SKIP line in a log",
+			run + mark + "    x_test.go:1: " + m + "--- SKIP: " + name + " (0.00s)\n" + pass,
+			nil, true, "", true},
+		{"SKIP line in a further line of a log",
+			run + mark + "    x_test.go:1: a\n        --- SKIP: " + name + " (0.00s)\n" + pass,
+			nil, true, "", true},
 	} {
-		skip, err := fsizeChildVerdict(name, tok, []byte(c.out), c.runErr)
+		skip, err := fsizeChildVerdict(name, tok, c.mayskip, []byte(c.out), c.runErr)
 		if (err == nil) != c.ok || skip != c.skip {
 			t.Errorf("%s: skip %q, err %v; want skip %q, ok %v", c.what, skip, err, c.skip, c.ok)
 		}
-		if err != nil && !strings.Contains(err.Error(), c.out) {
+		if err != nil && !strings.Contains(err.Error(), "\n"+quoteChild([]byte(c.out))) {
 			t.Errorf("%s: the output of the child is not in the error: %v", c.what, err)
+		}
+		// No line of the error or of the reason is one of the framing
+		// for test2json, also not without a marker.
+		if err != nil && framing.MatchString(err.Error()) || framing.MatchString(skip) {
+			t.Errorf("%s: a line of the framing in the error or the reason: %q, %q", c.what, err, skip)
+		}
+	}
+}
+
+// TestFsizeChildEnviron (task 39 A point 2): the child gets the
+// environment of this process with fsizeChildEnv set to its token
+// only, and with race GORACE with atexit_sleep_ms=0 first and the
+// values of this process behind.
+func TestFsizeChildEnviron(t *testing.T) {
+	t.Setenv(fsizeChildEnv, "1")
+	for _, c := range []struct {
+		gorace string
+		race   bool
+		want   string
+	}{
+		{"halt_on_error=1 atexit_sleep_ms=10", false, "halt_on_error=1 atexit_sleep_ms=10"},
+		{"halt_on_error=1 atexit_sleep_ms=10", true,
+			"atexit_sleep_ms=0 halt_on_error=1 atexit_sleep_ms=10"},
+		{"", true, "atexit_sleep_ms=0"},
+	} {
+		t.Setenv("GORACE", c.gorace)
+		env := fsizeChildEnviron("tok", c.race)
+		got := map[string][]string{}
+		for _, e := range env {
+			k, v, _ := strings.Cut(e, "=")
+			got[k] = append(got[k], v)
+		}
+		if len(env) != len(os.Environ()) || !slices.Equal(got[fsizeChildEnv], []string{"tok"}) ||
+			!slices.Equal(got["GORACE"], []string{c.want}) ||
+			!slices.Equal(got["PATH"], []string{os.Getenv("PATH")}) {
+			t.Errorf("GORACE %q, race %v: %q", c.gorace, c.race, env)
 		}
 	}
 }
@@ -260,7 +439,8 @@ func TestFsizeChildVerdict(t *testing.T) {
 // without one the temporary file is removed and nothing is left. A
 // mutant that removes the temporary name on the error without looking
 // at it removes the foreign entry. Each case runs in a child process
-// (inFsizeChild), and its body only there (requireFsizeChild).
+// (inFsizeChild), and its body only there (requireFsizeChild); only the
+// kind "device" may skip (a device without CAP_MKNOD).
 func TestWriteTempInErrorSwapped(t *testing.T) {
 	kinds := []string{"none", "removed"}
 	for _, k := range foreignKinds {
@@ -269,7 +449,7 @@ func TestWriteTempInErrorSwapped(t *testing.T) {
 	for _, fn := range []string{"replace", "write", "create"} {
 		for ki, kind := range kinds {
 			t.Run(fn+"/"+kind, func(t *testing.T) {
-				if !inFsizeChild(t) {
+				if !inFsizeChild(t, kind == "device") {
 					return
 				}
 				requireFsizeChild(t)
