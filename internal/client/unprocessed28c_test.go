@@ -389,3 +389,112 @@ func TestUnprocessedUnreadableMany(t *testing.T) {
 		t.Fatalf("end: warnings %q", w)
 	}
 }
+
+// TestUnprocessedUnreadableAcrossEpochs: the mails that one call of
+// Search or Index cannot read count together over all epochs of the
+// call, not per epoch (review 28C2, mutant P8): five in epoch 1 and five
+// in epoch 2 give the one warning for ten mails, which names the first
+// five met (those of epoch 1), not ten warnings for single mails.
+func TestUnprocessedUnreadableAcrossEpochs(t *testing.T) {
+	f := newFixture(t)
+	const n = 10
+	first := map[store.ID]bool{} // the mails of epoch 1
+	for i := 0; i < n; i++ {
+		if i == n/2 {
+			// Epoch 2 begins on November 1.
+			list, err := f.u.Client.List(f.mbx, store.ID{})
+			if err != nil || len(list) != i {
+				t.Fatal(len(list), err)
+			}
+			for _, m := range list {
+				first[m.ID] = true
+			}
+			f.env.Clock.Set(time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC))
+		}
+		f.send(t, envFrom, "From: s@x.example\r\nTo: "+longList(140)+"\r\nSubject: "+fmt.Sprintf("u%02d", i)+"\r\n\r\nbody\r\n")
+	}
+	if pendingCount(t, f.env, f.mbx, 1) != n/2 || pendingCount(t, f.env, f.mbx, 2) != n/2 {
+		t.Fatal("five markers in each epoch expected")
+	}
+	inbox := f.inbox(t)
+	list, err := f.u.Client.List(f.mbx, store.ID{})
+	if err != nil || len(list) != n {
+		t.Fatal(len(list), err)
+	}
+	var paths []string
+	for _, m := range list {
+		if !client.MetaCut(m.Meta) {
+			t.Fatal("not cut")
+		}
+		paths = append(paths, f.env.Store.MailFile(f.mbx, inbox, m.ID))
+	}
+	f.u.Client.Close()
+	armed := false
+	client.SetLogHook(t, func(l translog.Log) translog.Log {
+		return &swapLog{Log: l, paths: &paths, armed: &armed, fail: func(err error) { t.Error(err) }}
+	})
+	var met []store.ID
+	client.SetUnprocessedOpenHook(t, func(id store.ID) { met = append(met, id) })
+	c, err := client.Open(f.env.ClientConfig(f.u.Dir), testenv.Passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	restore := func() {
+		t.Helper()
+		if armed {
+			t.Fatal("the mail files were not replaced since the listing")
+		}
+		for _, p := range paths {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(p+".away", p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// check checks that the mails of epoch 1 were met first and that the
+	// warnings are the one for the n mails met, naming the first five.
+	check := func(stage string) {
+		t.Helper()
+		if len(met) != n {
+			t.Fatalf("%s: %d mails opened, want %d", stage, len(met), n)
+		}
+		var named []string
+		for i, id := range met {
+			if first[id] != (i < n/2) {
+				t.Fatalf("%s: mail %d met, %s, is of the other epoch", stage, i, id)
+			}
+			if i < 5 {
+				named = append(named, id.String())
+			}
+		}
+		want := fmt.Sprintf("WARNUNG: %d Mails lassen sich nicht lesen (Datei nicht lesbar); die ersten: %s. "+
+			"Ihre Einträge in pending/ bleiben für einen späteren Index-Lauf liegen; bis dahin gelten die Suchbegriffe ihrer Metadaten.",
+			n, strings.Join(named, ", "))
+		if w := f.env.Warnings.Take(); len(w) != 1 || w[0] != want {
+			t.Fatalf("%s: warnings %q, want %q", stage, w, want)
+		}
+		met = nil
+	}
+	f.env.Warnings.Take()
+	armed = true
+	if got := search(t, c, f.mbx, "to:addr000@recipients.example", ""); strings.Count(got, ",") != n-1 {
+		t.Fatalf("search: %q", got)
+	}
+	restore()
+	check("search")
+	armed = true
+	if got, err := c.Index(f.mbx); err != nil || got != 0 {
+		t.Fatal(got, err)
+	}
+	restore()
+	check("index")
+	if got, err := c.Index(f.mbx); err != nil || got != n {
+		t.Fatal(got, err)
+	}
+	if w := f.env.Warnings.Take(); len(w) != 0 {
+		t.Fatalf("end: warnings %q", w)
+	}
+}
