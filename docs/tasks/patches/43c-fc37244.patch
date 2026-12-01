@@ -1,0 +1,512 @@
+From fc37244c8144b584300af9cdf6b1900d1f2224ff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 23:09:20 +0000
+Subject: [PATCH] store, ceremony: tests: start check by flag, fill reason,
+ raceEnabled
+
+- store: init leaves out the check at the start only when os.Args hold
+  -gomail.fsizechild=<value of the variable> (review of 41B2, N1);
+  TestNoEmptyReadChildEnv also compares the flag name, checks the
+  length of vs.Values, requires the check in the test process and
+  covers leaveOutStartCheck43c; the child fails if the check ran there.
+- store: fillExt4 returns its reason (fillExt4Why); a directory that
+  grew during the fill names a block that became free (review of 40A,
+  L1 of the second reviewer); new TestFillExt4BlockFreed.
+- ceremony: comment of TestSwapWords (only GOARCH=386 of the full run
+  checks every word), comment on the index 0x01; new TestRaceEnabled
+  checks raceEnabled against the build settings (review of 42A, L1).
+
+Task: docs/tasks/43-nach-m1-nacht5e.md (Paket 43C)
+---
+ internal/ceremony/race43c_test.go       |  37 ++++++++
+ internal/ceremony/typo30a_test.go       |  13 ++-
+ internal/store/fs28d_test.go            | 116 +++++++++++++++++++-----
+ internal/store/fsroot36a2_linux_test.go | 112 ++++++++++++++++++-----
+ internal/store/fsroot36a_linux_test.go  |  34 ++++---
+ 5 files changed, 249 insertions(+), 63 deletions(-)
+ create mode 100644 internal/ceremony/race43c_test.go
+
+diff --git a/internal/ceremony/race43c_test.go b/internal/ceremony/race43c_test.go
+new file mode 100644
+index 0000000..f71e173
+--- /dev/null
++++ b/internal/ceremony/race43c_test.go
+@@ -0,0 +1,37 @@
++package ceremony
++
++import (
++	"runtime"
++	"runtime/debug"
++	"testing"
++)
++
++// TestRaceEnabled (task 43 C point 3; review of task 42 A, L1 of the
++// second reviewer): raceEnabled, by which TestSwapWords checks fewer
++// words, is true exactly when this test binary was built with -race, as
++// its build settings record it (as raceBuild of the store tests).
++// Swapped values or build constraints in race_on_test.go and
++// race_off_test.go would make a run without the race detector check
++// fewer words without a failure. The setting GOARCH shows that the
++// settings are those of this build.
++func TestRaceEnabled(t *testing.T) {
++	bi, ok := debug.ReadBuildInfo()
++	if !ok {
++		t.Fatal("no build information in the test binary")
++	}
++	race, arch := false, ""
++	for _, s := range bi.Settings {
++		switch s.Key {
++		case "-race":
++			race = s.Value == "true"
++		case "GOARCH":
++			arch = s.Value
++		}
++	}
++	if arch != runtime.GOARCH {
++		t.Fatalf("build settings with GOARCH %q, want %q", arch, runtime.GOARCH)
++	}
++	if raceEnabled != race {
++		t.Fatalf("raceEnabled is %v, but the test binary was built with -race %v", raceEnabled, race)
++	}
++}
+diff --git a/internal/ceremony/typo30a_test.go b/internal/ceremony/typo30a_test.go
+index 9888418..e317f54 100644
+--- a/internal/ceremony/typo30a_test.go
++++ b/internal/ceremony/typo30a_test.go
+@@ -51,8 +51,11 @@ func swapWords(t testing.TB, words []string, i int) []string {
+ // word with the whole list (keys.LookupWord, constant time); under the
+ // race detector, every word took 21 s instead of 3 s for words 1 and 4
+ // (on a busy machine). The race detector finds nothing here (one
+-// goroutine, no shared state); the other runs (go test, GOARCH=386)
+-// check every word (task 42A).
++// goroutine, no shared state); each run without it checks every word
++// (task 42A): go test without -race, and GOARCH=386, where -race is not
++// available. Of the steps of the full run (race and race with tags,
++// GOARCH=386 with tags), only GOARCH=386 does (review of task 42 A, L1
++// of the first reviewer). TestRaceEnabled checks raceEnabled.
+ func TestSwapWords(t *testing.T) {
+ 	for i := 0; i < shamir.ShareWords-2; i++ {
+ 		if raceEnabled && i != 0 && i != 3 {
+@@ -141,8 +144,10 @@ func equalWordsShare(t *testing.T, i, j int) []string {
+ 	// Threshold 2 and index 0x81: word 1 copied to word 3 makes the
+ 	// threshold at least 4, to word 4 clears all bits of the index but
+ 	// the first; word 2 copied to word 3 makes it 0x47, to word 4 the
+-	// index 0xe8, word 3 to word 4 the index 0x80 (0x01 with the bit
+-	// facing a zero bit cleared). ShareFromWords below checks.
++	// index 0xe8, word 3 to word 4 the index 0x80. Copied to word 30,
++	// word 3 loses its last two bits, which face the two zero bits there:
++	// the last of the threshold (0 already) and the first of the index,
++	// which leaves the index 0x01. ShareFromWords below checks.
+ 	p := make([]byte, shamir.ShareSize)
+ 	p[0], p[1], p[2], p[3], p[4] = 1, 0x5a, 0x3c, 2, 0x81
+ 	y := sha256.Sum256([]byte("task 33C share"))
+diff --git a/internal/store/fs28d_test.go b/internal/store/fs28d_test.go
+index 4cf4432..e817f98 100644
+--- a/internal/store/fs28d_test.go
++++ b/internal/store/fs28d_test.go
+@@ -3,6 +3,7 @@ package store
+ import (
+ 	"bytes"
+ 	"errors"
++	"flag"
+ 	"fmt"
+ 	"go/ast"
+ 	"go/format"
+@@ -13,6 +14,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"syscall"
+@@ -132,22 +134,46 @@ func checkNoEmptyReadBy29a(d time.Duration) error {
+ 	}
+ }
+ 
+-// fsizeChildEnv41b is the value of fsizeChildEnv (fsroot36a_linux_test.go,
+-// a file for Linux only; TestNoEmptyReadChildEnv compares the two). The
+-// test process sets it for each child of inFsizeChild.
+-const fsizeChildEnv41b = "GOMAIL_STORE_TEST_FSIZE_CHILD"
++// fsizeChildEnv41b and fsizeChildFlag43c are the values of
++// fsizeChildEnv and fsizeChildFlag (fsroot36a_linux_test.go, a file for
++// Linux only; TestNoEmptyReadChildEnv compares them). The test process
++// sets the variable for each child of inFsizeChild and passes the flag
++// with the same token, as one argument "-gomail.fsizechild=<token>".
++const (
++	fsizeChildEnv41b  = "GOMAIL_STORE_TEST_FSIZE_CHILD"
++	fsizeChildFlag43c = "gomail.fsizechild"
++)
++
++// startChecked43c is set by init once the check at the start has run
++// and passed: true in the test process, false in a child of
++// inFsizeChild (TestNoEmptyReadChildEnv and inFsizeChild require it).
++var startChecked43c bool
++
++// leaveOutStartCheck43c reports whether init leaves out its check in a
++// process with the arguments args (os.Args without the program) and
++// the value env of fsizeChildEnv41b: only where env is set and args
++// hold the flag of the child with env as its value, as inFsizeChild
++// passes it (task 43 C point 1; review of task 41 B2, N1 of the second
++// reviewer). Flags are not parsed yet in init, so the arguments are
++// read as they are; another spelling of the flag runs the check again,
++// which costs time only. A variable set from outside alone (go test
++// passes no such flag) leaves the check in: the test process must not
++// take itself for a child here either (task 37 A point 6), and without
++// the check at the start a test that reads a real file could hang until
++// -timeout, under -shuffle with no FAIL before it.
++func leaveOutStartCheck43c(args []string, env string) bool {
++	return env != "" && slices.Contains(args, "-"+fsizeChildFlag43c+"="+env)
++}
+ 
+ // init runs the check of TestReadAtMostNoEmptyRead before any test (see
+ // above): a failure ends the test binary here, with status 1, rather
+ // than in a test that hangs. It leaves the check out in a child of
+-// inFsizeChild (task 41 B2): the test process that starts the child is
+-// the same test binary and ran the check at its own start, and
+-// TestWriteTempInErrorSwapped starts 39 children, each of which paid
+-// for it again. Flags are not parsed yet in init, so the variable
+-// alone tells the child; one set from outside the test leaves out only
+-// this check at the start, TestReadAtMostNoEmptyRead still runs it.
++// inFsizeChild (task 41 B2, leaveOutStartCheck43c): the test process
++// that starts the child is the same test binary and ran the check at
++// its own start, and TestWriteTempInErrorSwapped starts 39 children,
++// each of which paid for it again.
+ func init() {
+-	if os.Getenv(fsizeChildEnv41b) != "" {
++	if leaveOutStartCheck43c(os.Args[1:], os.Getenv(fsizeChildEnv41b)) {
+ 		return
+ 	}
+ 	if err := checkNoEmptyReadBy29a(noEmptyReadDeadline29a); err != nil {
+@@ -155,6 +181,7 @@ func init() {
+ 			"so a test that reads a real file could hang: %v\n", err)
+ 		os.Exit(1)
+ 	}
++	startChecked43c = true
+ }
+ 
+ // TestReadAtMostNoEmptyRead (review 28D2, finding 2): readAtMost never
+@@ -171,19 +198,24 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
+ 	}
+ }
+ 
+-// TestNoEmptyReadChildEnv: fsizeChildEnv41b, by which init leaves out
+-// its check in a child of inFsizeChild, is the name of the variable the
+-// test process sets for the child, fsizeChildEnv; that constant is
+-// declared in a file for Linux only, so the test reads it from the
+-// source. Were the two different, the children would only run the
+-// check again.
++// TestNoEmptyReadChildEnv: fsizeChildEnv41b and fsizeChildFlag43c, by
++// which init leaves out its check in a child of inFsizeChild, are the
++// name of the variable the test process sets for the child,
++// fsizeChildEnv, and the name of the flag it passes, fsizeChildFlag;
++// those constants are declared in a file for Linux only, so the test
++// reads them from the source (and on Linux finds the flag registered
++// under that name). Were they different, the children would only run
++// the check again. The test process, where this test runs, ran the
++// check at its start also when the variable is set from outside, and
++// leaveOutStartCheck43c leaves it out only for the variable together
++// with the flag of the child holding its value (task 43 C point 1).
+ func TestNoEmptyReadChildEnv(t *testing.T) {
+ 	fset := token.NewFileSet()
+ 	f, err := parser.ParseFile(fset, "fsroot36a_linux_test.go", nil, 0)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	var vals []string
++	vals := map[string][]string{}
+ 	for _, d := range f.Decls {
+ 		gd, ok := d.(*ast.GenDecl)
+ 		if !ok || gd.Tok != token.CONST {
+@@ -192,23 +224,61 @@ func TestNoEmptyReadChildEnv(t *testing.T) {
+ 		for _, sp := range gd.Specs {
+ 			vs := sp.(*ast.ValueSpec)
+ 			for i, n := range vs.Names {
+-				if n.Name != "fsizeChildEnv" {
++				if n.Name != "fsizeChildEnv" && n.Name != "fsizeChildFlag" {
+ 					continue
+ 				}
++				if len(vs.Values) != len(vs.Names) {
++					t.Fatalf("%s at %s has no value of its own", n.Name, fset.Position(n.Pos()))
++				}
+ 				lit, ok := vs.Values[i].(*ast.BasicLit)
+ 				if !ok || lit.Kind != token.STRING {
+-					t.Fatalf("fsizeChildEnv at %s is not a string literal", fset.Position(n.Pos()))
++					t.Fatalf("%s at %s is not a string literal", n.Name, fset.Position(n.Pos()))
+ 				}
+ 				v, err := strconv.Unquote(lit.Value)
+ 				if err != nil {
+ 					t.Fatal(err)
+ 				}
+-				vals = append(vals, v)
++				vals[n.Name] = append(vals[n.Name], v)
+ 			}
+ 		}
+ 	}
+-	if len(vals) != 1 || vals[0] != fsizeChildEnv41b {
+-		t.Fatalf("fsizeChildEnv in fsroot36a_linux_test.go is %q, want once %q", vals, fsizeChildEnv41b)
++	consts := map[string]string{"fsizeChildEnv": fsizeChildEnv41b, "fsizeChildFlag": fsizeChildFlag43c}
++	for name, want := range consts {
++		if v := vals[name]; len(v) != 1 || v[0] != want {
++			t.Errorf("%s in fsroot36a_linux_test.go is %q, want once %q", name, v, want)
++		}
++	}
++	if runtime.GOOS == "linux" && flag.Lookup(fsizeChildFlag43c) == nil {
++		t.Errorf("no flag -%s", fsizeChildFlag43c)
++	}
++	if !startChecked43c {
++		t.Errorf("the check at the start did not run in the test process (%s=%q, arguments %q)",
++			fsizeChildEnv41b, os.Getenv(fsizeChildEnv41b), os.Args[1:])
++	}
++	const tok = "0123456789abcdef0123456789abcdef"
++	arg := "-" + fsizeChildFlag43c + "=" + tok
++	for _, c := range []struct {
++		args []string
++		env  string
++		want bool
++	}{
++		{[]string{"-test.run=^TestX$", arg, "-test.v=test2json"}, tok, true},
++		{[]string{arg}, tok, true},
++		{nil, tok, false},
++		{[]string{"-test.run=^TestX$", "-test.v=test2json"}, tok, false},
++		{[]string{arg}, "", false},
++		{[]string{arg}, "1", false},
++		{[]string{"-" + fsizeChildFlag43c + "=", "-test.count=1"}, "", false},
++		{[]string{"-" + fsizeChildFlag43c + "=1"}, tok, false},
++		{[]string{"-" + fsizeChildFlag43c, tok}, tok, false},
++		{[]string{"-" + arg}, tok, false},
++		{[]string{"-test.run=" + arg}, tok, false},
++		{[]string{arg + "0"}, tok, false},
++		{[]string{"-x" + fsizeChildFlag43c + "=" + tok}, tok, false},
++	} {
++		if got := leaveOutStartCheck43c(c.args, c.env); got != c.want {
++			t.Errorf("arguments %q, variable %q: leaves out %v, want %v", c.args, c.env, got, c.want)
++		}
+ 	}
+ }
+ 
+diff --git a/internal/store/fsroot36a2_linux_test.go b/internal/store/fsroot36a2_linux_test.go
+index fd35898..58b46ef 100644
+--- a/internal/store/fsroot36a2_linux_test.go
++++ b/internal/store/fsroot36a2_linux_test.go
+@@ -172,22 +172,50 @@ func mountSmallExt4(t *testing.T) string {
+ // then empty files with names as long as a temporary name in sub until
+ // its directory has no room for another entry; then it removes free of
+ // them, which leaves room for free entries in sub and none for a new
+-// block of the directory.
+-//
+-// Then it probes what the test needs and skips it, with the reason,
+-// where the file system is not as mountSmallExt4 means it to be: sub
+-// is one block of 1 KiB (no entries in the inode, no index, no second
+-// block), and it has room for free entries of that length again and
+-// then none for a rename to another name of that length (aside). The
+-// entries of the probe are removed again. That leaves the room as it
+-// was unless a block became free between the fill and the probe (seen
+-// with make_hugefiles in mke2fs.conf, after writeback; review of task
+-// 39 C, N1 of the second reviewer): the rename of the probe then gives
+-// sub a second block and fails all the same, so the size of sub is
+-// checked again after the probe. A block that becomes free after that
+-// check is not seen.
++// block of the directory. It skips t, with the reason, where the file
++// system is not as the test needs it (fillExt4Why).
+ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ 	t.Helper()
++	if why := fillExt4Why(t, mnt, sub, free, nil); why != "" {
++		t.Skip("file system not as needed: " + why)
++	}
++}
++
++// fillExt4Why fills the file system of mnt as fillExt4 and returns why
++// it is not as mountSmallExt4 means it to be, or "" if it is; during,
++// if not nil, runs after each entry of the fill with the number of
++// entries so far (TestFillExt4BlockFreed).
++//
++// It probes what the test needs: sub is one block of 1 KiB (no entries
++// in the inode, no index, no second block), and it has room for free
++// entries of that length again and then none for a rename to another
++// name of that length (aside). The entries of the probe are removed
++// again. A block that becomes free after the big file filled the file
++// system (seen with make_hugefiles in mke2fs.conf, after writeback;
++// review of task 39 C, N1 of the second reviewer) can give sub a second
++// block:
++//   - during the fill: sub, one block before it, has more after it; a
++//     directory of one block grows only into a free block (bigalloc is
++//     off, mountSmallExt4), and the reason says so (task 43 C point 2;
++//     review of task 40 A, L1 of the second reviewer). With one free
++//     block the fill ends at the entries of one full block, and sub has
++//     2048 bytes: the block became its second, and the one more that
++//     its index needs was not there (TestFillExt4BlockFreed);
++//   - between the fill and the probe: the rename of the probe gives sub
++//     a second block and fails all the same, so the size of sub is
++//     checked again after the probe.
++//
++// A block that becomes free after that check is not seen.
++func fillExt4Why(t *testing.T, mnt, sub string, free int, during func(n int)) string {
++	t.Helper()
++	fi, err := os.Lstat(sub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if fi.Size() != 1024 {
++		return fmt.Sprintf("its directory has %d bytes before the fill, "+
++			"not one block of 1 KiB (inline data?)", fi.Size())
++	}
+ 	f, err := os.Create(filepath.Join(mnt, "big"))
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -214,18 +242,19 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ 			break
+ 		}
+ 		g.Close()
++		if during != nil {
++			during(i + 1)
++		}
+ 	}
+-	fi, err := os.Lstat(sub)
+-	if err != nil {
++	if fi, err := os.Lstat(sub); err != nil {
+ 		t.Fatal(err)
+-	}
+-	if fi.Size() != 1024 {
+-		t.Skipf("file system not as needed: its directory has %d bytes after %d entries, "+
+-			"not one block of 1 KiB (inline data, an index or more blocks?)", fi.Size(), i)
++	} else if fi.Size() != 1024 {
++		return fmt.Sprintf("its directory grew from one block of 1 KiB to %d bytes during the fill "+
++			"(%d entries): a block became free after the big file filled the file system", fi.Size(), i)
+ 	}
+ 	if i < 2*free+10 {
+-		t.Skipf("file system not as needed: its directory of one block took only %d entries "+
+-			"before ENOSPC, fewer than the %d the test needs", i, 2*free+10)
++		return fmt.Sprintf("its directory of one block took only %d entries before ENOSPC, "+
++			"fewer than the %d the test needs", i, 2*free+10)
+ 	}
+ 	for j := 0; j < free; j++ {
+ 		if err := os.Remove(name(2 + 2*j)); err != nil {
+@@ -236,7 +265,7 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ 	for j := 0; j < free; j++ {
+ 		g, err := os.OpenFile(probe(j), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+ 		if errors.Is(err, syscall.ENOSPC) {
+-			t.Skipf("file system not as needed: its directory has room for %d entries, not %d", j, free)
++			return fmt.Sprintf("its directory has room for %d entries, not %d", j, free)
+ 		}
+ 		if err != nil {
+ 			t.Fatalf("probe: %v", err)
+@@ -245,7 +274,7 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ 	}
+ 	switch err := os.Rename(probe(0), probe(free)); {
+ 	case err == nil:
+-		t.Skipf("file system not as needed: its directory has room for more than %d entries", free)
++		return fmt.Sprintf("its directory has room for more than %d entries", free)
+ 	case !errors.Is(err, syscall.ENOSPC):
+ 		t.Fatalf("probe: %v", err)
+ 	}
+@@ -257,9 +286,42 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ 	if fi, err := os.Lstat(sub); err != nil {
+ 		t.Fatal(err)
+ 	} else if fi.Size() != 1024 {
+-		t.Skipf("file system not as needed: its directory has %d bytes after the probe, "+
++		return fmt.Sprintf("its directory has %d bytes after the probe, "+
+ 			"not one block of 1 KiB (a block became free after the fill?)", fi.Size())
+ 	}
++	return ""
++}
++
++// TestFillExt4BlockFreed (task 43 C point 2): when a block becomes free
++// during the fill of fillExt4 (here: the end of the big file is cut off
++// by one block after the first entry), the reason names that cause, not
++// inline data or an index. Skipped, with the reason, where
++// mountSmallExt4 skips.
++func TestFillExt4BlockFreed(t *testing.T) {
++	mnt := mountSmallExt4(t)
++	sub := filepath.Join(mnt, "d")
++	if err := os.Mkdir(sub, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	big := filepath.Join(mnt, "big")
++	why := fillExt4Why(t, mnt, sub, 2, func(n int) {
++		if n != 1 {
++			return
++		}
++		fi, err := os.Stat(big)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Truncate(big, (fi.Size()-1)/1024*1024); err != nil {
++			t.Fatal(err)
++		}
++	})
++	t.Log(why)
++	const start = "its directory grew from one block of 1 KiB to "
++	const end = ": a block became free after the big file filled the file system"
++	if !strings.HasPrefix(why, start) || !strings.HasSuffix(why, end) {
++		t.Fatalf("reason %q, want %q…%q", why, start, end)
++	}
+ }
+ 
+ // TestDropTempNoSpace (task 36 package A2 points 1 and 3; review of
+diff --git a/internal/store/fsroot36a_linux_test.go b/internal/store/fsroot36a_linux_test.go
+index dfdd6df..63eaa61 100644
+--- a/internal/store/fsroot36a_linux_test.go
++++ b/internal/store/fsroot36a_linux_test.go
+@@ -26,16 +26,21 @@ import (
+ // first reviewer): the error path of writeTempIn with a temporary name
+ // swapped by another process, and FD_CLOEXEC of held.
+ 
+-// fsizeChildEnv and the flag -gomail.fsizechild mark the child process
+-// of inFsizeChild: the test process passes both with the same token,
+-// made by crypto/rand for each child (task 37 A point 6). The flag is
+-// only on the command line of the child; a variable fsizeChildEnv set
+-// from outside (with go test, the flag is empty) never makes the test
+-// process take itself for the child, and the child is not told apart
+-// by a value anyone can guess.
+-const fsizeChildEnv = "GOMAIL_STORE_TEST_FSIZE_CHILD"
++// fsizeChildEnv and the flag fsizeChildFlag (-gomail.fsizechild) mark
++// the child process of inFsizeChild: the test process passes both with
++// the same token, made by crypto/rand for each child (task 37 A point
++// 6). The flag is only on the command line of the child; a variable
++// fsizeChildEnv set from outside (with go test, the flag is empty)
++// never makes the test process take itself for the child, and the
++// child is not told apart by a value anyone can guess. The check at
++// the start of the test binary (init in fs28d_test.go) tells the child
++// by the same two, from the arguments as they are (task 43 C point 1).
++const (
++	fsizeChildEnv  = "GOMAIL_STORE_TEST_FSIZE_CHILD"
++	fsizeChildFlag = "gomail.fsizechild"
++)
+ 
+-var fsizeChildToken = flag.String("gomail.fsizechild", "",
++var fsizeChildToken = flag.String(fsizeChildFlag, "",
+ 	"token of the child of inFsizeChild (store tests only)")
+ 
+ // Limits of the child of inFsizeChild: it gets at most fsizeChildMax as
+@@ -132,10 +137,17 @@ func fsizeChildEnviron(token string, race bool) []string {
+ // before that of t (fsizeChildGrace), and gets SIGKILL when the thread
+ // that started it ends (Pdeathsig; this goroutine keeps the thread
+ // until the child is waited for). The caller sets mayskip only where
+-// this process found itself that t may skip (deviceSkips).
++// this process found itself that t may skip (deviceSkips). In the
++// child it fails t if the check at the start of the test binary ran
++// there (startChecked43c, task 43 C point 1).
+ func inFsizeChild(t *testing.T, mayskip bool) bool {
+ 	t.Helper()
+ 	if isFsizeChild() {
++		// init leaves out its check here (leaveOutStartCheck43c) by
++		// the variable and the flag as passed below.
++		if startChecked43c {
++			t.Fatal("the check at the start of the test binary ran in the child of inFsizeChild")
++		}
+ 		return true
+ 	}
+ 	parts := strings.Split(t.Name(), "/")
+@@ -160,7 +172,7 @@ func inFsizeChild(t *testing.T, mayskip bool) bool {
+ 	// -test.v=test2json marks the framing lines of the child for
+ 	// fsizeChildVerdict.
+ 	args := []string{"-test.run=" + strings.Join(parts, "/"), "-test.count=1", "-test.v=test2json",
+-		"-test.timeout=" + budget.String(), "-gomail.fsizechild=" + token}
++		"-test.timeout=" + budget.String(), "-" + fsizeChildFlag + "=" + token}
+ 	if f := flag.Lookup("test.gocoverdir"); f != nil && f.Value.String() != "" {
+ 		args = append(args, "-test.gocoverdir="+f.Value.String())
+ 	}
+-- 
+2.43.0
+

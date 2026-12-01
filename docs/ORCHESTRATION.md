@@ -794,3 +794,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 22:49 UTC: Volllauf `fr-n42` auf 4e6d9b9 (Code mit den Aufträgen 39 bis 42) gestartet.
 - 22:49 UTC: Auftrag 43 (`docs/tasks/43-nach-m1-nacht5e.md`): 43A `internal/client` Reste 42A (zwei Prüfer), 43B `internal/e2e` Hinweise 30B/32A und Rest 42B2 (ein Prüfer), 43C `internal/store`/`internal/ceremony` Reste 40A, 41B2, 42A (zwei Prüfer). Gestartet parallel zu `fr-n42`.
 - 22:51 UTC: Prüfer 41g abnahmefähig (L1–L3 niedrig). Zusammengeführt als af80eaa.
+- 23:10 UTC: 43C fertig (fc37244 auf a2a7087; init überspringt nur mit dem Flag in `os.Args`, Kinder führen die Startprüfung nie aus, `fillExt4Why` mit wahrer Ursache und `TestFillExt4BlockFreed`, `TestRaceEnabled`, Kommentare); Patch `docs/tasks/patches/43c-fc37244.patch`. Zwei Prüfer laufen. `fr-n42`: 13 ok.
