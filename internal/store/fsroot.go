@@ -293,9 +293,11 @@ func asideErr(root *os.Root, tmp, aside, what string) error {
 // with chattr +a, ...), dropTemp falls back to the way before task 36
 // package A (dropTempInPlace, task 36 package A2 point 1): it looks at
 // the temporary name itself and removes it only if it is the file
-// written. The error of the rename is not reported: aside never existed,
-// and the outcome is that of the unlink, as before. So a full file
-// system or chattr +a refuses nothing that succeeded before.
+// written. The error of the rename is not reported: the file written
+// was never under aside (aside itself may be there: a directory that
+// another process put under it makes os.Root refuse the rename), and
+// the outcome is that of the unlink, as before. So a full file system
+// or chattr +a refuses nothing that succeeded before.
 //
 // It returns nil when the file written is removed. It returns
 // ErrReplacedMeanwhile (asideErr, meanwhileErr) when the temporary name
@@ -325,10 +327,16 @@ func asideErr(root *os.Root, tmp, aside, what string) error {
 //     the second reviewer: 12-36 %). Only a process that may change the
 //     directory can do this, and it gains nothing it could not do with
 //     its own entries; a subdirectory of mode 0700 for aside would shut
-//     out other users, but it is not done (task 36 package A2 point 2:
+//     out other users, but it is not done (task 36 package A2 point 2):
 //     an empty directory would stay in a directory with chattr +a, where
-//     RemoveTempReportIn does not remove it, and its rmdir by name has a
-//     window of its own);
+//     RemoveTempReportIn does not remove it; on a full file system its
+//     mkdir fails sooner than a rename, so the fallback would come more
+//     often; os.Root has no renameat between two descriptors, so the
+//     subdirectory is reached by name: a member of the group of the
+//     directory could swap it (a window of its own), and its rmdir by
+//     name would remove an empty directory that another process put
+//     under its name; against the same user and root 0700 does not help
+//     at all;
 //   - on the fallback, the window of dropTempInPlace;
 //   - the rename replaces an entry that another process put under aside
 //     before it (a directory makes os.Root refuse it, and dropTemp falls
@@ -394,8 +402,9 @@ func (w *written) dropName(root *os.Root, name string, gone func(what string) er
 // of the removal is not reported, as before. If the temporary name is
 // anything else, or missing, nothing of it is removed: the entry
 // belongs to another process and stays (under the name dropTemp moved
-// it to, or under the temporary name), and the error is cause and ErrReplacedMeanwhile (errors.Is
-// holds for both). The windows left are those of dropTemp.
+// it to, or under the temporary name), and the error is cause and
+// ErrReplacedMeanwhile (errors.Is holds for both). The windows left are
+// those of dropTemp.
 func (w *written) removeTemp(root *os.Root, cause error) error {
 	if err := w.dropTemp(root); errors.Is(err, ErrReplacedMeanwhile) {
 		return fmt.Errorf("%w; %w", cause, err)

@@ -119,7 +119,17 @@ func TestDropTempAppendOnly(t *testing.T) {
 // mountSmallExt4 mounts a new ext4 file system of 8 MiB (blocks of 1 KiB,
 // no reserved blocks) from an image in a new directory of the test and
 // returns its root; the test unmounts it when it ends. Skipped where
-// that is not possible: not root, no mkfs.ext4 or mount, no loop device.
+// that is not possible: not root, no mkfs.ext4 or mount, no loop device,
+// a mkfs.ext4 that does not know the features below.
+//
+// The features that change where a directory keeps its entries are
+// turned off whatever mke2fs.conf turns on (review of task 36 A2, H1 of
+// the second reviewer): with inline_data a new directory keeps its
+// first entries in its inode and needs a block of its own after a few
+// of them, and with bigalloc a directory grows inside its cluster after
+// the file system is full, to more blocks with an index (dir_index), so
+// that where a new name goes depends on its hash (fillExt4 checks both
+// all the same).
 func mountSmallExt4(t *testing.T) string {
 	t.Helper()
 	if os.Geteuid() != 0 {
@@ -144,7 +154,7 @@ func mountSmallExt4(t *testing.T) string {
 	if err := os.Truncate(img, 8<<20); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(tools[0], "-q", "-F", "-m", "0", "-b", "1024", "-N", "2048", img).CombinedOutput(); err != nil {
+	if out, err := exec.Command(tools[0], "-q", "-F", "-m", "0", "-b", "1024", "-N", "2048", "-O", "^inline_data,^bigalloc", img).CombinedOutput(); err != nil {
 		t.Skipf("mkfs.ext4: %v %s", err, bytes.TrimSpace(out))
 	}
 	if out, err := exec.Command(tools[1], "-o", "loop", img, mnt).CombinedOutput(); err != nil {
@@ -163,6 +173,14 @@ func mountSmallExt4(t *testing.T) string {
 // its directory has no room for another entry; then it removes free of
 // them, which leaves room for free entries in sub and none for a new
 // block of the directory.
+//
+// Then it probes what the test needs and skips it, with the reason,
+// where the file system is not as mountSmallExt4 means it to be: sub
+// is one block of 1 KiB (no entries in the inode, no index, no second
+// block), and it has room for free entries of that length again and
+// then none for a rename to another name of that length (aside). The
+// entries of the probe are removed again, which leaves the room as it
+// was.
 func fillExt4(t *testing.T, mnt, sub string, free int) {
 	t.Helper()
 	f, err := os.Create(filepath.Join(mnt, "big"))
@@ -192,11 +210,37 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 		}
 		g.Close()
 	}
-	if i < 2*free+10 {
-		t.Fatalf("fill: only %d entries", i)
+	fi, err := os.Lstat(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 1024 || i < 2*free+10 {
+		t.Skipf("file system not as needed: its directory took %d entries and has %d bytes, not one block of 1 KiB (inline data, an index or more blocks?)", i, fi.Size())
 	}
 	for j := 0; j < free; j++ {
 		if err := os.Remove(name(2 + 2*j)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := func(j int) string { return filepath.Join(sub, fmt.Sprintf("p%020d", j)) }
+	for j := 0; j < free; j++ {
+		g, err := os.OpenFile(probe(j), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if errors.Is(err, syscall.ENOSPC) {
+			t.Skipf("file system not as needed: its directory has room for %d entries, not %d", j, free)
+		}
+		if err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		g.Close()
+	}
+	switch err := os.Rename(probe(0), probe(free)); {
+	case err == nil:
+		t.Skipf("file system not as needed: its directory has room for more than %d entries", free)
+	case !errors.Is(err, syscall.ENOSPC):
+		t.Fatalf("probe: %v", err)
+	}
+	for j := 0; j < free; j++ {
+		if err := os.Remove(probe(j)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -215,6 +259,9 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 //     stays (the fallback looks at the name before its unlink);
 //   - "write-create", "write-replace": the write fails with ENOSPC, and
 //     the temporary file is removed (it stayed in 558ce2b).
+//
+// Skipped, with the reason, where the file system cannot be made as the
+// test needs it (mountSmallExt4, fillExt4).
 func TestDropTempNoSpace(t *testing.T) {
 	// A name as long as a temporary name: its entry takes a slot as
 	// large as that of aside.
