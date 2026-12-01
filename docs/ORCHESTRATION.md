@@ -776,3 +776,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 21:25 UTC: Check-in ohne Befund (uptime 2 h, Last bis 27). `fr-n38`: 46 ok, keiner rot. `fr-n41c`: `internal/client` race grün, racetag und 386 laufen.
 - 21:25 UTC: 41A Prüfer 2 abnahmefähig (nur Hinweise). Schritte `internal/ceremony` und `internal/store` auf `src-n41a` laufen, danach Merge.
 - 21:29 UTC: **41A zusammengeführt** als eedccc7 (Schritte ceremony/store grün).
+- 21:29 UTC: Auftrag 42 (`docs/tasks/42-nach-m1-nacht5d.md`): 42A Seed-/Anteilstests Nr. 121 (zwei Prüfer), 42B `internal/e2e` Nr. 125 Rest und Funde aus 40B (ein Prüfer). Gestartet.
