@@ -1460,13 +1460,12 @@ func TestReleaseEnvReadsErrors(t *testing.T) {
 // Since task 39 (package 39B) also, for each kind of name, a link whose
 // target has a name longer than a name may be (256 bytes, ENAMETOOLONG)
 // and one whose target runs through a regular file (file/sub, ENOTDIR);
-// os.Stat must fail with that error first. EACCES stays skipped as
-// root: a test run as root could show it under another user only by
-// changing its credentials, process-wide (syscall.Seteuid, also for the
-// programs and servers other tests start) or for one locked thread
-// (setresuid through syscall.RawSyscall, tried in 39B); neither call
-// exists on every system this file builds for (Windows among them), which
-// would take a file of its own with a build constraint.
+// os.Stat must fail with that error first. EACCES stays skipped here as
+// root: since task 40 (package 40B) TestReleaseSwitchesLinkStatEACCES
+// (release40_linux_test.go, Linux only) shows it for a test run as
+// root, on a thread of its own under another user; the calls it needs
+// do not exist on every system this file builds for (Windows among
+// them).
 func TestReleaseSwitchesLinkStat(t *testing.T) {
 	const mainGo = "package main\n\nfunc main() {}\n"
 	for _, n := range [][2]string{{"_l", "_m"}, {".l", ".m"}, {"testdata", "z"}} {
@@ -1495,20 +1494,9 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
 
 	t.Run("EACCES", func(t *testing.T) {
 		if os.Geteuid() == 0 {
-			t.Skip("run as root: os.Stat follows a link into a directory without search permission, EACCES cannot be made")
+			t.Skip("run as root: os.Stat follows a link into a directory without search permission, EACCES cannot be made here; TestReleaseSwitchesLinkStatEACCES shows it under another user (Linux)")
 		}
-		dir := t.TempDir()
-		root := filepath.Join(dir, "mod")
-		locked := filepath.Join(dir, "locked")
-		writeTree(t, root, map[string]string{"cmd/a/main.go": mainGo})
-		writeTree(t, filepath.Join(locked, "x"), map[string]string{"env_tagged.go": taggedEnvFile("GOMAIL_TEST_LOCKED")})
-		if err := os.Symlink(filepath.Join(locked, "x"), filepath.Join(root, "_x")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(locked, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(locked, 0o755) })
+		_, root := releaseLockedLink(t)
 		if _, err := os.Stat(filepath.Join(root, "_x")); !errors.Is(err, syscall.EACCES) {
 			t.Skipf("os.Stat of the link: %v; this system does not deny the search, EACCES cannot be made", err)
 		}
@@ -1550,6 +1538,29 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
 	}
 }
 
+// releaseLockedLink makes the tree of the case EACCES of
+// TestReleaseSwitchesLinkStat in a new temporary directory dir: a module
+// root, dir/mod with cmd/a/main.go, and in it a link _x to dir/locked/x,
+// a directory with a file whose build constraint names gomail_test.
+// dir/locked has mode 0 until the test ends: a user without the right
+// to search every directory cannot follow _x (EACCES), root can.
+func releaseLockedLink(t *testing.T) (dir, root string) {
+	t.Helper()
+	dir = t.TempDir()
+	root = filepath.Join(dir, "mod")
+	locked := filepath.Join(dir, "locked")
+	writeTree(t, root, map[string]string{"cmd/a/main.go": "package main\n\nfunc main() {}\n"})
+	writeTree(t, filepath.Join(locked, "x"), map[string]string{"env_tagged.go": taggedEnvFile("GOMAIL_TEST_LOCKED")})
+	if err := os.Symlink(filepath.Join(locked, "x"), filepath.Join(root, "_x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	return dir, root
+}
+
 // TestReleaseSwitchesVanishSearch (task 39 package 39B, list after M1
 // no. 129 H2): a real directory named _*, .* or testdata that is gone
 // between its visit and the search of skippedTagged, and back after, is
@@ -1562,13 +1573,19 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
 // read it. skippedTagged must have been called for it once and failed
 // with fs.ErrNotExist: a real directory goes to it without os.Stat, even
 // one gone at the visit (only that check tells that case from os.Stat
-// first, whose walk then finds the directory still gone). The tagged
-// file under it, which a read as a directory of the module would find,
-// is not read and no problem; the directories a before it and z after it
-// are read. For a link of such a name whose target is gone at the
-// search, and back after, the same: the link is skipped alone, its
-// siblings are read. Each kind of name, as the walk treats testdata
-// apart from _* and .*.
+// first, whose walk then finds the directory still gone). That count
+// checks the rule of FIXB, not only its effect: it also rejects a
+// variant that would be safe, such as os.Stat first for a directory as
+// well, with SkipDir when it is gone (mutant Q1 of the review of 39B);
+// the effect of os.Stat first, a directory gone at os.Stat and back at
+// the reading of WalkDir, cannot be made without a churn, as no hook
+// runs between the two. The tagged file under it, which a read as a
+// directory of the module would find, is not read and no problem; the
+// directories a and z of the module are read (WalkDir sorts names
+// bytewise: _x and .x come before a, testdata between a and z). For a
+// link of such a name whose target is gone at the search, and back
+// after, the same: the link is skipped alone, its siblings are read.
+// Each kind of name, as the walk treats testdata apart from _* and .*.
 func TestReleaseSwitchesVanishSearch(t *testing.T) {
 	t.Cleanup(func() { releaseWalkHook, releaseSearchHook = nil, nil })
 	for _, name := range []string{"_x", ".x", "testdata"} {
