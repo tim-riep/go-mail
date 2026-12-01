@@ -800,3 +800,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 23:24 UTC: Check-in ohne Befund (uptime 4 h). `fr-n42`: 21 ok, keiner rot. 43C Prüfer 1 abnahmefähig (L1 Kommentare).
 - 23:25 UTC: 43B Prüfer abnahmefähig (N1 niedrig: `makeSocket` kann bei EMFILE einen fremden Eintrag entfernen) → Nacharbeit 43B2 gestartet.
 - 23:29 UTC: 43C Prüfer 2 abnahmefähig. Schritte store/ceremony auf `src-n43c` laufen, danach Merge.
+- 23:33 UTC: **43C zusammengeführt** als a2baa19. 43A Prüfer 1 abnahmefähig (N1 niedrig: unter Last kein Zeitgewinn).
