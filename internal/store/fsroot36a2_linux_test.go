@@ -179,8 +179,13 @@ func mountSmallExt4(t *testing.T) string {
 // is one block of 1 KiB (no entries in the inode, no index, no second
 // block), and it has room for free entries of that length again and
 // then none for a rename to another name of that length (aside). The
-// entries of the probe are removed again, which leaves the room as it
-// was.
+// entries of the probe are removed again. That leaves the room as it
+// was unless a block became free between the fill and the probe (seen
+// with make_hugefiles in mke2fs.conf, after writeback; review of task
+// 39 C, N1 of the second reviewer): the rename of the probe then gives
+// sub a second block and fails all the same, so the size of sub is
+// checked again after the probe. A block that becomes free after that
+// check is not seen.
 func fillExt4(t *testing.T, mnt, sub string, free int) {
 	t.Helper()
 	f, err := os.Create(filepath.Join(mnt, "big"))
@@ -214,8 +219,13 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Size() != 1024 || i < 2*free+10 {
-		t.Skipf("file system not as needed: its directory took %d entries and has %d bytes, not one block of 1 KiB (inline data, an index or more blocks?)", i, fi.Size())
+	if fi.Size() != 1024 {
+		t.Skipf("file system not as needed: its directory has %d bytes after %d entries, "+
+			"not one block of 1 KiB (inline data, an index or more blocks?)", fi.Size(), i)
+	}
+	if i < 2*free+10 {
+		t.Skipf("file system not as needed: its directory of one block took only %d entries "+
+			"before ENOSPC, fewer than the %d the test needs", i, 2*free+10)
 	}
 	for j := 0; j < free; j++ {
 		if err := os.Remove(name(2 + 2*j)); err != nil {
@@ -243,6 +253,12 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
 		if err := os.Remove(probe(j)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if fi, err := os.Lstat(sub); err != nil {
+		t.Fatal(err)
+	} else if fi.Size() != 1024 {
+		t.Skipf("file system not as needed: its directory has %d bytes after the probe, "+
+			"not one block of 1 KiB (a block became free after the fill?)", fi.Size())
 	}
 }
 

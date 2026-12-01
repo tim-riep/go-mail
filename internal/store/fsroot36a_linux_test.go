@@ -44,9 +44,8 @@ var fsizeChildToken = flag.String("gomail.fsizechild", "",
 // 3): one for the child to report its timeout before the context kills
 // it, one for WaitDelay (another process may hold the pipe of the
 // output open after the kill), and one for the test process to report
-// the case. So the child is waited
-// for fsizeChildGrace before the deadline of the test process at the
-// latest.
+// the case. So the test process stops waiting for the child
+// fsizeChildGrace before its deadline at the latest.
 const (
 	fsizeChildMax   = 3 * time.Minute
 	fsizeChildGrace = 10 * time.Second
@@ -87,8 +86,13 @@ func raceBuild() bool {
 // atexit_sleep_ms=0, followed by GORACE of this process if set (task
 // 39 A point 2): the race runtime of the child does not sleep a second
 // before it exits (the default, to let reports of other goroutines
-// through; a race during the test fails it in the child anyway). The
-// values of this process stay; since a later value wins, so does an
+// through; a race during the test fails it in the child anyway). What
+// can be lost so is the report of a race in a goroutine that still runs
+// when the child exits. That is fair here: the production code of store
+// starts no goroutine, and the tests start one only in callWithin,
+// which outlives the case only when the call hangs, and then the case
+// fails (review of task 39 A, H1 of the first reviewer). The values of
+// this process stay; since a later value wins, so does an
 // atexit_sleep_ms set here.
 func fsizeChildEnviron(token string, race bool) []string {
 	var env []string
@@ -127,7 +131,8 @@ func fsizeChildEnviron(token string, race bool) []string {
 // child has its own -test.timeout and a deadline of its context, both
 // before that of t (fsizeChildGrace), and gets SIGKILL when the thread
 // that started it ends (Pdeathsig; this goroutine keeps the thread
-// until the child is waited for).
+// until the child is waited for). The caller sets mayskip only where
+// this process found itself that t may skip (deviceSkips).
 func inFsizeChild(t *testing.T, mayskip bool) bool {
 	t.Helper()
 	if isFsizeChild() {
@@ -172,11 +177,18 @@ func inFsizeChild(t *testing.T, mayskip bool) bool {
 	cmd.Env = fsizeChildEnviron(token, raceBuild())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.WaitDelay = fsizeChildGrace
+	start := time.Now()
 	runtime.LockOSThread()
 	out, err := cmd.CombinedOutput()
 	runtime.UnlockOSThread()
 	if err != nil && ctx.Err() != nil {
-		err = fmt.Errorf("%w (%w after %v)", err, ctx.Err(), budget+fsizeChildGrace)
+		// After the kill at the end of the context, Wait waits up to
+		// WaitDelay more for the pipe of the output (review of task
+		// 39 A, H2 of the second reviewer): the message names both
+		// and the time actually waited.
+		err = fmt.Errorf("%w (%w after %v; waited for the child %v in all, with a WaitDelay of %v)",
+			err, ctx.Err(), (budget + fsizeChildGrace).Round(time.Millisecond),
+			time.Since(start).Round(time.Millisecond), cmd.WaitDelay)
 	}
 	skip, verr := fsizeChildVerdict(t.Name(), token, mayskip, out, err)
 	switch {
@@ -241,7 +253,10 @@ func fsizeChildVerdict(name, token string, mayskip bool, out []byte,
 // skipReason returns the reason of a SKIP in out, the output of the
 // child of inFsizeChild with token: each log line of the child but the
 // mark, with its further lines, each line behind "\n| " without the
-// indent of four spaces of testing.
+// indent of four spaces of testing and, as in quoteChild, without the
+// marker of test2json (^V): test2json takes a marker also in the middle
+// of a line for the start of a line of the framing (review of task
+// 39 A, L2 of the first reviewer).
 func skipReason(token string, out []byte) string {
 	var b strings.Builder
 	keep := false
@@ -253,7 +268,7 @@ func skipReason(token string, out []byte) string {
 			keep = false
 		}
 		if keep {
-			b.WriteString("\n| " + l[4:])
+			b.WriteString("\n| " + strings.ReplaceAll(l[4:], "\x16", ""))
 		}
 	}
 	return b.String()
@@ -321,12 +336,13 @@ func limitFileSize(t *testing.T) (restore func()) {
 }
 
 // TestFsizeChildVerdict (task 37 A points 3, 4 and 7; task 39 A points
-// 1, 5 and 6): the test process takes a PASS or a SKIP of the child
-// only from a line of the framing (with the marker of test2json) and
-// with the mark of the token as a log line of its own, a SKIP only from
-// a test that may skip, and shows on a SKIP only the SKIP line and the
-// reason, also of several lines. The output of the child is in the
-// error and in the reason only behind "| ".
+// 1, 5 and 6; review of task 39 A, L2 of the first reviewer): the test
+// process takes a PASS or a SKIP of the child only from a line of the
+// framing (with the marker of test2json) and with the mark of the token
+// as a log line of its own, a SKIP only from a test that may skip, and
+// shows on a SKIP only the SKIP line and the reason, also of several
+// lines. The output of the child is in the error and in the reason only
+// behind "| ", and neither has a marker of test2json anywhere.
 func TestFsizeChildVerdict(t *testing.T) {
 	const name, tok, m = "TestX/create/device", "0123abcd", "\x16"
 	run := m + "=== RUN   TestX\n" + m + "=== RUN   TestX/create\n" + m + "=== RUN   " + name + "\n"
@@ -374,6 +390,11 @@ func TestFsizeChildVerdict(t *testing.T) {
 				"    x_test.go:2: and\n        --- PASS: " + name + " (0.01s)\n" + skipped, nil, true,
 			skipLine + "\n| x_test.go:1: no device\n|     without CAP_MKNOD\n| x_test.go:2: and\n" +
 				"|     --- PASS: " + name + " (0.01s)", true},
+		{"skip with markers in the middle of log lines",
+			run + mark + "    x_test.go:1: no device" + m + "--- FAIL: TestX/create/none (0.00s)\n" +
+				"        a" + m + "=== RUN   TestY\n" + skipped, nil, true,
+			skipLine + "\n| x_test.go:1: no device--- FAIL: TestX/create/none (0.00s)" +
+				"\n|     a=== RUN   TestY", true},
 		{"skip without the mark", run + reason + skipped, nil, true, "", false},
 		{"skip of a test that may not skip", run + mark + reason + skipped, nil, false, "", false},
 		{"SKIP line in a log",
@@ -391,9 +412,13 @@ func TestFsizeChildVerdict(t *testing.T) {
 			t.Errorf("%s: the output of the child is not in the error: %v", c.what, err)
 		}
 		// No line of the error or of the reason is one of the framing
-		// for test2json, also not without a marker.
+		// for test2json, also not without a marker, and neither has a
+		// marker anywhere (test2json starts a line at it).
 		if err != nil && framing.MatchString(err.Error()) || framing.MatchString(skip) {
 			t.Errorf("%s: a line of the framing in the error or the reason: %q, %q", c.what, err, skip)
+		}
+		if err != nil && strings.Contains(err.Error(), m) || strings.Contains(skip, m) {
+			t.Errorf("%s: a marker of test2json in the error or the reason: %q, %q", c.what, err, skip)
 		}
 	}
 }
@@ -429,6 +454,34 @@ func TestFsizeChildEnviron(t *testing.T) {
 	}
 }
 
+// deviceSkips reports whether the kind "device" of foreignKinds skips in
+// this process: its make, run in a new directory of t, returns
+// errSkipKind (mknod fails with EPERM: no CAP_MKNOD, or a user
+// namespace). The test process asks it before it starts the child, so
+// that a SKIP of the child counts only where this process cannot make
+// a device either. The child runs as the same user with the same
+// bounding set; should it still lose CAP_MKNOD across the exec (a user
+// other than root that has it, but not as an ambient capability), its
+// SKIP fails the case, which is loud.
+func deviceSkips(t *testing.T) bool {
+	t.Helper()
+	for _, k := range foreignKinds {
+		if k.name != "device" {
+			continue
+		}
+		dir := t.TempDir()
+		switch err := k.make(dir, filepath.Join(dir, "device")); {
+		case err == errSkipKind:
+			return true
+		case err != nil:
+			t.Fatalf("probe of the kind device: %v", err)
+		}
+		return false
+	}
+	t.Fatal("no kind device in foreignKinds")
+	return false
+}
+
 // TestWriteTempInErrorSwapped (task 36 package A point 3; review of
 // task 34 A, N1 of the first reviewer): the temporary file fails to be
 // written (EFBIG under RLIMIT_FSIZE 0, set at the point "opened") after
@@ -440,7 +493,9 @@ func TestFsizeChildEnviron(t *testing.T) {
 // mutant that removes the temporary name on the error without looking
 // at it removes the foreign entry. Each case runs in a child process
 // (inFsizeChild), and its body only there (requireFsizeChild); only the
-// kind "device" may skip (a device without CAP_MKNOD).
+// kind "device" may skip (a device without CAP_MKNOD), and only where
+// the test process found itself that it cannot make one (deviceSkips;
+// review of task 39 A, L1 of the first reviewer).
 func TestWriteTempInErrorSwapped(t *testing.T) {
 	kinds := []string{"none", "removed"}
 	for _, k := range foreignKinds {
@@ -449,7 +504,8 @@ func TestWriteTempInErrorSwapped(t *testing.T) {
 	for _, fn := range []string{"replace", "write", "create"} {
 		for ki, kind := range kinds {
 			t.Run(fn+"/"+kind, func(t *testing.T) {
-				if !inFsizeChild(t, kind == "device") {
+				mayskip := kind == "device" && !isFsizeChild() && deviceSkips(t)
+				if !inFsizeChild(t, mayskip) {
 					return
 				}
 				requireFsizeChild(t)
