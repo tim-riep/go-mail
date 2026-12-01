@@ -801,3 +801,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 23:25 UTC: 43B Prüfer abnahmefähig (N1 niedrig: `makeSocket` kann bei EMFILE einen fremden Eintrag entfernen) → Nacharbeit 43B2 gestartet.
 - 23:29 UTC: 43C Prüfer 2 abnahmefähig. Schritte store/ceremony auf `src-n43c` laufen, danach Merge.
 - 23:33 UTC: **43C zusammengeführt** als a2baa19. 43A Prüfer 1 abnahmefähig (N1 niedrig: unter Last kein Zeitgewinn).
+- 23:37 UTC: 43A von beiden Prüfern abnahmefähig (nur niedrig). Client-Schritte auf `src-n43a` laufen (etwa 1,5 h). Build-Caches abgeschlossener Agenten gelöscht (Scratchpad 44 → 7,5 GB, 51 GB frei).
