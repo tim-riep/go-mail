@@ -1,0 +1,190 @@
+From de66e582cf6bd2298d8d3df821a355546c5e3fec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 19:42:31 +0000
+Subject: [PATCH] store: correct the comments of dropTemp, pin the ext4 of
+ TestDropTempNoSpace
+
+Comments only in fsroot.go, no change of behaviour. The comment of
+dropTemp said of the fallback that aside never existed; the file
+written was never under aside, but aside itself may be there, a
+directory of another process that makes os.Root refuse the rename (H2
+of the first review of task 36 A2). The reasons against a subdirectory
+of mode 0700 for aside are complete now: mkdir fails sooner than a
+rename on a full file system, so the fallback would come more often;
+os.Root has no renameat between two descriptors, so the subdirectory is
+reached by name and can be swapped by a member of the group of the
+directory, and its rmdir by name would remove an empty directory put
+there; against the same user and root 0700 does not help (H4). The
+comment line of removeTemp with 98 characters is wrapped (H1); no other
+comment line of fsroot.go is longer than 100 characters.
+
+TestDropTempNoSpace depended on the defaults of mke2fs (H1 of the
+second review of task 36 A2): with inline_data in mke2fs.conf its
+directory filled after two or three entries and the test failed, with
+bigalloc the directory grew to a cluster of 16 blocks with an index and
+the rename to aside no longer failed. mkfs.ext4 now runs with
+-O ^inline_data,^bigalloc, and fillExt4 probes what the test needs
+(the directory is one block of 1 KiB, it has room for the entries of
+the call and then none for a rename to a name of that length) and
+skips the test with the reason where that does not hold.
+
+Task: docs/tasks/39-nach-m1-nacht5.md (Paket 39C)
+---
+ internal/store/fsroot.go                | 25 +++++++----
+ internal/store/fsroot36a2_linux_test.go | 55 +++++++++++++++++++++++--
+ 2 files changed, 68 insertions(+), 12 deletions(-)
+
+diff --git a/internal/store/fsroot.go b/internal/store/fsroot.go
+index c4157bf..743b048 100644
+--- a/internal/store/fsroot.go
++++ b/internal/store/fsroot.go
+@@ -293,9 +293,11 @@ func asideErr(root *os.Root, tmp, aside, what string) error {
+ // with chattr +a, ...), dropTemp falls back to the way before task 36
+ // package A (dropTempInPlace, task 36 package A2 point 1): it looks at
+ // the temporary name itself and removes it only if it is the file
+-// written. The error of the rename is not reported: aside never existed,
+-// and the outcome is that of the unlink, as before. So a full file
+-// system or chattr +a refuses nothing that succeeded before.
++// written. The error of the rename is not reported: the file written
++// was never under aside (aside itself may be there: a directory that
++// another process put under it makes os.Root refuse the rename), and
++// the outcome is that of the unlink, as before. So a full file system
++// or chattr +a refuses nothing that succeeded before.
+ //
+ // It returns nil when the file written is removed. It returns
+ // ErrReplacedMeanwhile (asideErr, meanwhileErr) when the temporary name
+@@ -325,10 +327,16 @@ func asideErr(root *os.Root, tmp, aside, what string) error {
+ //     the second reviewer: 12-36 %). Only a process that may change the
+ //     directory can do this, and it gains nothing it could not do with
+ //     its own entries; a subdirectory of mode 0700 for aside would shut
+-//     out other users, but it is not done (task 36 package A2 point 2:
++//     out other users, but it is not done (task 36 package A2 point 2):
+ //     an empty directory would stay in a directory with chattr +a, where
+-//     RemoveTempReportIn does not remove it, and its rmdir by name has a
+-//     window of its own);
++//     RemoveTempReportIn does not remove it; on a full file system its
++//     mkdir fails sooner than a rename, so the fallback would come more
++//     often; os.Root has no renameat between two descriptors, so the
++//     subdirectory is reached by name: a member of the group of the
++//     directory could swap it (a window of its own), and its rmdir by
++//     name would remove an empty directory that another process put
++//     under its name; against the same user and root 0700 does not help
++//     at all;
+ //   - on the fallback, the window of dropTempInPlace;
+ //   - the rename replaces an entry that another process put under aside
+ //     before it (a directory makes os.Root refuse it, and dropTemp falls
+@@ -394,8 +402,9 @@ func (w *written) dropName(root *os.Root, name string, gone func(what string) er
+ // of the removal is not reported, as before. If the temporary name is
+ // anything else, or missing, nothing of it is removed: the entry
+ // belongs to another process and stays (under the name dropTemp moved
+-// it to, or under the temporary name), and the error is cause and ErrReplacedMeanwhile (errors.Is
+-// holds for both). The windows left are those of dropTemp.
++// it to, or under the temporary name), and the error is cause and
++// ErrReplacedMeanwhile (errors.Is holds for both). The windows left are
++// those of dropTemp.
+ func (w *written) removeTemp(root *os.Root, cause error) error {
+ 	if err := w.dropTemp(root); errors.Is(err, ErrReplacedMeanwhile) {
+ 		return fmt.Errorf("%w; %w", cause, err)
+diff --git a/internal/store/fsroot36a2_linux_test.go b/internal/store/fsroot36a2_linux_test.go
+index 9d6e746..ff3f4ec 100644
+--- a/internal/store/fsroot36a2_linux_test.go
++++ b/internal/store/fsroot36a2_linux_test.go
+@@ -119,7 +119,17 @@ func TestDropTempAppendOnly(t *testing.T) {
+ // mountSmallExt4 mounts a new ext4 file system of 8 MiB (blocks of 1 KiB,
+ // no reserved blocks) from an image in a new directory of the test and
+ // returns its root; the test unmounts it when it ends. Skipped where
+-// that is not possible: not root, no mkfs.ext4 or mount, no loop device.
++// that is not possible: not root, no mkfs.ext4 or mount, no loop device,
++// a mkfs.ext4 that does not know the features below.
++//
++// The features that change where a directory keeps its entries are
++// turned off whatever mke2fs.conf turns on (review of task 36 A2, H1 of
++// the second reviewer): with inline_data a new directory keeps its
++// first entries in its inode and needs a block of its own after a few
++// of them, and with bigalloc a directory grows inside its cluster after
++// the file system is full, to more blocks with an index (dir_index), so
++// that where a new name goes depends on its hash (fillExt4 checks both
++// all the same).
+ func mountSmallExt4(t *testing.T) string {
+ 	t.Helper()
+ 	if os.Geteuid() != 0 {
+@@ -144,7 +154,7 @@ func mountSmallExt4(t *testing.T) string {
+ 	if err := os.Truncate(img, 8<<20); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if out, err := exec.Command(tools[0], "-q", "-F", "-m", "0", "-b", "1024", "-N", "2048", img).CombinedOutput(); err != nil {
++	if out, err := exec.Command(tools[0], "-q", "-F", "-m", "0", "-b", "1024", "-N", "2048", "-O", "^inline_data,^bigalloc", img).CombinedOutput(); err != nil {
+ 		t.Skipf("mkfs.ext4: %v %s", err, bytes.TrimSpace(out))
+ 	}
+ 	if out, err := exec.Command(tools[1], "-o", "loop", img, mnt).CombinedOutput(); err != nil {
+@@ -163,6 +173,14 @@ func mountSmallExt4(t *testing.T) string {
+ // its directory has no room for another entry; then it removes free of
+ // them, which leaves room for free entries in sub and none for a new
+ // block of the directory.
++//
++// Then it probes what the test needs and skips it, with the reason,
++// where the file system is not as mountSmallExt4 means it to be: sub
++// is one block of 1 KiB (no entries in the inode, no index, no second
++// block), and it has room for free entries of that length again and
++// then none for a rename to another name of that length (aside). The
++// entries of the probe are removed again, which leaves the room as it
++// was.
+ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ 	t.Helper()
+ 	f, err := os.Create(filepath.Join(mnt, "big"))
+@@ -192,14 +210,40 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ 		}
+ 		g.Close()
+ 	}
+-	if i < 2*free+10 {
+-		t.Fatalf("fill: only %d entries", i)
++	fi, err := os.Lstat(sub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if fi.Size() != 1024 || i < 2*free+10 {
++		t.Skipf("file system not as needed: its directory took %d entries and has %d bytes, not one block of 1 KiB (inline data, an index or more blocks?)", i, fi.Size())
+ 	}
+ 	for j := 0; j < free; j++ {
+ 		if err := os.Remove(name(2 + 2*j)); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 	}
++	probe := func(j int) string { return filepath.Join(sub, fmt.Sprintf("p%020d", j)) }
++	for j := 0; j < free; j++ {
++		g, err := os.OpenFile(probe(j), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
++		if errors.Is(err, syscall.ENOSPC) {
++			t.Skipf("file system not as needed: its directory has room for %d entries, not %d", j, free)
++		}
++		if err != nil {
++			t.Fatalf("probe: %v", err)
++		}
++		g.Close()
++	}
++	switch err := os.Rename(probe(0), probe(free)); {
++	case err == nil:
++		t.Skipf("file system not as needed: its directory has room for more than %d entries", free)
++	case !errors.Is(err, syscall.ENOSPC):
++		t.Fatalf("probe: %v", err)
++	}
++	for j := 0; j < free; j++ {
++		if err := os.Remove(probe(j)); err != nil {
++			t.Fatal(err)
++		}
++	}
+ }
+ 
+ // TestDropTempNoSpace (task 36 package A2 points 1 and 3; review of
+@@ -215,6 +259,9 @@ func fillExt4(t *testing.T, mnt, sub string, free int) {
+ //     stays (the fallback looks at the name before its unlink);
+ //   - "write-create", "write-replace": the write fails with ENOSPC, and
+ //     the temporary file is removed (it stayed in 558ce2b).
++//
++// Skipped, with the reason, where the file system cannot be made as the
++// test needs it (mountSmallExt4, fillExt4).
+ func TestDropTempNoSpace(t *testing.T) {
+ 	// A name as long as a temporary name: its entry takes a slot as
+ 	// large as that of aside.
+-- 
+2.43.0
+
