@@ -36,3 +36,14 @@ Läufe: `internal/store` wie üblich; dazu `-shuffle on` für die geänderten Te
 4. Ein Test, dass die Sammelwarnung je Aufruf und nicht je Epoche zählt (Mutant P8 aus der Prüfung von 28C muss scheitern; Beschreibung in 20-notes zu 28C bzw. in der Zeile).
 
 Läufe: `internal/client` **nur mit `-run`** auf die geänderten Tests (race mit Tags, ohne und mit `-count=1`, dazu `-count=20` für den fanotify-Test) und vet für `internal/client` mit und ohne Tags. Zwei Prüfer.
+
+## Nacharbeit 41B2
+
+Ausgangspunkt 5a2b864 (`docs/tasks/patches/41b-5a2b864.patch` auf 0f02b9c). Ergebnis: genau ein Commit auf 0f02b9c mit 41B insgesamt. Quelle: 20-notes „Auftrag 41, Paket 41B“; `scratchpad/rev41b-1/notes.md` und `rev41b-2/notes.md`.
+
+1. **Zahl 3,4 ×** im Kommentar von `readAtMost`/`ReadFileLimited`: Höchstwert etwa 3,7 × (Grenzen knapp über 32 KiB; für die Grenzen der Aufrufer höchstens etwa 3,4 ×). Selbst nachrechnen.
+2. **„16,6 KiB über 2 × Grenze“** ist keine Schranke: wörtlich wie Prüfer 1 vorschlägt oder genauer („wenige KiB bei kleinen Grenzen, über 32 KiB bis zu einer Seite je Puffer mehr; etwa 34 KiB bei 256 KiB, 64 KiB bei 4 MiB“). Selbst nachmessen.
+3. **Lücke im Pin:** `TestReadAtMostPassesMaxInt` verlangt zusätzlich, dass `readAtMostCap` außerhalb von `readAtMost` in keiner Nicht-Test-Datei des Pakets gerufen wird (oder dass `ReadFileLimited` `readAtMost(f, fi.Size(), max+1)` ruft). Mutant A von Prüfer 1 muss scheitern.
+4. Hinweise: „ab 8 MiB“ → „über 8 MiB“; die Prüfung im `init()` in den Kindprozessen von `TestWriteTempInErrorSwapped` überspringen (die Variable des Kinds ist gesetzt; Flags sind im `init` noch nicht gelesen), falls einfach und sicher; die Notizen zum Grund gegen TestMain berichtigen.
+
+Produktionscode weiter nur Kommentare (Token-Vergleich). Läufe wie in Paket 41B. Commit-Zeile zusätzlich `Task: docs/tasks/41-nach-m1-nacht5c.md (Nacharbeit 41B2)`.
