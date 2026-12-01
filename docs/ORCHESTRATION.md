@@ -799,3 +799,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 23:21 UTC: 43A fertig (6b717b4 auf a2a7087; Kommentar 262 Seeds, zweite Phase mit 89 Seeds deckt alle 2047 Abstände (auf der Basis überleben 349 Abstandsmutanten), Prüfungen in parallelen Teiltests; CPU unter race etwa +4,5 s); Patch `docs/tasks/patches/43a-6b717b4.patch`. Zwei Prüfer laufen.
 - 23:24 UTC: Check-in ohne Befund (uptime 4 h). `fr-n42`: 21 ok, keiner rot. 43C Prüfer 1 abnahmefähig (L1 Kommentare).
 - 23:25 UTC: 43B Prüfer abnahmefähig (N1 niedrig: `makeSocket` kann bei EMFILE einen fremden Eintrag entfernen) → Nacharbeit 43B2 gestartet.
+- 23:29 UTC: 43C Prüfer 2 abnahmefähig. Schritte store/ceremony auf `src-n43c` laufen, danach Merge.
