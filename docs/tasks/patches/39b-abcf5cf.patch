@@ -1,0 +1,268 @@
+From abcf5cf609b85c070450fff268b67c6bf768f955 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 19:43:58 +0000
+Subject: [PATCH] e2e: test the vanishing skipped directory of the release walk
+ directly
+
+releaseEnvReads now searches a directory named _*, .* or testdata
+through searchSkipped, which calls skippedTagged through
+releaseSearchHook when a test sets it: a hook after the visit (and after
+os.Stat of a link) and before the search. TestReleaseSwitchesVanishSearch
+uses it to take such a directory away at its visit or just before
+skippedTagged and to put it back as soon as skippedTagged returns, for
+each kind of name, and a link whose target goes away likewise. The
+directory must be skipped, neither searched nor read as a directory of
+the module, skippedTagged called once and failed with fs.ErrNotExist,
+and its siblings read. The two mutants of the review of 36B that bring
+back the old behaviour (a directory gone in skippedTagged falls through
+to the walk; os.Stat first for a real directory as well) now fail
+without a churn.
+
+TestReleaseSwitchesLinkStat gains, for each kind of name, a link whose
+target has a name of 256 bytes (ENAMETOOLONG) and one whose target runs
+through a regular file (ENOTDIR); the doc comment of releaseEnvReads
+lists ENOTDIR. EACCES stays skipped as root: showing it under another
+user without a new test process takes credentials changed process-wide
+or on one locked thread, and neither call exists on every system this
+file builds for; the reason is in the doc comment.
+
+Task: docs/tasks/39-nach-m1-nacht5.md (Paket 39B)
+---
+ internal/e2e/release28b_test.go | 195 ++++++++++++++++++++++++++++++--
+ 1 file changed, 187 insertions(+), 8 deletions(-)
+
+diff --git a/internal/e2e/release28b_test.go b/internal/e2e/release28b_test.go
+index 518ebeb..209337c 100644
+--- a/internal/e2e/release28b_test.go
++++ b/internal/e2e/release28b_test.go
+@@ -165,13 +165,14 @@ var envSelectors = map[string]bool{"Environ": true, "Getenv": true, "LookupEnv":
+ // gone (or now a dangling link) when skippedTagged fails with
+ // fs.ErrNotExist. A link of such a name that os.Stat finds gone or
+ // dangling is not searched; one that cannot be followed for another
+-// reason (ELOOP, EACCES, ENAMETOOLONG) fails the walk (task 38 package
+-// 38A). A real directory of such a name goes to skippedTagged
+-// without os.Stat (only a link is followed first), so one that is
+-// renamed away and back during the walk is searched or skipped, but
+-// never read as a directory of the module; a link of such a name that is
+-// gone is skipped alone, its siblings are still walked (task 36 package
+-// 36B). In the checkout of a developer, .git/worktrees and
++// reason (ELOOP, EACCES, ENAMETOOLONG, ENOTDIR) fails the walk (task 38
++// packages 38A and 38A2). A real directory of such a name goes to
++// skippedTagged without os.Stat (only a link is followed first), so one
++// that is renamed away and back during the walk is searched or skipped,
++// but never read as a directory of the module; a link of such a name
++// that is gone is skipped alone, its siblings are still walked (task 36
++// package 36B; shown without a churn since task 39 package 39B, through
++// releaseSearchHook). In the checkout of a developer, .git/worktrees and
+ // .claude/worktrees change while agents start and end. root itself
+ // remains an error. A problem that such a change shows for a moment (a
+ // checkout without its go.mod yet) is not skipped here; see
+@@ -232,7 +233,7 @@ func releaseEnvReads(root string) ([]envRead, []string, error) {
+ 				top = err == nil && fi.IsDir()
+ 			}
+ 			if top {
+-				p, err := skippedTagged(path)
++				p, err := searchSkipped(path)
+ 				if err != nil {
+ 					// skippedTagged fails with fs.ErrNotExist only when
+ 					// top itself is gone (or, a link, now dangles): a
+@@ -483,6 +484,25 @@ func skippedTagged(top string) ([]string, error) {
+ // that sets it runs in parallel.
+ var releaseWalkHook func(path string)
+ 
++// releaseSearchHook, when not nil, is called by releaseEnvReads in place
++// of skippedTagged, with top and skippedTagged to call: after the visit
++// of a directory named _*, .* or testdata (or of a link of such a name,
++// after os.Stat found a directory) and before the search of the tree
++// under it (task 39 package 39B, list after M1 no. 129 H2). It lets
++// TestReleaseSwitchesVanishSearch take such a directory away between the
++// visit and the search and put it back after; no test that sets it runs
++// in parallel.
++var releaseSearchHook func(top string, search func(string) ([]string, error)) ([]string, error)
++
++// searchSkipped is skippedTagged(top), through releaseSearchHook when it
++// is set.
++func searchSkipped(top string) ([]string, error) {
++	if releaseSearchHook != nil {
++		return releaseSearchHook(top, skippedTagged)
++	}
++	return skippedTagged(top)
++}
++
+ // releaseSettle is how long TestReleaseSwitches waits before it walks the
+ // tree again to confirm problems (settledEnvReads).
+ const releaseSettle = 3 * time.Second
+@@ -1436,6 +1456,17 @@ func TestReleaseEnvReadsErrors(t *testing.T) {
+ // after it and is neither hidden nor testdata (task 38 package 38A2): the
+ // walk reaches the link testdata first, so the check must cover testdata,
+ // not only _* and .*.
++//
++// Since task 39 (package 39B) also, for each kind of name, a link whose
++// target has a name longer than a name may be (256 bytes, ENAMETOOLONG)
++// and one whose target runs through a regular file (file/sub, ENOTDIR);
++// os.Stat must fail with that error first. EACCES stays skipped as
++// root: a test run as root could show it under another user only by
++// changing its credentials, process-wide (syscall.Seteuid, also for the
++// programs and servers other tests start) or for one locked thread
++// (setresuid through syscall.RawSyscall, tried in 39B); neither call
++// exists on every system this file builds for (Windows among them), which
++// would take a file of its own with a build constraint.
+ func TestReleaseSwitchesLinkStat(t *testing.T) {
+ 	const mainGo = "package main\n\nfunc main() {}\n"
+ 	for _, n := range [][2]string{{"_l", "_m"}, {".l", ".m"}, {"testdata", "z"}} {
+@@ -1486,4 +1517,152 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
+ 			t.Errorf("releaseEnvReads, a link _x into a directory without search permission: %q, %q, %v; want the error EACCES", reads, problems, err)
+ 		}
+ 	})
++
++	// A link that os.Stat cannot follow, of each kind of name: its
++	// target has a name too long (ENAMETOOLONG), or runs through the
++	// regular file next to mod (ENOTDIR).
++	for _, c := range []struct {
++		target, what string
++		errno        syscall.Errno
++	}{
++		{strings.Repeat("n", 256), "a name of 256 bytes", syscall.ENAMETOOLONG},
++		{"file/sub", "file/sub", syscall.ENOTDIR},
++	} {
++		for _, name := range []string{"_l", ".l", "testdata"} {
++			dir := t.TempDir()
++			root := filepath.Join(dir, "mod")
++			target := filepath.Join(dir, filepath.FromSlash(c.target))
++			writeTree(t, dir, map[string]string{
++				"mod/cmd/a/main.go": mainGo,
++				"file":              "",
++			})
++			if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, c.errno) {
++				t.Fatalf("os.Stat of a link %s to %s: %v; want %v", name, c.what, err, c.errno)
++			}
++			reads, problems, err := releaseEnvReads(root)
++			if !errors.Is(err, c.errno) {
++				t.Errorf("releaseEnvReads, a link %s to %s: %q, %q, %v; want the error %v", name, c.what, reads, problems, err, c.errno)
++			}
++		}
++	}
++}
++
++// TestReleaseSwitchesVanishSearch (task 39 package 39B, list after M1
++// no. 129 H2): a real directory named _*, .* or testdata that is gone
++// between its visit and the search of skippedTagged, and back after, is
++// skipped: neither searched nor read as a directory of the module (FIXB
++// of task 36 package 36B, so far shown only by a churn that swapped
++// directories for seconds). Without a churn: the directory is moved
++// aside at its visit (releaseWalkHook, before os.Stat could look at it)
++// or just before skippedTagged (releaseSearchHook), and releaseSearchHook
++// puts it back as soon as skippedTagged returns, before WalkDir could
++// read it. skippedTagged must have been called for it once and failed
++// with fs.ErrNotExist: a real directory goes to it without os.Stat, even
++// one gone at the visit (only that check tells that case from os.Stat
++// first, whose walk then finds the directory still gone). The tagged
++// file under it, which a read as a directory of the module would find,
++// is not read and no problem; the directories a before it and z after it
++// are read. For a link of such a name whose target is gone at the
++// search, and back after, the same: the link is skipped alone, its
++// siblings are read. Each kind of name, as the walk treats testdata
++// apart from _* and .*.
++func TestReleaseSwitchesVanishSearch(t *testing.T) {
++	t.Cleanup(func() { releaseWalkHook, releaseSearchHook = nil, nil })
++	for _, name := range []string{"_x", ".x", "testdata"} {
++		for _, c := range []struct{ kind, at string }{
++			{"directory", "visit"},
++			{"directory", "search"},
++			{"link", "search"},
++		} {
++			what := fmt.Sprintf("%s %s gone at the %s", c.kind, name, c.at)
++			dir, err := filepath.EvalSymlinks(t.TempDir())
++			if err != nil {
++				t.Fatal(err)
++			}
++			root := filepath.Join(dir, "mod")
++			writeTree(t, dir, map[string]string{
++				"mod/a/x.go":           taggedEnvFile("GOMAIL_TEST_A"),
++				"mod/z/x.go":           taggedEnvFile("GOMAIL_TEST_Z"),
++				"target/env_tagged.go": taggedEnvFile("GOMAIL_TEST_GONE"),
++			})
++			top := filepath.Join(root, name)
++			// gone is what is moved aside: the directory top, or the
++			// target of the link top.
++			gone := filepath.Join(dir, "target")
++			if c.kind == "link" {
++				err = os.Symlink(gone, top)
++			} else {
++				err = os.Rename(gone, top)
++				gone = top
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			aside := filepath.Join(dir, "aside")
++			moved, visited := false, false
++			move := func(from, to string) {
++				if err := os.Rename(from, to); err != nil {
++					t.Errorf("%s: %v", what, err)
++				}
++				moved = !moved
++			}
++			searches := 0
++			var searchErr error
++			releaseWalkHook = func(path string) {
++				if path == top && !visited {
++					visited = true
++					if c.at == "visit" {
++						move(gone, aside)
++					}
++				}
++			}
++			releaseSearchHook = func(p string, search func(string) ([]string, error)) ([]string, error) {
++				if p != top {
++					t.Errorf("%s: skippedTagged(%s), want only %s", what, p, top)
++					return search(p)
++				}
++				searches++
++				if c.at == "search" && !moved {
++					move(gone, aside)
++				}
++				problems, err := search(p)
++				searchErr = err
++				if moved {
++					move(aside, gone)
++				}
++				return problems, err
++			}
++			reads, problems, err := releaseEnvReads(root)
++			releaseWalkHook, releaseSearchHook = nil, nil
++			if moved {
++				move(aside, gone)
++			}
++			if err != nil {
++				t.Errorf("%s: %v", what, err)
++			}
++			if !visited {
++				t.Errorf("%s: the walk did not visit %s", what, top)
++			}
++			if searches != 1 || !errors.Is(searchErr, fs.ErrNotExist) {
++				t.Errorf("%s: skippedTagged called %d times, error %v; want once, with fs.ErrNotExist", what, searches, searchErr)
++			}
++			var names []string
++			for _, r := range reads {
++				names = append(names, r.name)
++			}
++			sort.Strings(names)
++			if got, want := strings.Join(names, " "), "GOMAIL_TEST_A GOMAIL_TEST_Z"; got != want {
++				t.Errorf("%s: names read: %s, want %s", what, got, want)
++			}
++			if len(problems) != 0 {
++				t.Errorf("%s: problems %q, want none", what, problems)
++			}
++			if fi, err := os.Stat(filepath.Join(top, "env_tagged.go")); err != nil || !fi.Mode().IsRegular() {
++				t.Errorf("%s: %s not back after the walk: %v", what, top, err)
++			}
++		}
++	}
+ }
+-- 
+2.43.0
+
