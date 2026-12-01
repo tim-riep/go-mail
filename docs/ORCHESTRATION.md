@@ -768,3 +768,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 20:32 UTC: 40A von beiden Prüfern abnahmefähig (nur niedrig). **Zusammengeführt** als 8d3446f; Store-Schritte grün.
 - 20:33 UTC: Auftrag 41 (`docs/tasks/41-nach-m1-nacht5c.md`): 41A `publish` Nr. 123, 41B `ReadFileLimited` Nr. 116, 41C Tests aus 28C Nr. 114; je zwei Prüfer; nur Tests und Kommentare. Gestartet parallel zur Prüfung von 40B.
 - 20:42 UTC: 40B von beiden Prüfern abnahmefähig (nur niedrig). **Zusammengeführt** als 2b674a6; Schritte `internal/e2e` grün. Auftrag 40 vollständig.
+- 20:58 UTC: 41C fertig (e17957e auf 0f02b9c; nur zwei Testdateien von `internal/client`: Wächter, `t.Cleanup`, SKIP nur bei EPERM/EINVAL/ENOSYS, pid-Prüfung, `TestUnprocessedUnreadableAcrossEpochs` gegen P8); Patch `docs/tasks/patches/41c-e17957e.patch`. Zwei Prüfer laufen. `fr-n38`: 22 ok.

@@ -1,0 +1,659 @@
+From e17957ede20f5141d6b31726af3f3fd9c0925e5d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 20:58:02 +0000
+Subject: [PATCH] client: harden the fanotify test of 28C, test the warning per
+ call
+
+Test files only (unprocessed28c_linux_test.go, unprocessed28c_test.go),
+Nr. 114 of the list after M1 (review 28C2).
+
+growOnRead takes the test now: each group is closed by t.Cleanup (N2)
+and by a watchdog (time.AfterFunc, a minute) that closes it when no
+read was answered, so a read held by an event nobody answers goes on
+and the test fails instead of hanging until the timeout of go test
+(N1). Only EPERM, EINVAL and ENOSYS of fanotify_init and fanotify_mark
+skip (fanotifyError); any other errno, an error of the append or of its
+answer, and a file that did not grow within the read are errors of the
+probe (probeGrowth). serve appends only on the first event of this
+process (the pid of the event); events of other processes are allowed
+unchanged. New tests of the helpers: TestFanotifyError,
+TestGrowOnReadAppendFails (event fds read-only: EBADF),
+TestGrowOnReadCleanup, TestGrowOnReadOtherProcess (a child reads first)
+and TestGrowOnReadWatchdog.
+
+TestUnprocessedUnreadableAcrossEpochs: five mails that cannot be read
+in epoch 1 and five in epoch 2 give one warning for ten mails in Search
+and in Index; mutant P8 (the warning per epoch) fails it in either.
+
+Task: docs/tasks/41-nach-m1-nacht5c.md (Paket 41C)
+---
+ internal/client/unprocessed28c_linux_test.go | 383 +++++++++++++++----
+ internal/client/unprocessed28c_test.go       | 109 ++++++
+ 2 files changed, 420 insertions(+), 72 deletions(-)
+
+diff --git a/internal/client/unprocessed28c_linux_test.go b/internal/client/unprocessed28c_linux_test.go
+index 96d5333..9f8c3a8 100644
+--- a/internal/client/unprocessed28c_linux_test.go
++++ b/internal/client/unprocessed28c_linux_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"os"
++	"os/exec"
+ 	"path/filepath"
+ 	"strings"
+ 	"syscall"
+@@ -33,26 +34,66 @@ const (
+ 	atFDCWD         = -100
+ )
+ 
+-// grower makes a file one byte longer before it is first read.
++// appendFlags are the flags of the file descriptor that fanotify opens
++// for each event (event_f_flags): growOnRead appends its byte through it.
++const appendFlags = syscall.O_WRONLY | syscall.O_APPEND | syscall.O_LARGEFILE | syscall.O_CLOEXEC
++
++// growWatchdog is the time after which a grower closes its group, so
++// that a read held by an event nobody answers (a fault in serve, for
++// example) goes on, and the test fails, instead of hanging until the
++// timeout of go test (review 28C2, N1).
++const growWatchdog = time.Minute
++
++// errGrowWatchdog: the watchdog of a grower closed its group.
++var errGrowWatchdog = errors.New("no read of the file was answered in time; the watchdog closed the fanotify group")
++
++// grower makes a file one byte longer before this process first reads
++// it.
+ type grower struct {
+-	events *os.File   // the fanotify group, nonblocking
+-	done   chan error // the outcome of the append, once
++	events *os.File    // the fanotify group, nonblocking
++	pid    int         // this process
++	done   chan error  // the outcome of the append, once (report)
++	timer  *time.Timer // the watchdog
+ }
+ 
+ // errNoFanotify: the system has no fanotify permission events for this
+-// process (no CAP_SYS_ADMIN, or a kernel without
+-// CONFIG_FANOTIFY_ACCESS_PERMISSIONS).
++// process (fanotifyError).
+ var errNoFanotify = errors.New("no fanotify permission events here")
+ 
++// fanotifyError returns the error of the call op of fanotify(7) that
++// failed with errno. Only EPERM (no CAP_SYS_ADMIN), EINVAL (a kernel
++// without CONFIG_FANOTIFY_ACCESS_PERMISSIONS, or a file system without
++// permission events) and ENOSYS (no fanotify) say that this system has
++// none (errNoFanotify: the test is skipped with the reason); any other
++// errno, such as EBADF, EFAULT or ENOENT of a wrong call, is an error of
++// the test (review 28C2). A wrong call that gives EINVAL is skipped all
++// the same; growOnRead passes fixed flags.
++func fanotifyError(op string, errno syscall.Errno) error {
++	switch errno {
++	case syscall.EPERM, syscall.EINVAL, syscall.ENOSYS:
++		return fmt.Errorf("%w: %s: %w", errNoFanotify, op, errno)
++	}
++	return fmt.Errorf("%s: %w", op, errno)
++}
++
+ // growOnRead puts a sparse regular file of store.MaxMailFile bytes at
+-// path and makes it one byte longer within the first read(2) of it, after
+-// the reader's fstat and before the read gets any byte: a fanotify
+-// permission event (FAN_ACCESS_PERM) holds that read until the byte is
+-// appended through the event's file descriptor and the read is allowed.
+-// So the reader always sees the file grow beyond the size its fstat gave;
+-// there is no race with the reader, whatever the load and GOMAXPROCS. The
+-// group allows every later read unchanged; close ends it.
+-func growOnRead(path string) (*grower, error) {
++// path and makes it one byte longer within the first read(2) of it by
++// this process, after the reader's fstat and before the read gets any
++// byte: a fanotify permission event (FAN_ACCESS_PERM) holds that read
++// until the byte is appended through the event's file descriptor and the
++// read is allowed. So the reader always sees the file grow beyond the
++// size its fstat gave; there is no race with the reader, whatever the
++// load and GOMAXPROCS. The group allows every other read unchanged,
++// also the reads of other processes; close ends it, and so do the end of
++// t and the watchdog after growWatchdog.
++func growOnRead(t testing.TB, path string) (*grower, error) {
++	return newGrower(t, path, appendFlags, growWatchdog, true)
++}
++
++// newGrower is growOnRead with the flags of the file descriptor of each
++// event, the watchdog after d and, with serve false, no answer to any
++// event (the tests of the grower).
++func newGrower(t testing.TB, path string, flags int, d time.Duration, serve bool) (*grower, error) {
+ 	fh, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+ 	if err != nil {
+ 		return nil, err
+@@ -64,17 +105,24 @@ func growOnRead(path string) (*grower, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	fd, _, errno := syscall.Syscall(syscall.SYS_FANOTIFY_INIT, fanCloexec|fanNonblock|fanClassContent,
+-		uintptr(syscall.O_WRONLY|syscall.O_APPEND|syscall.O_LARGEFILE|syscall.O_CLOEXEC), 0)
++	fd, _, errno := syscall.Syscall(syscall.SYS_FANOTIFY_INIT, fanCloexec|fanNonblock|fanClassContent, uintptr(flags), 0)
+ 	if errno != 0 {
+-		return nil, fmt.Errorf("%w: fanotify_init: %v", errNoFanotify, errno)
++		return nil, fanotifyError("fanotify_init", errno)
+ 	}
+ 	if err := fanotifyMark(int(fd), path, fanAccessPerm); err != nil {
+ 		syscall.Close(int(fd))
+-		return nil, fmt.Errorf("%w: fanotify_mark: %v", errNoFanotify, err)
++		return nil, err
++	}
++	g := &grower{events: os.NewFile(fd, "fanotify"), pid: os.Getpid(), done: make(chan error, 1)}
++	events := g.events
++	g.timer = time.AfterFunc(d, func() {
++		g.report(errGrowWatchdog)
++		events.Close() // the kernel allows the reads held
++	})
++	t.Cleanup(g.close)
++	if serve {
++		go g.serve()
+ 	}
+-	g := &grower{events: os.NewFile(fd, "fanotify"), done: make(chan error, 1)}
+-	go g.serve()
+ 	return g, nil
+ }
+ 
+@@ -84,7 +132,7 @@ func growOnRead(path string) (*grower, error) {
+ func fanotifyMark(fd int, path string, mask uint64) error {
+ 	p, err := syscall.BytePtrFromString(path)
+ 	if err != nil {
+-		return err
++		return fmt.Errorf("fanotify_mark: path %q: %v", path, err)
+ 	}
+ 	at := atFDCWD
+ 	var errno syscall.Errno
+@@ -100,13 +148,16 @@ func fanotifyMark(fd int, path string, mask uint64) error {
+ 			uintptr(at), uintptr(unsafe.Pointer(p)))
+ 	}
+ 	if errno != 0 {
+-		return errno
++		return fanotifyError("fanotify_mark", errno)
+ 	}
+ 	return nil
+ }
+ 
+-// serve answers the permission events of g: the first one after the byte
+-// is appended, every one with FAN_ALLOW. It ends when g is closed.
++// serve answers the permission events of g, every one with FAN_ALLOW:
++// the first one of this process (the pid of the event) after the byte is
++// appended, every other one unchanged. It reports the outcome of the
++// append, an error of the append or of its answer included, or the error
++// that ends it before. It ends when g is closed.
+ func (g *grower) serve() {
+ 	buf := make([]byte, 4096)
+ 	first := true
+@@ -114,13 +165,14 @@ func (g *grower) serve() {
+ 		n, err := g.events.Read(buf)
+ 		if err != nil {
+ 			if first {
+-				g.done <- err
++				g.report(err)
+ 			}
+ 			return
+ 		}
+ 		for b := buf[:n]; len(b) >= fanEventSize; {
+ 			size := binary.NativeEndian.Uint32(b)
+ 			fd := int32(binary.NativeEndian.Uint32(b[16:]))
++			pid := int32(binary.NativeEndian.Uint32(b[20:]))
+ 			if size < fanEventSize || int(size) > len(b) {
+ 				break
+ 			}
+@@ -128,39 +180,253 @@ func (g *grower) serve() {
+ 			if fd < 0 {
+ 				continue // overflow: no read is held
+ 			}
++			grow := first && int(pid) == g.pid
+ 			var werr error
+-			if first {
+-				_, werr = syscall.Write(int(fd), []byte{0})
++			if grow {
++				if _, err := syscall.Write(int(fd), []byte{0}); err != nil {
++					werr = fmt.Errorf("append: %w", err)
++				}
+ 			}
+ 			syscall.Close(int(fd))
+ 			resp := make([]byte, 8) // struct fanotify_response
+ 			binary.NativeEndian.PutUint32(resp, uint32(fd))
+ 			binary.NativeEndian.PutUint32(resp[4:], fanAllow)
+-			if _, err := g.events.Write(resp); werr == nil {
+-				werr = err
++			if _, err := g.events.Write(resp); err != nil && werr == nil {
++				werr = fmt.Errorf("answer: %w", err)
+ 			}
+-			if first {
++			if grow {
+ 				first = false
+-				g.done <- werr
++				g.report(werr)
+ 			}
+ 		}
+ 	}
+ }
+ 
+-// close ends the group: a read held meanwhile is allowed by the kernel.
+-func (g *grower) close() { g.events.Close() }
++// report notes err as the outcome of g, unless an outcome waits already.
++func (g *grower) report(err error) {
++	select {
++	case g.done <- err:
++	default:
++	}
++}
++
++// close ends the group and its watchdog: a read held meanwhile is
++// allowed by the kernel. It may be called more than once.
++func (g *grower) close() {
++	g.timer.Stop()
++	g.events.Close()
++}
+ 
+-// wait waits for g to append its byte, then ends the group.
++// wait waits for the outcome of the append of g, then ends the group. An
++// error of the append or of its answer fails t, and so does the watchdog
++// (errGrowWatchdog), also when the file was not read.
+ func (g *grower) wait(t *testing.T) {
+ 	t.Helper()
+ 	defer g.close()
++	if err := <-g.done; err != nil {
++		t.Fatal(err)
++	}
++}
++
++// probeGrowth checks the mechanism of growOnRead, with the flags of the
++// file descriptor of each event, without package store and like it:
++// open, fstat, then io.ReadFull with room for the limit plus two bytes,
++// whose first read(2) is the one held and gets the limit plus one byte
++// (the next gives the end of the file). The error wraps errNoFanotify
++// where the system has no fanotify permission events; any other one,
++// such as one of the append or a file that did not grow, is an error of
++// the test (review 28C2).
++func probeGrowth(t *testing.T, path string, flags int) error {
++	g, err := newGrower(t, path, flags, growWatchdog, true)
++	if err != nil {
++		return err
++	}
++	defer g.close()
++	fh, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		return err
++	}
++	fi, err := fh.Stat()
++	if err != nil {
++		fh.Close()
++		return err
++	}
++	n, rerr := io.ReadFull(fh, make([]byte, store.MaxMailFile+2))
++	fh.Close()
++	if err := <-g.done; err != nil {
++		return err
++	}
++	if rerr != io.ErrUnexpectedEOF {
++		return fmt.Errorf("read: %v", rerr)
++	}
++	if fi.Size() != store.MaxMailFile || n != store.MaxMailFile+1 {
++		return fmt.Errorf("the file did not grow within the first read: fstat %d bytes, read %d", fi.Size(), n)
++	}
++	return nil
++}
++
++// TestFanotifyError: only EPERM, EINVAL and ENOSYS of fanotify(7) skip
++// the tests with growOnRead (review 28C2).
++func TestFanotifyError(t *testing.T) {
++	for _, tc := range []struct {
++		errno syscall.Errno
++		skip  bool
++	}{
++		{syscall.EPERM, true},
++		{syscall.EINVAL, true},
++		{syscall.ENOSYS, true},
++		{syscall.EBADF, false},
++		{syscall.EFAULT, false},
++		{syscall.ENOENT, false},
++		{syscall.EMFILE, false},
++		{syscall.ENOMEM, false},
++		{syscall.EACCES, false},
++	} {
++		err := fanotifyError("fanotify_mark", tc.errno)
++		if errors.Is(err, errNoFanotify) != tc.skip || !errors.Is(err, tc.errno) {
++			t.Errorf("%v: %v, want skip %v", tc.errno, err, tc.skip)
++		}
++	}
++}
++
++// TestGrowOnReadAppendFails: where the probe passes, an append that
++// fails is an error of the probe, not a reason to skip: here the file
++// descriptor of each event is opened read-only, so the append gives EBADF
++// (review 28C2).
++func TestGrowOnReadAppendFails(t *testing.T) {
++	dir := t.TempDir()
++	if err := probeGrowth(t, filepath.Join(dir, "probe"), appendFlags); errors.Is(err, errNoFanotify) {
++		t.Skip(err)
++	} else if err != nil {
++		t.Fatal(err)
++	}
++	err := probeGrowth(t, filepath.Join(dir, "read-only"), syscall.O_RDONLY|syscall.O_LARGEFILE|syscall.O_CLOEXEC)
++	if !errors.Is(err, syscall.EBADF) || errors.Is(err, errNoFanotify) {
++		t.Fatalf("probe: %v, want the error of the append (EBADF)", err)
++	}
++}
++
++// TestGrowOnReadCleanup: the group of growOnRead ends with the test that
++// made it, also when the test does not close it (review 28C2, N2).
++func TestGrowOnReadCleanup(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "file")
++	var g *grower
++	t.Run("open", func(t *testing.T) {
++		var err error
++		if g, err = growOnRead(t, path); errors.Is(err, errNoFanotify) {
++			t.Skip(err)
++		} else if err != nil {
++			t.Fatal(err)
++		}
++	})
++	if g == nil {
++		t.Skip("no fanotify permission events here (subtest open)")
++	}
+ 	select {
+ 	case err := <-g.done:
++		if !errors.Is(err, os.ErrClosed) {
++			t.Fatalf("outcome %v, want the end of the group", err)
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("the group is still open 30 s after the end of its test")
++	}
++}
++
++// readerEnv names, for the child of TestGrowOnReadOtherProcess, the file
++// it reads.
++const readerEnv = "GOMAIL_TEST_GROW_READER"
++
++// TestGrowOnReadOtherProcess: a read of another process (the pid of the
++// event; here a child of the test, elsewhere a scanner, for example) is
++// allowed unchanged; the first read of this process gets the byte
++// (review 28C2).
++func TestGrowOnReadOtherProcess(t *testing.T) {
++	if p := os.Getenv(readerEnv); p != "" {
++		fh, err := os.Open(p)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer fh.Close()
++		if _, err := fh.Read(make([]byte, 1)); err != nil {
++			t.Fatal(err)
++		}
++		return
++	}
++	path := filepath.Join(t.TempDir(), "file")
++	g, err := growOnRead(t, path)
++	if errors.Is(err, errNoFanotify) {
++		t.Skip(err)
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	cmd := exec.Command(os.Args[0], "-test.run=^TestGrowOnReadOtherProcess$", "-test.count=1")
++	cmd.Env = append(os.Environ(), readerEnv+"="+path)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		t.Fatalf("the child: %v\n%s", err, out)
++	}
++	size := func() int64 {
++		t.Helper()
++		fi, err := os.Stat(path)
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+-	case <-time.After(time.Minute):
+-		t.Fatal("the file was not read")
++		return fi.Size()
++	}
++	if n := size(); n != store.MaxMailFile {
++		t.Fatalf("after a read of another process: %d bytes, want %d", n, store.MaxMailFile)
++	}
++	fh, err := os.Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = fh.Read(make([]byte, 1))
++	fh.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	g.wait(t)
++	if n := size(); n != store.MaxMailFile+1 {
++		t.Fatalf("after the first read of this process: %d bytes, want %d", n, store.MaxMailFile+1)
++	}
++}
++
++// TestGrowOnReadWatchdog: a read held by an event nobody answers goes on
++// once the watchdog closes the group, and the outcome is errGrowWatchdog
++// (review 28C2, N1).
++func TestGrowOnReadWatchdog(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "file")
++	g, err := newGrower(t, path, appendFlags, 200*time.Millisecond, false)
++	if errors.Is(err, errNoFanotify) {
++		t.Skip(err)
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	read := make(chan error, 1)
++	go func() {
++		fh, err := os.Open(path)
++		if err == nil {
++			_, err = fh.Read(make([]byte, 1))
++			fh.Close()
++		}
++		read <- err
++	}()
++	select {
++	case err := <-read:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("the read is still held 30 s after the start")
++	}
++	select {
++	case err := <-g.done:
++		if !errors.Is(err, errGrowWatchdog) {
++			t.Fatalf("outcome %v, want the watchdog", err)
++		}
++	default:
++		t.Fatal("no outcome")
+ 	}
+ }
+ 
+@@ -178,47 +444,24 @@ func (g *grower) wait(t *testing.T) {
+ // IN_ACCESS, came too late once store read the whole file with one
+ // read(2)), so every stage reaches the branch. Without fanotify
+ // permission events (they need CAP_SYS_ADMIN) the test is skipped with
+-// the reason.
++// the reason, and only then (fanotifyError); any other failure of the
++// probe (probeGrowth) fails it. A read held by an event nobody answers
++// goes on with the watchdog of growOnRead, and the test fails; a group
++// still open when the test ends is closed then (review 28C2, N1, N2).
+ func TestUnprocessedMailGrewBeyond(t *testing.T) {
+ 	dir := t.TempDir()
+-	// The mechanism, read without package store and like it (open,
+-	// fstat, one read of up to the limit plus one byte): the file grows
+-	// within the read.
+-	g, err := growOnRead(filepath.Join(dir, "probe"))
+-	if errors.Is(err, errNoFanotify) {
++	if err := probeGrowth(t, filepath.Join(dir, "probe"), appendFlags); errors.Is(err, errNoFanotify) {
+ 		t.Skipf("the file cannot be made to grow within a read here: %v", err)
+-	}
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	fh, err := os.OpenFile(filepath.Join(dir, "probe"), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	fi, err := fh.Stat()
+-	if err != nil {
++	} else if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	n, err := io.ReadFull(fh, make([]byte, store.MaxMailFile+2))
+-	fh.Close()
+-	if err != io.ErrUnexpectedEOF {
+-		g.close()
+-		t.Fatal(err)
+-	}
+-	if fi.Size() != store.MaxMailFile || n != store.MaxMailFile+1 {
+-		// No permission event held the read (a file system without
+-		// them, for example).
+-		g.close()
+-		t.Skipf("the file did not grow within a read here: fstat %d, read %d", fi.Size(), n)
+-	}
+-	g.wait(t)
+ 	// The branch of store.ReadFileLimited this test is about.
+ 	path := filepath.Join(dir, "file")
+-	if g, err = growOnRead(path); err != nil {
++	g, err := growOnRead(t, path)
++	if err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if _, err := store.ReadFileLimited(path, store.MaxMailFile); !errors.Is(err, store.ErrTooLarge) || !strings.Contains(err.Error(), "grew beyond") {
+-		g.close()
+ 		t.Fatalf("ReadFileLimited: %v, want the branch \"grew beyond\"", err)
+ 	}
+ 	g.wait(t)
+@@ -229,14 +472,10 @@ func TestUnprocessedMailGrewBeyond(t *testing.T) {
+ 	f.u.Client.Close()
+ 	armed := false
+ 	g = nil
+-	t.Cleanup(func() {
+-		if g != nil {
+-			g.close()
+-		}
+-	})
+ 	client.SetLogHook(t, func(l translog.Log) translog.Log {
+ 		return &vanishLog{Log: l, path: path, armed: &armed, then: func(path string) {
+-			if g, err = growOnRead(path); err != nil {
++			var err error
++			if g, err = growOnRead(t, path); err != nil {
+ 				t.Error(err)
+ 			}
+ 		}}
+diff --git a/internal/client/unprocessed28c_test.go b/internal/client/unprocessed28c_test.go
+index d0542f7..b536c3e 100644
+--- a/internal/client/unprocessed28c_test.go
++++ b/internal/client/unprocessed28c_test.go
+@@ -389,3 +389,112 @@ func TestUnprocessedUnreadableMany(t *testing.T) {
+ 		t.Fatalf("end: warnings %q", w)
+ 	}
+ }
++
++// TestUnprocessedUnreadableAcrossEpochs: the mails that one call of
++// Search or Index cannot read count together over all epochs of the
++// call, not per epoch (review 28C2, mutant P8): five in epoch 1 and five
++// in epoch 2 give the one warning for ten mails, which names the first
++// five met (those of epoch 1), not ten warnings for single mails.
++func TestUnprocessedUnreadableAcrossEpochs(t *testing.T) {
++	f := newFixture(t)
++	const n = 10
++	first := map[store.ID]bool{} // the mails of epoch 1
++	for i := 0; i < n; i++ {
++		if i == n/2 {
++			// Epoch 2 begins on November 1.
++			list, err := f.u.Client.List(f.mbx, store.ID{})
++			if err != nil || len(list) != i {
++				t.Fatal(len(list), err)
++			}
++			for _, m := range list {
++				first[m.ID] = true
++			}
++			f.env.Clock.Set(time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC))
++		}
++		f.send(t, envFrom, "From: s@x.example\r\nTo: "+longList(140)+"\r\nSubject: "+fmt.Sprintf("u%02d", i)+"\r\n\r\nbody\r\n")
++	}
++	if pendingCount(t, f.env, f.mbx, 1) != n/2 || pendingCount(t, f.env, f.mbx, 2) != n/2 {
++		t.Fatal("five markers in each epoch expected")
++	}
++	inbox := f.inbox(t)
++	list, err := f.u.Client.List(f.mbx, store.ID{})
++	if err != nil || len(list) != n {
++		t.Fatal(len(list), err)
++	}
++	var paths []string
++	for _, m := range list {
++		if !client.MetaCut(m.Meta) {
++			t.Fatal("not cut")
++		}
++		paths = append(paths, f.env.Store.MailFile(f.mbx, inbox, m.ID))
++	}
++	f.u.Client.Close()
++	armed := false
++	client.SetLogHook(t, func(l translog.Log) translog.Log {
++		return &swapLog{Log: l, paths: &paths, armed: &armed, fail: func(err error) { t.Error(err) }}
++	})
++	var met []store.ID
++	client.SetUnprocessedOpenHook(t, func(id store.ID) { met = append(met, id) })
++	c, err := client.Open(f.env.ClientConfig(f.u.Dir), testenv.Passphrase)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	restore := func() {
++		t.Helper()
++		if armed {
++			t.Fatal("the mail files were not replaced since the listing")
++		}
++		for _, p := range paths {
++			if err := os.Remove(p); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.Rename(p+".away", p); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	// check checks that the mails of epoch 1 were met first and that the
++	// warnings are the one for the n mails met, naming the first five.
++	check := func(stage string) {
++		t.Helper()
++		if len(met) != n {
++			t.Fatalf("%s: %d mails opened, want %d", stage, len(met), n)
++		}
++		var named []string
++		for i, id := range met {
++			if first[id] != (i < n/2) {
++				t.Fatalf("%s: mail %d met, %s, is of the other epoch", stage, i, id)
++			}
++			if i < 5 {
++				named = append(named, id.String())
++			}
++		}
++		want := fmt.Sprintf("WARNUNG: %d Mails lassen sich nicht lesen (Datei nicht lesbar); die ersten: %s. "+
++			"Ihre Einträge in pending/ bleiben für einen späteren Index-Lauf liegen; bis dahin gelten die Suchbegriffe ihrer Metadaten.",
++			n, strings.Join(named, ", "))
++		if w := f.env.Warnings.Take(); len(w) != 1 || w[0] != want {
++			t.Fatalf("%s: warnings %q, want %q", stage, w, want)
++		}
++		met = nil
++	}
++	f.env.Warnings.Take()
++	armed = true
++	if got := search(t, c, f.mbx, "to:addr000@recipients.example", ""); strings.Count(got, ",") != n-1 {
++		t.Fatalf("search: %q", got)
++	}
++	restore()
++	check("search")
++	armed = true
++	if got, err := c.Index(f.mbx); err != nil || got != 0 {
++		t.Fatal(got, err)
++	}
++	restore()
++	check("index")
++	if got, err := c.Index(f.mbx); err != nil || got != n {
++		t.Fatal(got, err)
++	}
++	if w := f.env.Warnings.Take(); len(w) != 0 {
++		t.Fatalf("end: warnings %q", w)
++	}
++}
+-- 
+2.43.0
+
