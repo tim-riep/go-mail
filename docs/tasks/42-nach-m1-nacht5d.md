@@ -26,3 +26,14 @@ Nur Testdateien von `internal/e2e`.
 5. **40B H1 (Prüfer 1), optional:** euid aller Threads über `/proc/self/task/*/status` während `f` prüfen (genau einer 65534, danach keiner).
 
 Läufe für `internal/e2e` wie üblich, dazu `-count=50` für den Test von 40B. Ein Prüfer (Testcode; wegen `asUser` mit Blick auf die Sicherheit des Thread-Griffs).
+
+## Nacharbeit 42B2
+
+Ausgangspunkt 1247159 (`docs/tasks/patches/42b-1247159.patch` auf f4f4085). Ergebnis: genau ein Commit auf f4f4085 mit 42B insgesamt. Quelle: `scratchpad/rev42b-1/notes.md`, `rev42b-2/notes.md`.
+
+1. **Prüfer 1, L2:** Der Teiltest „f blocks“ von `TestReleaseSwitchesAsUser` verlangt mit `default: t.Error("f did not start")`, dass `f` binnen 1 s startet; unter starker Last scheitert er falsch. Auf `started` mit einer großzügigen Frist warten.
+2. **Prüfer 1, L1:** Ist das Dumpable-Flag vor `asUser` schon 0 (nach einer Zeitüberschreitung eines früheren Laufs), scheitert der Test, statt 0 mit 0 zu vergleichen.
+3. **Prüfer 2, niedrig:** die Prüfung von `*fs.PathError` (Op „stat“, Path `_x`) auch im Fall `EACCES` von `TestReleaseSwitchesLinkStat` (Nicht-root); Mutant S2 muss dort als 65534 scheitern; den Kommentar „the case of TestReleaseSwitchesLinkStat does the same“ angleichen.
+4. Hinweise nach Wahl: Kommentar an `tid` (Pfad, auf dem nach der Rückkehr noch umgeschaltet wird); Umweg über den Haupt-Thread nach Zeitüberschreitung im Kommentar; WalkRest: Fälle ohne Links nicht überspringen, wenn `os.Symlink` scheitert.
+
+Läufe wie in Paket 42B, dazu als 65534 (setpriv). Commit-Zeile zusätzlich `Task: docs/tasks/42-nach-m1-nacht5d.md (Nacharbeit 42B2)`.

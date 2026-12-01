@@ -780,3 +780,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 21:46 UTC: 41B2 fertig (963d9b6 auf 0f02b9c; Zahlen 3,7 × und Überschuss je Seite nachgemessen, Pin über alle Nicht-Test-Dateien, init überspringt im Kind); Patch `docs/tasks/patches/41b2-963d9b6.patch`. Zwei Nachprüfer laufen.
 - 21:51 UTC: 42B fertig (1247159 auf f4f4085; `TestReleaseSwitchesWalkRest` für Nr. 125, `asUser` mit Frist und Fehlern als Text, Thread-Scan über `/proc`, `TestReleaseSwitchesAsUser`); Patch `docs/tasks/patches/42b-1247159.patch`. Wegen des umgebauten `asUser` zwei Prüfer statt einem (Entscheidung des Orchestrators).
 - 21:59 UTC: 41B2 von beiden Nachprüfern abnahmefähig (N1 niedrig). **41B zusammengeführt** als db1bc82. 42B Prüfer 1 abnahmefähig (L1, L2 niedrig, L2 kann unter Last falsch scheitern).
+- 21:59 UTC: 42B von beiden Prüfern abnahmefähig; Nacharbeit 42B2 gestartet (falscher Fehlschlag unter Last, Dumpable 0, Pfadprüfung als Nicht-root).
