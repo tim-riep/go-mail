@@ -21,7 +21,17 @@ import (
 // later inherits it: review of task 28 A2, robustness H1) or names
 // SYS_SETRLIMIT or SYS_PRLIMIT64 outside setNofile is reported with its
 // position. The files are parsed, not built, so that a file of another
-// system counts as well.
+// system counts as well. setNofile must be called by its name: any
+// other use of it (a function value, as in f := setNofile; task 41
+// package A point 2, review of task 33 A) is reported, since a call
+// through the value would escape the check of its callers.
+//
+// What the check does not see: a call of prlimit64 or setrlimit by its
+// number instead of the name of the constant, by go:linkname, through
+// cgo or assembly, or in a file of another package; a keepNofile that
+// is called in the declaration but not on the path that changes the
+// limit, or with the t of another test (keepNofile: subtests); a
+// setNofile that lowers the hard limit (keepNofile).
 func TestNofileOnlyThroughSetNofile(t *testing.T) {
 	names, err := filepath.Glob("*.go")
 	if err != nil {
@@ -40,13 +50,18 @@ func TestNofileOnlyThroughSetNofile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// fn is the function declaration that holds the node, "" outside one.
+		// fn is the function declaration that holds the node, "" outside
+		// one; declared is its name.
 		for _, d := range f.Decls {
 			fn := ""
+			var declared *ast.Ident
 			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil {
-				fn = fd.Name.Name
+				fn, declared = fd.Name.Name, fd.Name
 			}
 			calls := map[string]bool{}
+			// callee holds the names called directly; ast.Inspect visits a
+			// call before the name it calls.
+			callee := map[*ast.Ident]bool{}
 			ast.Inspect(d, func(x ast.Node) bool {
 				switch x := x.(type) {
 				case *ast.Ident:
@@ -57,10 +72,15 @@ func TestNofileOnlyThroughSetNofile(t *testing.T) {
 						if fn != "setNofile" {
 							bad = append(bad, fset.Position(x.Pos()).String()+": "+x.Name+" outside setNofile")
 						}
+					case "setNofile":
+						if x != declared && !callee[x] {
+							bad = append(bad, fset.Position(x.Pos()).String()+": setNofile used other than in a call by its name (a function value escapes this check)")
+						}
 					}
 				case *ast.CallExpr:
 					if id, ok := x.Fun.(*ast.Ident); ok {
 						calls[id.Name] = true
+						callee[id] = true
 					}
 				}
 				return true

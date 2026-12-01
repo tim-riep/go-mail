@@ -204,11 +204,31 @@ func setNofile(cur, max uint64) error {
 
 // keepNofile returns the soft and hard RLIMIT_NOFILE of this process
 // for a test that changes it with setNofile (backlog 118: that the
-// tests put the old limit back was not checked). Its cleanup, the last
-// one of the test, checks that the limit is the old one again, so the
-// test must have put it back itself (setNofile(old.Cur, old.Max));
-// otherwise the test fails, and the cleanup puts the old limit back
-// with setNofile, also after a test that failed or stopped early.
+// tests put the old limit back was not checked). Its cleanup checks
+// that the limit is the old one again, so the test must have put it
+// back itself (setNofile(old.Cur, old.Max)); otherwise the test fails,
+// and the cleanup puts the old limit back with setNofile, also after a
+// test that failed or stopped early. Cleanups run in the reverse order
+// of their registration: this one runs after every cleanup that the
+// test registers after keepNofile (those run with the limit the test
+// left), but before those registered before it (task 41 package A
+// point 2; review of task 33 A: "the last one of the test" held only
+// against the later ones).
+//
+// Its limits (review of task 33 A, H4 of the second reviewer):
+//   - The hard limit: setNofile may lower it as well, and without
+//     CAP_SYS_RESOURCE no process raises it again. The cleanup's
+//     setNofile fails then (its error is in the message), and the rest
+//     of the test program and every child it starts keep the lower hard
+//     limit. Every caller passes old.Max; no check enforces that.
+//   - Subtests: the cleanup belongs to the t passed. Called with the t
+//     of a parent while a subtest changes the limit, it checks only when
+//     the parent ends, after all of its subtests, and a subtest that
+//     stopped early leaves the limit changed for the subtests after it.
+//     The callers pass the t of the (sub)test that calls setNofile;
+//     TestNofileOnlyThroughSetNofile sees only that both are called in
+//     one function declaration (a subtest's function literal is part of
+//     it), not with which t.
 func keepNofile(t *testing.T) syscall.Rlimit {
 	t.Helper()
 	var old syscall.Rlimit

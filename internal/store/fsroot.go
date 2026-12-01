@@ -503,6 +503,16 @@ func writeTempIn(root *os.Root, data []byte, perm fs.FileMode) (*written, error)
 // failed, an *fs.PathError when the temporary file failed, and neither
 // when the rename happened and name is not the file written
 // (gomail-ceremony publish tells these apart).
+//
+// Plan 9 differs (os.Root there has no openat: it checks the names by
+// path and calls os.Rename; task 41 package A point 3, review of task
+// 33 A): a rename on a closed root fails with an *fs.PathError, and
+// os.Rename removes a file under name before it renames, so a rename
+// that fails there may have removed name. Neither matters to
+// internal/ceremony, the package that tells the errors apart: it does
+// not build there (ceremony.go). js, the other system with that
+// os.Root, builds neither package (syscall.O_NONBLOCK is missing there,
+// as on wasip1).
 func ReplaceFileIn(root *os.Root, name string, data []byte) error {
 	w, err := writeTempIn(root, data, FilePerm)
 	if err != nil {

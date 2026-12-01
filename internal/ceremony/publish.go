@@ -1275,7 +1275,13 @@ func runPublish(opts PublishOptions) error {
 	// either. Without a file written it says "removed leftover temporary
 	// files (.tmp-*) from" when Publish removed any there before its
 	// checks (backlog 95; TempRemoved has named them): those removals
-	// are the only change then. The names stay out of the message.
+	// are the only change then. One exception, with or without removals
+	// (task 41 package A point 3; review of task 33 A): the temporary
+	// file of store.CreateFileAtomicIn for a name that another process
+	// wrote meanwhile with the export's content (ErrExists; not counted
+	// as written) stays where it cannot be removed, in a platform/ with
+	// chattr +a, for example, and a later publish refuses while it
+	// cannot remove it. The names stay out of the message.
 	if p := st.Path("platform"); !platformStillOpened(p, pdInfo) {
 		did := "opened and wrote to; nothing logged"
 		if !wrote {

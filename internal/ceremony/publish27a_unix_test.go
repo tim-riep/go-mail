@@ -258,8 +258,12 @@ func TestPublishNonRegularBeforeName(t *testing.T) {
 // reports it (TempRemoved); without a file written the message says so
 // then, with a fixed text, not the name (task 33 A point 2; backlog 95:
 // before, "nothing written or logged" alone hid the removal), and with
-// files written it is the message of "written". With platform/ back in
-// its place, the same publish logs every file.
+// files written it is the message of "written". "nothing-written-temp-nil"
+// passes no TempRemoved (task 41 package A point 1; review of task 33 A,
+// mutant A3: the removal noted only when the callback is set): the
+// message names the removal all the same. The temporary file is gone
+// from the opened directory in every case with one. With platform/ back
+// in its place, the same publish logs every file.
 func TestPublishPlatformGoneBeforeLog(t *testing.T) {
 	nothingWritten := func(did string) func(plat string) string {
 		return func(plat string) string {
@@ -268,15 +272,19 @@ func TestPublishPlatformGoneBeforeLog(t *testing.T) {
 		}
 	}
 	const tmp = ".tmp-0011223344556677"
+	removedFrom := nothingWritten("opened and removed leftover temporary files (.tmp-*) from")
 	for _, c := range []struct {
 		name        string
 		prior, temp bool
+		// nilCallback passes TempRemoved nil.
+		nilCallback bool
 		want        func(plat string) string
 	}{
-		{"written", false, false, replacedBeforeLog},
-		{"nothing-written", true, false, nothingWritten("opened")},
-		{"written-temp", false, true, replacedBeforeLog},
-		{"nothing-written-temp", true, true, nothingWritten("opened and removed leftover temporary files (.tmp-*) from")},
+		{"written", false, false, false, replacedBeforeLog},
+		{"nothing-written", true, false, false, nothingWritten("opened")},
+		{"written-temp", false, true, false, replacedBeforeLog},
+		{"nothing-written-temp", true, true, false, removedFrom},
+		{"nothing-written-temp-nil", true, true, true, removedFrom},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -309,8 +317,12 @@ func TestPublishPlatformGoneBeforeLog(t *testing.T) {
 			}
 			t.Cleanup(func() { crashHook = nil })
 			var removed []string
-			err := Publish(PublishOptions{From: out, Data: st, Pin: f.res.Pin, Log: lg,
-				TempRemoved: func(n string) { removed = append(removed, n) }})
+			opts := PublishOptions{From: out, Data: st, Pin: f.res.Pin, Log: lg,
+				TempRemoved: func(n string) { removed = append(removed, n) }}
+			if c.nilCallback {
+				opts.TempRemoved = nil
+			}
+			err := Publish(opts)
 			crashHook = nil
 			if serr != nil || !hit {
 				t.Fatalf("move: %v %v", serr, hit)
@@ -318,8 +330,11 @@ func TestPublishPlatformGoneBeforeLog(t *testing.T) {
 			if !errors.Is(err, errPlatformReplaced) || err.Error() != c.want(plat) || len(lg.names) != 0 {
 				t.Fatalf("logged %q: %v", lg.names, err)
 			}
-			if c.temp && (len(removed) != 1 || removed[0] != tmp) || !c.temp && removed != nil {
+			if c.temp && !c.nilCallback && (len(removed) != 1 || removed[0] != tmp) || (!c.temp || c.nilCallback) && removed != nil {
 				t.Fatalf("TempRemoved: %q", removed)
+			}
+			if _, err := os.Lstat(filepath.Join(moved, tmp)); c.temp && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s not removed: %v", tmp, err)
 			}
 			if _, err := os.Lstat(plat); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("platform/ made again: %v", err)
