@@ -792,3 +792,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 22:44 UTC: 42B2 abnahmefähig (niedrig: seltener falscher Fehlschlag nur bei Prioritätsumkehr). Schritte `internal/e2e` auf `src-n42b` laufen, danach Merge.
 - 22:49 UTC: **42B zusammengeführt** als ed2000e. Auftrag 42 vollständig (42A teilweise, Rest offen). Nächster Schritt: Volllauf `fr-n42` auf dem neuen Stand.
 - 22:49 UTC: Volllauf `fr-n42` auf 4e6d9b9 (Code mit den Aufträgen 39 bis 42) gestartet.
+- 22:49 UTC: Auftrag 43 (`docs/tasks/43-nach-m1-nacht5e.md`): 43A `internal/client` Reste 42A (zwei Prüfer), 43B `internal/e2e` Hinweise 30B/32A und Rest 42B2 (ein Prüfer), 43C `internal/store`/`internal/ceremony` Reste 40A, 41B2, 42A (zwei Prüfer). Gestartet parallel zu `fr-n42`.
