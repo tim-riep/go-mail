@@ -429,6 +429,13 @@ func TestReleaseSwitchesLinkStatEACCES(t *testing.T) {
 	}
 }
 
+// TestReleaseRelativeTMPDIRLinux (task 43 package 43B, hint (3) of the
+// review of 30B): TestReleaseSwitchesLinkStatEACCES with a relative
+// TMPDIR, as TestReleaseRelativeTMPDIR runs the other tests of the walk.
+func TestReleaseRelativeTMPDIRLinux(t *testing.T) {
+	runRelativeTMPDIR(t, map[string]func(*testing.T){"LinkStatEACCES": TestReleaseSwitchesLinkStatEACCES})
+}
+
 // TestReleaseSwitchesAsUser (task 42 package 42B, L1 and L2 of the first
 // review of 40B): asUser reports a fault, never errUserSwitch (a reason
 // to skip), when its thread does not end after a switch that failed,
@@ -442,7 +449,9 @@ func TestReleaseSwitchesLinkStatEACCES(t *testing.T) {
 //   - setresuid fails and unlocks the thread, which then goes back to the
 //     pool and lingers (as after mutant M4 of 40B): a fault naming both;
 //   - f blocks beyond wait: a fault within the limit; f starts (also
-//     after asUser returned) and, once it returns, its thread ends;
+//     after asUser returned) and, once it returns, its thread ends (a
+//     try that ends in the fault of the next case, no thread locked
+//     within the limit, is logged and made again, up to three tries);
 //   - the goroutine has locked a thread but blocks beyond wait before
 //     asUser learns it: a fault within the limit, and once it goes on,
 //     the thread ends without a switch and without f.
@@ -522,22 +531,42 @@ func TestReleaseSwitchesAsUser(t *testing.T) {
 	})
 
 	t.Run("f blocks", func(t *testing.T) {
-		release := make(chan struct{})
-		started := make(chan int, 1)
-		err := call(t, userSwitch{wait: time.Second, linger: 10 * time.Second}, func() {
-			started <- syscall.Gettid()
-			<-release
-		})
-		close(release)
-		fault(t, err, "did not return within 1s")
-		// asUser learned the thread, so the goroutine goes on to f, but
-		// under load the limit may pass before f starts (task 42, L2 of
-		// the first review of 42B): wait for it, within a bound.
-		select {
-		case tid := <-started:
-			gone(t, tid)
-		case <-time.After(30 * time.Second):
-			t.Error("f did not start within 30s after asUser returned")
+		// A goroutine that does not lock its thread within the second
+		// (a stall of over a second between the call and the ID; task
+		// 43 package 43B, the low finding of the re-review of 42B2)
+		// makes asUser give up with the fault of the case "no thread
+		// locked": f never starts. That case is checked below; here it
+		// is logged and tried again, at most three times in all.
+		for try := 1; ; try++ {
+			release := make(chan struct{})
+			started := make(chan int, 1)
+			err := call(t, userSwitch{wait: time.Second, linger: 10 * time.Second}, func() {
+				started <- syscall.Gettid()
+				<-release
+			})
+			close(release)
+			if try < 3 && err != nil && strings.Contains(err.Error(), "no thread locked") {
+				// asUser gave up before it learned the thread: f cannot
+				// have started.
+				select {
+				case <-started:
+					t.Fatalf("try %d: %v; but f started", try, err)
+				default:
+				}
+				t.Logf("try %d: %v; trying again", try, err)
+				continue
+			}
+			fault(t, err, "did not return within 1s")
+			// asUser learned the thread, so the goroutine goes on to f,
+			// but under load the limit may pass before f starts (task 42,
+			// L2 of the first review of 42B): wait for it, within a bound.
+			select {
+			case tid := <-started:
+				gone(t, tid)
+			case <-time.After(30 * time.Second):
+				t.Error("f did not start within 30s after asUser returned")
+			}
+			return
 		}
 	})
 

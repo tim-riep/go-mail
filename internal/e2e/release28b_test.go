@@ -779,7 +779,7 @@ func TestReleaseSwitches(t *testing.T) {
 // cannot be made on another system, the other cases are checked and the
 // test then ends in a skip that names why.
 func TestReleaseEnvReadsWalk(t *testing.T) {
-	dir := t.TempDir()
+	dir := absTempDir(t)
 	root := filepath.Join(dir, "mod")
 	outside := filepath.Join(dir, "outside")
 	tagged := func(name string) string {
@@ -958,15 +958,40 @@ func TestReleaseEnvReadsWalk(t *testing.T) {
 // makeSocket makes the Unix socket path; it is removed with its directory.
 // The name is bound relative to the directory (t.Chdir until the test
 // ends): the absolute path may be longer than a socket address allows
-// (108 bytes on Linux). On success path is a socket for Lstat; on an
-// error no entry is left at path, or the test fails.
+// (108 bytes on Linux). path must be absolute (absTempDir), or the test
+// fails: a relative one would lose its base with the t.Chdir. On success
+// path is a socket for Lstat, and it stays there when the listener is
+// closed (TestReleaseMakeSocket). On an error no entry that makeSocket
+// made is left at path, or the test fails: net.Listen may fail after
+// bind made the entry (go1.26.10, net/sock_posix.go listenStream: listen,
+// or the setup after it, fails and the entry stays; hint of the review
+// of 32A), and makeSocket removes it then. An entry at path before the
+// call is not touched, whether bind fails on it or socket or setsockopt
+// fail before bind (EMFILE; N1 of the review of 43B); nor is one that
+// was not there before but makes bind fail.
 func makeSocket(t *testing.T, path string) error {
+	if !filepath.IsAbs(path) {
+		t.Fatalf("makeSocket(%s): want an absolute path, the working directory changes", path)
+	}
+	_, before := os.Lstat(path)
 	t.Chdir(filepath.Dir(path))
-	l, err := net.Listen("unix", filepath.Base(path))
+	l, err := socketListen("unix", filepath.Base(path))
 	if err != nil {
+		// Only an entry that was not there before is makeSocket's, and
+		// only if bind did not fail: bind makes no entry when it fails.
+		var se *os.SyscallError
+		if !errors.Is(before, fs.ErrNotExist) || errors.As(err, &se) && se.Syscall == "bind" {
+			return err
+		}
+		if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			t.Fatalf("%v; not removed: %v", err, rerr)
+		}
 		return err
 	}
-	// Close must not remove a relative name from another directory.
+	// Close must not remove a relative name: in this directory the
+	// socket stays until its directory goes, and in another one (should
+	// the working directory be back before Close) a file of that name
+	// is not the socket.
 	if u, ok := l.(*net.UnixListener); ok {
 		u.SetUnlinkOnClose(false)
 	}
@@ -988,6 +1013,251 @@ func makeSocket(t *testing.T, path string) error {
 	return nil
 }
 
+// socketListen is net.Listen; TestReleaseMakeSocket replaces it to fail
+// after bind.
+var socketListen = net.Listen
+
+// TestReleaseMakeSocket (task 43 package 43B; hint (2) of the review of
+// 30B, hint of the review of 32A): the socket that makeSocket made is
+// still there after the test that made it ended (its listener closed,
+// its working directory back), and so is a file of the same name in the
+// working directory the test started in: Close removes nothing
+// (SetUnlinkOnClose(false)), whichever directory is the working one
+// then. When net.Listen fails after bind made the entry, makeSocket
+// removes it; when bind fails on an entry that was there before, the
+// entry stays. So does an entry that was there before when socket or
+// setsockopt fail before bind (task 43, Nacharbeit 43B2: N1 of the
+// review of 43B; through the hook socketListen), and one that came
+// after makeSocket looked and makes bind fail.
+func TestReleaseMakeSocket(t *testing.T) {
+	// Every directory is made before the first t.Chdir: with a relative
+	// TMPDIR, t.TempDir would then miss its base.
+	dir := absTempDir(t)
+	start := filepath.Join(dir, "start")
+	sockDir := filepath.Join(dir, "sock")
+	listenDir := filepath.Join(dir, "listen")
+	bindDir := filepath.Join(dir, "bind")
+	lateDir := filepath.Join(dir, "late")
+	beforeBind := []string{"socket", "setsockopt"}
+	dirs := []string{start, sockDir, listenDir, bindDir, lateDir}
+	for _, call := range beforeBind {
+		dirs = append(dirs, filepath.Join(dir, call))
+	}
+	for _, d := range dirs {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard := filepath.Join(start, "sock.go")
+	if err := os.WriteFile(guard, []byte("package start\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(start)
+	sock := filepath.Join(sockDir, "sock.go")
+	skip := ""
+	t.Run("made", func(t *testing.T) {
+		if err := makeSocket(t, sock); err != nil {
+			if runtime.GOOS == "linux" {
+				t.Fatalf("no Unix socket: %v", err)
+			}
+			skip = fmt.Sprintf("no Unix socket on %s: %v", runtime.GOOS, err)
+		}
+	})
+	if skip != "" {
+		t.Skip(skip)
+	}
+	if wd, err := os.Getwd(); err != nil || wd != start {
+		t.Fatalf("working directory %s, %v; want %s back", wd, err, start)
+	}
+	if fi, err := os.Lstat(sock); err != nil {
+		t.Errorf("after the test that made it: %v; want the socket still there", err)
+	} else if fi.Mode().Type() != fs.ModeSocket {
+		t.Errorf("after the test that made it: %s: %v; want the socket still there", sock, fi.Mode().Type())
+	}
+	if _, err := os.Lstat(guard); err != nil {
+		t.Errorf("after makeSocket's test: the file %s in the working directory it started in: %v; want it still there", guard, err)
+	}
+
+	t.Run("listen fails after bind", func(t *testing.T) {
+		path := filepath.Join(listenDir, "sock.go")
+		listenErr := os.NewSyscallError("listen", syscall.EINVAL)
+		defer func(l func(string, string) (net.Listener, error)) { socketListen = l }(socketListen)
+		socketListen = func(network, address string) (net.Listener, error) {
+			// Bind as net.Listen does, then fail as listen would.
+			l, err := net.Listen(network, address)
+			if err != nil {
+				return nil, err
+			}
+			l.(*net.UnixListener).SetUnlinkOnClose(false)
+			l.Close()
+			return nil, &net.OpError{Op: "listen", Net: network, Err: listenErr}
+		}
+		err := makeSocket(t, path)
+		if !errors.Is(err, listenErr) {
+			t.Errorf("makeSocket: %v; want %v", err, listenErr)
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("after listen failed: %s: Lstat %v; want it gone", path, err)
+		}
+	})
+
+	t.Run("bind fails", func(t *testing.T) {
+		path := filepath.Join(bindDir, "sock.go")
+		if err := os.WriteFile(path, []byte("package b\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var se *os.SyscallError
+		if err := makeSocket(t, path); !errors.As(err, &se) || se.Syscall != "bind" {
+			t.Errorf("makeSocket on a regular file: %v; want the error of bind", err)
+		}
+		if fi, err := os.Lstat(path); err != nil {
+			t.Errorf("after bind failed: %v; want the regular file still there", err)
+		} else if !fi.Mode().IsRegular() {
+			t.Errorf("after bind failed: %s: %v; want the regular file still there", path, fi.Mode().Type())
+		}
+	})
+
+	// keeps reports whether the regular file path still holds text.
+	keeps := func(t *testing.T, path, text, when string) {
+		t.Helper()
+		if b, err := os.ReadFile(path); err != nil || string(b) != text {
+			t.Errorf("after %s: %s: %q, %v; want the regular file still there", when, path, b, err)
+		}
+	}
+
+	for _, call := range beforeBind {
+		t.Run(call+" fails", func(t *testing.T) {
+			// As net.Listen fails when socket(2) or setsockopt(2) fail
+			// (EMFILE), before bind: the entry at path is not makeSocket's.
+			path := filepath.Join(dir, call, "sock.go")
+			const text = "package before\n"
+			if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			callErr := os.NewSyscallError(call, syscall.EMFILE)
+			defer func(l func(string, string) (net.Listener, error)) { socketListen = l }(socketListen)
+			socketListen = func(network, address string) (net.Listener, error) {
+				return nil, &net.OpError{Op: "listen", Net: network, Err: callErr}
+			}
+			if err := makeSocket(t, path); !errors.Is(err, callErr) {
+				t.Errorf("makeSocket: %v; want %v", err, callErr)
+			}
+			keeps(t, path, text, call+" failed")
+		})
+	}
+
+	t.Run("bind fails on a later entry", func(t *testing.T) {
+		// No entry at path when makeSocket looks; one comes before bind,
+		// which then fails on it. makeSocket made no entry: it stays.
+		path := filepath.Join(lateDir, "sock.go")
+		const text = "package late\n"
+		defer func(l func(string, string) (net.Listener, error)) { socketListen = l }(socketListen)
+		socketListen = func(network, address string) (net.Listener, error) {
+			if err := os.WriteFile(address, []byte(text), 0o644); err != nil {
+				return nil, err
+			}
+			return net.Listen(network, address)
+		}
+		var se *os.SyscallError
+		if err := makeSocket(t, path); !errors.As(err, &se) || se.Syscall != "bind" {
+			t.Errorf("makeSocket on a file made after it looked: %v; want the error of bind", err)
+		}
+		keeps(t, path, text, "bind failed")
+	})
+}
+
+// absTempDir is t.TempDir() as an absolute path. With a relative TMPDIR
+// (os.TempDir returns it as it is) t.TempDir() is relative, and a test
+// that changes its working directory (t.Chdir) would lose its tree, a
+// symbolic link to a path under it would point beside it (hint (3) of
+// the review of 30B; TestReleaseRelativeTMPDIR). The tests of the walk
+// take their directories from here.
+func absTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestReleaseRelativeTMPDIR (task 43 package 43B, hint (3) of the review
+// of 30B): with a relative TMPDIR (and no GOTMPDIR), the tests of the
+// walk that make a tree under a temporary directory pass as with an
+// absolute one; before, those that change their working directory
+// (TestReleaseEnvReadsWalk, TestReleaseSwitchesRootLink) or make a link
+// to a path under it failed. TestReleaseSwitchesLinkStatEACCES is run
+// so on Linux (TestReleaseRelativeTMPDIRLinux).
+func TestReleaseRelativeTMPDIR(t *testing.T) {
+	runRelativeTMPDIR(t, map[string]func(*testing.T){
+		"EnvReadsWalk":       TestReleaseEnvReadsWalk,
+		"MakeSocket":         TestReleaseMakeSocket,
+		"RootLink":           TestReleaseSwitchesRootLink,
+		"EnvReadsVanish":     TestReleaseEnvReadsVanish,
+		"EnvReadsVanishLink": TestReleaseEnvReadsVanishLink,
+		"Settle":             TestReleaseSettle,
+		"EnvReadsErrors":     TestReleaseEnvReadsErrors,
+		"LinkStat":           TestReleaseSwitchesLinkStat,
+		"VanishSearch":       TestReleaseSwitchesVanishSearch,
+		"WalkRest":           TestReleaseSwitchesWalkRest,
+	})
+}
+
+// runRelativeTMPDIR runs each test of tests as a subtest of t, with
+// TMPDIR set to a relative path to a new temporary directory and
+// GOTMPDIR empty (t.TempDir reads it first). The directory is at least
+// as deep as the working one (task 43, Nacharbeit 43B2), so a temporary
+// directory of a test is deeper than the working one, and the relative
+// path, taken from there instead of from the working directory (go run
+// in it), misses. From a directory as deep as the working one, or one
+// so shallow that the ../ of the path pass the root, it would reach the
+// same place by chance.
+func runRelativeTMPDIR(t *testing.T, tests map[string]func(*testing.T)) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skipf("os.TempDir on %s does not read TMPDIR", runtime.GOOS)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := absTempDir(t)
+	// As TestReleaseSwitchesLinkStatEACCES does for its own: another
+	// user must search the directories above its tree.
+	searchable := []string{base, filepath.Dir(base)}
+	depth := func(p string) int { return strings.Count(filepath.Clean(p), string(filepath.Separator)) }
+	for depth(base) < depth(wd) {
+		base = filepath.Join(base, "d")
+		if err := os.Mkdir(base, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		searchable = append(searchable, base)
+	}
+	for _, d := range searchable {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rel, err := filepath.Rel(wd, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOTMPDIR", "")
+	t.Setenv("TMPDIR", rel)
+	var sub string
+	t.Run("relative", func(t *testing.T) { sub = t.TempDir() })
+	if filepath.IsAbs(sub) {
+		t.Fatalf("t.TempDir() = %s with TMPDIR=%s; want it relative", sub, rel)
+	}
+	names := make([]string, 0, len(tests))
+	for name := range tests {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		t.Run(name, tests[name])
+	}
+}
+
 // TestReleaseSwitchesRootLink (task 30 package 30B): reached through a
 // symbolic link to the checkout, releaseRoot returns the resolved module
 // root, the one TestReleaseSwitches walks from the checkout itself.
@@ -996,7 +1266,7 @@ func TestReleaseSwitchesRootLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(t.TempDir(), "repo")
+	link := filepath.Join(absTempDir(t), "repo")
 	if err := os.Symlink(root, link); err != nil {
 		t.Skipf("no symbolic links here: %v", err)
 	}
@@ -1019,6 +1289,103 @@ func TestReleaseSwitchesRootLink(t *testing.T) {
 	}
 	if got != root {
 		t.Errorf("releaseRoot() through %s = %s, want %s", link, got, root)
+	}
+}
+
+// TestReleaseSwitchesWalksRoot (task 43 package 43B, hint (4) of the
+// review of 30B): TestReleaseSwitches walks the root that releaseRoot
+// returns, the function that TestReleaseSwitchesRootLink checks. In its
+// source (go/ast): a statement of its body binds name, err :=
+// releaseRoot(), releaseRoot is called nowhere else in it, each call of
+// releaseEnvReads (there is one at least) takes that name as it is, and
+// nothing else in it declares or assigns that name or takes its address.
+func TestReleaseSwitchesWalksRoot(t *testing.T) {
+	const file, fn = "release28b_test.go", "TestReleaseSwitches"
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body *ast.BlockStmt
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == fn {
+			body = fd.Body
+		}
+	}
+	if body == nil {
+		t.Fatalf("%s: no function %s", file, fn)
+	}
+	call := func(n ast.Node, name string) *ast.CallExpr {
+		if c, ok := n.(*ast.CallExpr); ok {
+			if id, ok := c.Fun.(*ast.Ident); ok && id.Name == name {
+				return c
+			}
+		}
+		return nil
+	}
+	var root *ast.Ident
+	var def *ast.AssignStmt
+	for _, st := range body.List {
+		if a, ok := st.(*ast.AssignStmt); ok && a.Tok == token.DEFINE && len(a.Lhs) == 2 && len(a.Rhs) == 1 && call(a.Rhs[0], "releaseRoot") != nil {
+			if id, ok := a.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+				root, def = id, a
+			}
+		}
+	}
+	if root == nil {
+		t.Fatalf("%s: no statement name, err := releaseRoot() in the body of %s", file, fn)
+	}
+	is := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == root.Name
+	}
+	roots, walks := 0, 0
+	ast.Inspect(body, func(n ast.Node) bool {
+		if call(n, "releaseRoot") != nil {
+			roots++
+		}
+		if c := call(n, "releaseEnvReads"); c != nil {
+			walks++
+			if len(c.Args) != 1 || !is(c.Args[0]) {
+				t.Errorf("%s: %s in %s; want releaseEnvReads(%s), the root of releaseRoot", fset.Position(c.Pos()), types.ExprString(c), fn, root.Name)
+			}
+		}
+		// The names n declares or changes.
+		var bound []ast.Expr
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if n != def {
+				bound = n.Lhs
+			}
+		case *ast.RangeStmt:
+			bound = []ast.Expr{n.Key, n.Value}
+		case *ast.IncDecStmt:
+			bound = []ast.Expr{n.X}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND {
+				bound = []ast.Expr{n.X}
+			}
+		case *ast.ValueSpec:
+			for _, id := range n.Names {
+				bound = append(bound, id)
+			}
+		case *ast.Field:
+			for _, id := range n.Names {
+				bound = append(bound, id)
+			}
+		}
+		for _, e := range bound {
+			if is(e) {
+				t.Errorf("%s: %s declares, changes or takes the address of %s, the root of releaseRoot", fset.Position(e.Pos()), fn, root.Name)
+			}
+		}
+		return true
+	})
+	if roots != 1 {
+		t.Errorf("%s calls releaseRoot %d times, want once", fn, roots)
+	}
+	if walks == 0 {
+		t.Errorf("%s does not call releaseEnvReads", fn)
 	}
 }
 
@@ -1056,7 +1423,7 @@ func writeTree(t *testing.T, dir string, files map[string]string) {
 // of releaseEnvReads and of skippedTagged.
 func TestReleaseEnvReadsVanish(t *testing.T) {
 	t.Cleanup(func() { releaseWalkHook = nil })
-	root := filepath.Join(t.TempDir(), "mod")
+	root := filepath.Join(absTempDir(t), "mod")
 	writeTree(t, root, map[string]string{
 		"cmd/a/env_tagged.go":                 taggedEnvFile("GOMAIL_TEST_A"),
 		"internal/gone/env_tagged.go":         taggedEnvFile("GOMAIL_TEST_GONE_DIR"),
@@ -1131,7 +1498,7 @@ func TestReleaseEnvReadsVanish(t *testing.T) {
 		{"releaseEnvReads", func(dir string) error { _, _, err := releaseEnvReads(dir); return err }},
 		{"skippedTagged", func(dir string) error { _, err := skippedTagged(dir); return err }},
 	} {
-		dir := filepath.Join(t.TempDir(), "_root")
+		dir := filepath.Join(absTempDir(t), "_root")
 		writeTree(t, dir, map[string]string{"sub/env_tagged.go": taggedEnvFile("GOMAIL_TEST_ROOT")})
 		releaseWalkHook = func(path string) {
 			if path == dir {
@@ -1161,7 +1528,7 @@ func TestReleaseEnvReadsVanish(t *testing.T) {
 // sibling comes after the entry in the order of WalkDir.
 func TestReleaseEnvReadsVanishLink(t *testing.T) {
 	t.Cleanup(func() { releaseWalkHook = nil })
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+	dir, err := filepath.EvalSymlinks(absTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1287,7 +1654,7 @@ func TestReleaseSettle(t *testing.T) {
 		}
 	}
 
-	root := filepath.Join(t.TempDir(), "mod")
+	root := filepath.Join(absTempDir(t), "mod")
 	writeTree(t, root, map[string]string{
 		"go.mod":              "module example.com/mod\n",
 		"cmd/a/env_tagged.go": taggedEnvFile("GOMAIL_TEST_A"),
@@ -1346,7 +1713,7 @@ func TestReleaseSettle(t *testing.T) {
 // its error ENAMETOOLONG fails the walk (only fs.ErrNotExist skips it).
 // The paths only on Linux, where the limit is known.
 func TestReleaseEnvReadsErrors(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "mod")
+	root := filepath.Join(absTempDir(t), "mod")
 	writeTree(t, root, map[string]string{"cmd/a/main.go": "package main\n\nfunc main() {}\n", "cmd/a/bad.go": "package (\n"})
 	if reads, problems, err := releaseEnvReads(root); err == nil || !strings.Contains(err.Error(), "bad.go") {
 		t.Errorf("releaseEnvReads, a file that does not parse: %q, %q, %v; want its error", reads, problems, err)
@@ -1355,7 +1722,7 @@ func TestReleaseEnvReadsErrors(t *testing.T) {
 		t.Skipf("PATH_MAX of %s not known to this test", runtime.GOOS)
 	}
 	for _, under := range []string{"internal/deep", "_deep", "_deep link"} {
-		dir := t.TempDir()
+		dir := absTempDir(t)
 		root := filepath.Join(dir, "mod")
 		deep := filepath.Join(root, filepath.FromSlash(under))
 		if under == "_deep link" {
@@ -1401,7 +1768,7 @@ func TestReleaseEnvReadsErrors(t *testing.T) {
 	// reads the parent and finds it; skippedTagged cannot search it and
 	// the walk fails, it is not skipped like one that is gone.
 	for _, skipped := range []string{"_x", ".x", "testdata"} {
-		root := filepath.Join(t.TempDir(), "mod")
+		root := filepath.Join(absTempDir(t), "mod")
 		writeTree(t, root, map[string]string{"cmd/a/main.go": "package main\n\nfunc main() {}\n", "internal/long/x.go": "package long\n"})
 		parent := filepath.Join(root, "internal", "long")
 		r, err := os.OpenRoot(parent)
@@ -1467,11 +1834,12 @@ func TestReleaseEnvReadsErrors(t *testing.T) {
 // do not exist on every system this file builds for (Windows among
 // them). Since task 42 (Nacharbeit 42B2) the case EACCES, like that
 // test, wants the error of os.Stat at _x (releaseStatErr), not only
-// EACCES.
+// EACCES; since task 43 (package 43B) so do the cases ELOOP (at the
+// link the walk reaches first), ENAMETOOLONG and ENOTDIR.
 func TestReleaseSwitchesLinkStat(t *testing.T) {
 	const mainGo = "package main\n\nfunc main() {}\n"
 	for _, n := range [][2]string{{"_l", "_m"}, {".l", ".m"}, {"testdata", "z"}} {
-		root := filepath.Join(t.TempDir(), "mod")
+		root := filepath.Join(absTempDir(t), "mod")
 		writeTree(t, root, map[string]string{"cmd/a/main.go": mainGo})
 		if err := os.Symlink(n[1], filepath.Join(root, n[0])); err != nil {
 			t.Fatal(err)
@@ -1479,13 +1847,15 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
 		if err := os.Symlink(n[0], filepath.Join(root, n[1])); err != nil {
 			t.Fatal(err)
 		}
+		// The walk reaches n[0] first: os.Stat fails there.
+		link := filepath.Join(root, n[0])
 		reads, problems, err := releaseEnvReads(root)
-		if !errors.Is(err, syscall.ELOOP) {
-			t.Errorf("releaseEnvReads, a chain %s -> %s -> %s: %q, %q, %v; want the error ELOOP", n[0], n[1], n[0], reads, problems, err)
+		if !releaseStatErr(err, link, syscall.ELOOP) {
+			t.Errorf("releaseEnvReads, a chain %s -> %s -> %s: %q, %q, %v; want the error ELOOP of os.Stat at %s", n[0], n[1], n[0], reads, problems, err, link)
 		}
 	}
 
-	root := filepath.Join(t.TempDir(), "mod")
+	root := filepath.Join(absTempDir(t), "mod")
 	writeTree(t, root, map[string]string{"cmd/a/main.go": mainGo})
 	if err := os.Symlink("gone", filepath.Join(root, "_gone")); err != nil {
 		t.Fatal(err)
@@ -1520,22 +1890,23 @@ func TestReleaseSwitchesLinkStat(t *testing.T) {
 		{"file/sub", "file/sub", syscall.ENOTDIR},
 	} {
 		for _, name := range []string{"_l", ".l", "testdata"} {
-			dir := t.TempDir()
+			dir := absTempDir(t)
 			root := filepath.Join(dir, "mod")
 			target := filepath.Join(dir, filepath.FromSlash(c.target))
 			writeTree(t, dir, map[string]string{
 				"mod/cmd/a/main.go": mainGo,
 				"file":              "",
 			})
-			if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			link := filepath.Join(root, name)
+			if err := os.Symlink(target, link); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, c.errno) {
+			if _, err := os.Stat(link); !errors.Is(err, c.errno) {
 				t.Fatalf("os.Stat of a link %s to %s: %v; want %v", name, c.what, err, c.errno)
 			}
 			reads, problems, err := releaseEnvReads(root)
-			if !errors.Is(err, c.errno) {
-				t.Errorf("releaseEnvReads, a link %s to %s: %q, %q, %v; want the error %v", name, c.what, reads, problems, err, c.errno)
+			if !releaseStatErr(err, link, c.errno) {
+				t.Errorf("releaseEnvReads, a link %s to %s: %q, %q, %v; want the error %v of os.Stat at %s", name, c.what, reads, problems, err, c.errno, link)
 			}
 		}
 	}
@@ -1559,7 +1930,7 @@ func releaseStatErr(err error, link string, e syscall.Errno) bool {
 // to search every directory cannot follow _x (EACCES), root can.
 func releaseLockedLink(t *testing.T) (dir, root string) {
 	t.Helper()
-	dir = t.TempDir()
+	dir = absTempDir(t)
 	root = filepath.Join(dir, "mod")
 	locked := filepath.Join(dir, "locked")
 	writeTree(t, root, map[string]string{"cmd/a/main.go": "package main\n\nfunc main() {}\n"})
@@ -1608,7 +1979,7 @@ func TestReleaseSwitchesVanishSearch(t *testing.T) {
 			{"link", "search"},
 		} {
 			what := fmt.Sprintf("%s %s gone at the %s", c.kind, name, c.at)
-			dir, err := filepath.EvalSymlinks(t.TempDir())
+			dir, err := filepath.EvalSymlinks(absTempDir(t))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1721,7 +2092,7 @@ func TestReleaseSwitchesVanishSearch(t *testing.T) {
 // .u (releaseEnvReads lets one in the module pass, see
 // TestReleaseEnvReadsWalk). The name read is the one of cmd/a.
 func TestReleaseSwitchesWalkRest(t *testing.T) {
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+	dir, err := filepath.EvalSymlinks(absTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

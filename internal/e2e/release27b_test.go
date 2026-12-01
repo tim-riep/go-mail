@@ -24,13 +24,24 @@ var releaseTools = []string{"go", "awk", "tr", "grep", "sort"}
 // there overrides the same flag in GOFLAGS, from the environment or from
 // the go env file (go env -w), which the removal here does not reach.
 // The tags of the test run itself do not reach the builds either: they
-// are a flag of go test, not of the go build below.
+// are a flag of go test, not of the go build below. A relative TMPDIR or
+// GOTMPDIR is made absolute: it is relative to the directory of the
+// test, and go, run in another one (checkReleaseNoMRun), would not find
+// its work directory there (task 43, Nacharbeit 43B2).
 func releaseEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "GOFLAGS=") {
-			env = append(env, kv)
+		if strings.HasPrefix(kv, "GOFLAGS=") {
+			continue
 		}
+		for _, k := range []string{"TMPDIR=", "GOTMPDIR="} {
+			if v, ok := strings.CutPrefix(kv, k); ok && v != "" && !filepath.IsAbs(v) {
+				if abs, err := filepath.Abs(v); err == nil {
+					kv = k + abs
+				}
+			}
+		}
+		env = append(env, kv)
 	}
 	return env
 }
@@ -168,23 +179,7 @@ func TestCheckRelease(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the programs four times and gomail-server once more")
 	}
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("no go command in PATH:", err)
-	}
-	sh, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skip("no sh")
-	}
-	for _, tool := range releaseTools {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s missing", tool)
-		}
-	}
-	script, err := filepath.Abs(filepath.Join("..", "..", "scripts", "check-release.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	goBin, sh, script := checkReleaseSetup(t)
 	shell := []string{sh}
 	env := os.Environ()
 	dir := t.TempDir()
@@ -566,37 +561,7 @@ func TestCheckRelease(t *testing.T) {
 		}
 	})
 
-	t.Run("TestMain without m.Run", func(t *testing.T) {
-		// A test program whose TestMain exits without calling m.Run
-		// holds no testing.tRunner (the linker drops it), but
-		// testing.MainStart, which the main function that go test
-		// generates calls. The module is written here: a main package
-		// with such a TestMain and one test.
-		mod := t.TempDir()
-		for name, text := range map[string]string{
-			"go.mod":       "module example.com/nomrun\n\ngo 1.21\n",
-			"main.go":      "package main\n\nfunc main() {}\n",
-			"main_test.go": "package main\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) { os.Exit(0) }\n\nfunc TestNothing(t *testing.T) {}\n",
-		} {
-			if err := os.WriteFile(filepath.Join(mod, name), []byte(text), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		p := filepath.Join(mod, "nomrun.test")
-		build := exec.Command(goBin, "test", "-c", "-o", p, ".")
-		build.Env, build.Dir = append(releaseEnv(), "GOWORK=off"), mod
-		if b, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("go test -c: %v\n%s", err, b)
-		}
-		code, stdout, stderr := checkRelease(t, shell, script, "", env, p)
-		want := p + `: enthält "testing.MainStart" (Testprogramm von go test -c)`
-		if code != 1 || stdout != "" || !strings.Contains(stderr, want) {
-			t.Fatalf("exit status %d, want 1 and %q\nstdout:\n%s\nstderr:\n%s", code, want, stdout, stderr)
-		}
-		if strings.Count(stderr, p+": ") != 1 || strings.Contains(stderr, "testing.tRunner") {
-			t.Fatalf("another finding; the case no longer tests testing.MainStart alone:\n%s", stderr)
-		}
-	})
+	t.Run("TestMain without m.Run", func(t *testing.T) { checkReleaseNoMRun(t, goBin, shell, script, env) })
 
 	t.Run("GOFLAGS", func(t *testing.T) {
 		// GOFLAGS=-json makes go version -m print JSON (list after M1
@@ -636,5 +601,87 @@ func TestCheckRelease(t *testing.T) {
 				t.Fatalf("%s: exit status %d, want 0\nstdout:\n%s\nstderr:\n%s", c.name, code, stdout, stderr)
 			}
 		}
+	})
+}
+
+// checkReleaseSetup skips t unless the test runs on Linux with go, sh,
+// awk, tr, grep and sort in PATH, and returns the path of go, of sh and
+// of scripts/check-release.sh.
+func checkReleaseSetup(t *testing.T) (goBin, sh, script string) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("only on Linux")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go command in PATH:", err)
+	}
+	sh, err = exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	for _, tool := range releaseTools {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s missing", tool)
+		}
+	}
+	script, err = filepath.Abs(filepath.Join("..", "..", "scripts", "check-release.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return goBin, sh, script
+}
+
+// checkReleaseNoMRun is the case "TestMain without m.Run" of
+// TestCheckRelease: a test program whose TestMain exits without calling
+// m.Run holds no testing.tRunner (the linker drops it), but
+// testing.MainStart, which the main function that go test generates
+// calls. The module is written here: a main package with such a
+// TestMain and one test. go test -c runs in the directory of the
+// module, so the module is in an absolute temporary directory (absTempDir)
+// and the build gets an absolute TMPDIR (releaseEnv); with a relative
+// TMPDIR, the output path and the work directory of go would otherwise
+// miss (TestCheckReleaseRelativeTMPDIR).
+func checkReleaseNoMRun(t *testing.T, goBin string, shell []string, script string, env []string) {
+	t.Helper()
+	mod := absTempDir(t)
+	for name, text := range map[string]string{
+		"go.mod":       "module example.com/nomrun\n\ngo 1.21\n",
+		"main.go":      "package main\n\nfunc main() {}\n",
+		"main_test.go": "package main\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) { os.Exit(0) }\n\nfunc TestNothing(t *testing.T) {}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(mod, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := filepath.Join(mod, "nomrun.test")
+	build := exec.Command(goBin, "test", "-c", "-o", p, ".")
+	build.Env, build.Dir = append(releaseEnv(), "GOWORK=off"), mod
+	if b, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go test -c: %v\n%s", err, b)
+	}
+	code, stdout, stderr := checkRelease(t, shell, script, "", env, p)
+	want := p + `: enthält "testing.MainStart" (Testprogramm von go test -c)`
+	if code != 1 || stdout != "" || !strings.Contains(stderr, want) {
+		t.Fatalf("exit status %d, want 1 and %q\nstdout:\n%s\nstderr:\n%s", code, want, stdout, stderr)
+	}
+	if strings.Count(stderr, p+": ") != 1 || strings.Contains(stderr, "testing.tRunner") {
+		t.Fatalf("another finding; the case no longer tests testing.MainStart alone:\n%s", stderr)
+	}
+}
+
+// TestCheckReleaseRelativeTMPDIR (task 43, Nacharbeit 43B2; hint H3 of
+// the review of 43B): with a relative TMPDIR (and no GOTMPDIR) the case
+// of TestCheckRelease that runs go in a directory of its own, "TestMain
+// without m.Run", passes as with an absolute one; before, go test -c
+// failed (go: creating work dir). The other cases run go and the script
+// in the directory of the test, where a relative TMPDIR holds; they are
+// not run again here, as they build the programs four times.
+func TestCheckReleaseRelativeTMPDIR(t *testing.T) {
+	runRelativeTMPDIR(t, map[string]func(*testing.T){
+		"TestMain without m.Run": func(t *testing.T) {
+			goBin, sh, script := checkReleaseSetup(t)
+			checkReleaseNoMRun(t, goBin, []string{sh}, script, os.Environ())
+		},
 	})
 }
