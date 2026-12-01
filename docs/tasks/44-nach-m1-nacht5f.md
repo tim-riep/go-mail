@@ -1,0 +1,23 @@
+# Auftrag 44: Warnungstexte des Clients, Nr. 39 und Nr. 113 (Nacht 01./02.12.2026)
+
+Es gilt der Kopf von `docs/tasks/39-nach-m1-nacht5.md` (Vorgaben, Läufe, Ergebnis), mit Commit-Zeile `Task: docs/tasks/44-nach-m1-nacht5f.md (Paket 44X)`, Notizen in `scratchpad/impl44<x>/notes.md`, Patch `scratchpad/patches/44<x>-<hash>.patch`. Basis: aktueller Arbeitsbranch (Code gleich 239a38e).
+
+**Grenze (Haltepunkt):** Nur der **Text** von Warnungen und Fehlermeldungen und ihre Zuordnung zu Ursachen ändern sich. Was der Client annimmt oder ablehnt, wann er einen Marker löscht, welche Datei er liest oder schreibt, bleibt gleich; ebenso Formate, signierte Datensätze, Signaturdomänen und Befehle/Optionen. Ein Punkt, der doch eine solche Änderung bräuchte, bleibt offen mit Grund (das ist ein Haltepunkt für den Auftraggeber). `internal/client` nur mit `-run` testen. Meldungstexte, die RUNBOOK zitiert, im Bericht wörtlich nennen (für den Doku-Nachzug).
+
+## Paket 44A: Nr. 113, Ursachen bei Lesefehlern des Systems
+
+Aus Zeile Nr. 113 (`docs/tasks/backlog-nach-m1.md`):
+
+1. Rechte- und E/A-Fehler und `ENXIO` (Socket, Gerät ohne Treiber) an `epoch.rec`, `folders.gml` oder Indexsegmenten sollen in der Warnung nicht „Prüfung fehlgeschlagen“ heißen, sondern eine Ursache „Datei nicht lesbar“ (oder eine eigene, passende) bekommen. Vorschlag der Zeile: ein Sentinel für Lesefehler des Systems in `internal/store`, den `warnCause` kennt. Prüfe, dass jeder Pfad, der heute ablehnt, weiter ablehnt (nur der Text ändert sich).
+2. Kommentar am Fall in `warncause.go` (Socket) berichtigen.
+3. `openExistingLock`: bei einer Sperrdatei, die keine reguläre Datei ist, nennt die Warnung `folders.gml … Datei nicht lesbar` die falsche Datei; die Meldung soll die Sperrdatei nennen.
+4. Tests für jeden neuen Zweig (Mutanten: Zuordnung vertauscht, Sentinel fehlt).
+
+Zwei Prüfer.
+
+## Paket 44B: Nr. 39, nicht loggbare Epoche 1
+
+1. Die Warnung in `internal/client/mailbox.go` (um Zeile 1163) und `errUnloggableHead` nennen „share, revoke oder sync“ als Abhilfe; für Epoche 1 gibt es keine Vorgängerin, die Abhilfe trifft nicht zu. Für Epoche 1 einen zutreffenden Text (was der Betreiber tun kann, etwa: das Postfach ist so nicht reparierbar; Ursache ist ein Schreibzugriff ins Datenverzeichnis), ohne das Verhalten zu ändern.
+2. Ein Test für den Fall Epoche 1 (heute keiner).
+
+Zwei Prüfer.

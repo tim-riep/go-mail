@@ -807,3 +807,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 23:50 UTC: 43B2 Nachprüfung abnahmefähig (N1 niedrig, nur Mutanten). Neue Regel für Mutantenläufe mit relativem TMPDIR (20-notes „43B2“). Schritte `internal/e2e` auf `src-n43b` laufen, danach Merge.
 - 23:52 UTC: 42g fertig (a07c992 auf 09a5f07); Patch `docs/tasks/patches/42g-a07c992.patch`. Ein Prüfer läuft.
 - 23:55 UTC: **43B zusammengeführt** als 239a38e. Offen in Auftrag 43 nur noch 43A (Client-Schritte laufen).
+- 23:55 UTC: Auftrag 44 (`docs/tasks/44-nach-m1-nacht5f.md`): 44A Nr. 113 (Ursachen bei Lesefehlern des Systems, Sentinel in `store`), 44B Nr. 39 (Warnung bei nicht loggbarer Epoche 1); nur Text und Zuordnung von Warnungen, kein Prüfverhalten (sonst Haltepunkt); je zwei Prüfer. Gestartet.
