@@ -752,3 +752,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 
 - 19:25 UTC: Neuer Container (uptime 0), Scratchpad erhalten, Stand 684b76f unverändert, go1.26.10 vorhanden; `gh` statt des GitHub-MCP. Volllauf `fr-n38` auf 684b76f (Code gleich 2671814) gestartet als Grundlinie im neuen Container.
 - 19:30 UTC: Auftrag 39 (`docs/tasks/39-nach-m1-nacht5.md`): 39A Rest von Nr. 130 (Testgerüst, zwei Prüfer), 39B Nr. 129 H2 und Reste aus 38A (Test, ein Prüfer), 39C Rest von Nr. 127 (Kommentare in `fsroot.go`, `TestDropTempNoSpace`; zwei Prüfer). Dazu Doku-Nachzug 38g (`docs/tasks/38g-docs.md`). Alle vier parallel.
+- 19:33 UTC: 38g fertig (a3f50f2 auf 635ebf1; Nr. 129 H1 erledigt, AUDIT R35 und 6.2, RUNBOOK 0.2, HANDOFF mit Stand beim Anhalten, Hinweise aus 37g2); Patch `docs/tasks/patches/38g-a3f50f2.patch`. Ein Prüfer läuft. `fr-n38`: 2 Schritte ok, läuft.
