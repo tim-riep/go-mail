@@ -1,0 +1,360 @@
+From 5a2b864b49714805904c3026f8d3bf2a3deb89b8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 21:07:53 +0000
+Subject: [PATCH] store: check readAtMost before any test, pin its cap of
+ math.MaxInt
+
+fs.go: comments only (a token comparison without comments is equal).
+The bounds of readAtMost and ReadFileLimited count requested bytes;
+the size classes and page rounding of the allocator add to them (up to
+about 16.6 KiB above twice limit, as measured by review 29A2). The
+result that is copied or not is named a short result, so that "holds
+less than three times its bytes" says which result it means.
+
+TestReadAtMostNoEmptyRead failed before a hang only in the source
+order (review 29A, finding 5): with -shuffle a test that reads a real
+file could run first and hang without a FAIL before it. Its check now
+also runs in an init of fs28d_test.go, before any test in every order,
+with a deadline of one minute of its own (-timeout does not cover init;
+a loop without Read there ended only when go test sent SIGQUIT a minute
+after the timeout). If it fails, the reason goes to stderr and the
+test binary exits with status 1 before the first test.
+
+TestReadAtMostPassesMaxInt parses fs.go and requires readAtMost to be
+exactly readAtMostCap(r, size, limit, math.MaxInt) (review 29A,
+finding 4): by its behaviour a smaller cap shows on 64 bit only above
+2 GiB, so the check is on the source, without a hook in production
+code. The mutant math.MaxInt32 passed every test of the package before.
+
+The head of TestReadAtMostFirstRead claims the result of io.ReadAll for
+a reader like /proc/self/pagemap only for the limits it checks; with
+8 MiB of data many limits from 8 MiB up give EINVAL instead of the
+content (fail closed), as review 29A found for the real pagemap of a
+386 process.
+
+Task: docs/tasks/41-nach-m1-nacht5c.md (Paket 41B)
+---
+ internal/store/fs.go         |  31 ++++---
+ internal/store/fs28d_test.go | 175 +++++++++++++++++++++++++++++++----
+ internal/store/fs29a_test.go |  14 ++-
+ 3 files changed, 188 insertions(+), 32 deletions(-)
+
+diff --git a/internal/store/fs.go b/internal/store/fs.go
+index 102e377..6c4b08a 100644
+--- a/internal/store/fs.go
++++ b/internal/store/fs.go
+@@ -351,9 +351,10 @@ func RemoveDurable(path string) error {
+ // end of the file (or growth) without another allocation. A file that
+ // grew after Stat is still read to at most max+1 bytes, the buffer
+ // doubling up to max+1 (see readAtMost), about twice max+1 allocated
+-// in all; one that shrank is returned with the bytes read. A result
+-// much smaller than its buffer is copied where the copy keeps the sum
+-// within twice max+1 (always when the file shrank).
++// in all (in requested bytes; the allocator rounds up); one that shrank
++// is returned with the bytes read. A short result, much smaller than
++// its buffer, is copied where the copy keeps the sum within twice
++// max+1 (always when the file shrank).
+ func ReadFileLimited(path string, max int64) ([]byte, error) {
+ 	f, fi, err := OpenRegular(path)
+ 	if err != nil {
+@@ -411,10 +412,16 @@ var readLimitedHook func(path string)
+ // 28D F1), and the byte that shows the end of the file needs no buffer
+ // of its own.
+ //
+-// A result much smaller than its buffer (more than 4 KiB and more than
+-// half of it unused) is copied, so a caller that keeps it does not keep
+-// the buffer (review 28D F2), but only while the buffers and the copy
+-// add up to at most twice limit (review 28D2 R1, review 29A R1):
++// The bounds here count requested bytes, the sizes passed to make. The
++// size classes and page rounding of the allocator add to them: up to
++// about 16.6 KiB above twice limit in the heap as measured by review
++// 29A2 (the allocation tests allow 24 KiB).
++//
++// A short result, one much smaller than its buffer (more than 4 KiB and
++// more than half of it unused), is copied, so a caller that keeps it
++// does not keep the buffer (review 28D F2), but only while the buffers
++// and the copy add up to at most twice limit (review 28D2 R1, review
++// 29A R1):
+ //   - If the buffer did not grow (the file shrank after Stat), or grew
+ //     to limit in one step, the copy always fits: such a result holds
+ //     at most about twice its bytes.
+@@ -422,10 +429,12 @@ var readLimitedHook func(path string)
+ //     sum above twice limit, as in the worst case of review 28D2 R1
+ //     (the doubling full just below half of limit, then limit, then the
+ //     end; a copy there made about 2.5 times limit).
+-//   - A result that is not copied holds less than three times its
+-//     bytes, and at most limit: its buffer is limit, the buffers before
+-//     were full and add up to less than twice its bytes, and these with
+-//     limit and the copy would be above twice limit.
++//   - A short result that is not copied holds less than three times
++//     its bytes, and at most limit: its buffer is limit, the buffers
++//     before were full and add up to less than twice its bytes, and
++//     these with limit and the copy would be above twice limit. That
++//     too counts requested bytes; in the heap, after rounding, it is
++//     up to about 3.4 times for small limits (backlog 116).
+ //
+ // With this growth both bounds (twice limit in all, twice its bytes
+ // held) cannot be had at once; the one of the allocation wins. Never to
+diff --git a/internal/store/fs28d_test.go b/internal/store/fs28d_test.go
+index 40542a4..5517ec1 100644
+--- a/internal/store/fs28d_test.go
++++ b/internal/store/fs28d_test.go
+@@ -4,13 +4,19 @@ import (
+ 	"bytes"
+ 	"errors"
+ 	"fmt"
++	"go/ast"
++	"go/format"
++	"go/parser"
++	"go/token"
+ 	"io"
+ 	"math"
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
++	"strconv"
+ 	"syscall"
+ 	"testing"
++	"time"
+ )
+ 
+ // writeFile28d writes data to a new file named name in dir.
+@@ -30,14 +36,20 @@ func hook28d(t *testing.T, fn func(path string)) {
+ 	t.Cleanup(func() { readLimitedHook = nil })
+ }
+ 
+-// The two tests on readAtMost with a reader that refuses an empty
+-// buffer stand before the tests of this file that read a real file
+-// (review 28D2, finding 2): should the loop of readAtMost pass an empty
+-// buffer to Read again, an os.File answers (0, nil) and those tests
+-// would hang until the timeout; these two fail at once, so the FAIL is
+-// in the output before the hang (and with -failfast there is no hang).
+-// That holds for the source order only: with -shuffle a file test may
+-// run first and hang without a FAIL before it (review 29A, finding 5).
++// Should the loop of readAtMost pass an empty buffer to Read again, an
++// os.File answers (0, nil) and every test that reads a real file would
++// hang until the timeout (review 28D2, finding 2). The check of
++// TestReadAtMostNoEmptyRead therefore runs once more when the test
++// binary starts, before any test and so in every order, -shuffle
++// included (review 29A, finding 5: by source order alone a file test
++// could run first and hang without a FAIL before it). It runs with a
++// deadline of its own, noEmptyReadDeadline29a, so that a change that
++// loops without calling Read at all stops there as well: -timeout does
++// not cover init, go test would end such a hang only a minute after
++// the timeout, with SIGQUIT. If the check fails, the reason goes to
++// stderr and the test binary exits with status 1 before the first
++// test, instead of hanging in one; go test reports the package as
++// failed with that output.
+ 
+ // errEmptyRead29a is returned by noEmptyRead29a for an empty buffer.
+ var errEmptyRead29a = errors.New("read into an empty buffer")
+@@ -73,13 +85,15 @@ func (r *noEmptyRead29a) Read(p []byte) (int, error) {
+ 	return k, nil
+ }
+ 
+-// TestReadAtMostNoEmptyRead (review 28D2, finding 2): readAtMost never
+-// passes an empty buffer to Read and never a buffer larger than limit,
+-// at the limit, one byte below and above it and after growing. A
+-// change that brings back an endless loop (the loop up to limit
+-// inclusive, the jump to limit-1) fails here at once, not by the
+-// timeout.
+-func TestReadAtMostNoEmptyRead(t *testing.T) {
++// noEmptyReadDeadline29a bounds checkNoEmptyRead29a, which takes some
++// milliseconds (about 30 under race).
++const noEmptyReadDeadline29a = time.Minute
++
++// checkNoEmptyRead29a passes the cases of TestReadAtMostNoEmptyRead to
++// readAtMost and returns the first case where Read got an empty buffer
++// or one larger than limit, readAtMost failed, or the result is wrong;
++// nil if there is none.
++func checkNoEmptyRead29a() error {
+ 	for _, limit := range []int64{1, 2, 511, 512, 513, 1024, 1025, 4097, 65537} {
+ 		for _, size := range []int64{0, 1, limit / 3, limit - 1} {
+ 			for _, n := range []int64{0, limit - 1, limit, limit + 1, 3 * limit} {
+@@ -88,15 +102,58 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
+ 					got, err := readAtMost(r, size, limit)
+ 					desc := fmt.Sprintf("limit %d, size %d, %d bytes, pieces of %d", limit, size, n, chunk)
+ 					if r.empty || r.oversized || err != nil {
+-						t.Fatalf("%s: empty read %t, buffer above limit %t, %v", desc, r.empty, r.oversized, err)
++						return fmt.Errorf("%s: empty read %t, buffer above limit %t, %v", desc, r.empty, r.oversized, err)
+ 					}
+ 					if want := min(n, limit); int64(len(got)) != want || int64(cap(got)) > limit {
+-						t.Fatalf("%s: %d bytes in a buffer of %d, want %d", desc, len(got), cap(got), want)
++						return fmt.Errorf("%s: %d bytes in a buffer of %d, want %d", desc, len(got), cap(got), want)
+ 					}
+ 				}
+ 			}
+ 		}
+ 	}
++	return nil
++}
++
++// checkNoEmptyReadBy29a runs checkNoEmptyRead29a and waits for it at
++// most d. On the deadline it returns an error and leaves the check
++// running: readAtMost then loops without returning, which no reader
++// can stop.
++func checkNoEmptyReadBy29a(d time.Duration) error {
++	done := make(chan error, 1)
++	go func() { done <- checkNoEmptyRead29a() }()
++	timer := time.NewTimer(d)
++	defer timer.Stop()
++	select {
++	case err := <-done:
++		return err
++	case <-timer.C:
++		return fmt.Errorf("readAtMost did not return within %v", d)
++	}
++}
++
++// init runs the check of TestReadAtMostNoEmptyRead before any test (see
++// above): a failure ends the test binary here, with status 1, rather
++// than in a test that hangs.
++func init() {
++	if err := checkNoEmptyReadBy29a(noEmptyReadDeadline29a); err != nil {
++		fmt.Fprintf(os.Stderr, "store tests stop before the first test: the check of TestReadAtMostNoEmptyRead failed, "+
++			"so a test that reads a real file could hang: %v\n", err)
++		os.Exit(1)
++	}
++}
++
++// TestReadAtMostNoEmptyRead (review 28D2, finding 2): readAtMost never
++// passes an empty buffer to Read and never a buffer larger than limit,
++// at the limit, one byte below and above it and after growing. A
++// change that brings back an endless loop (Read with an empty buffer,
++// as when the room is cut to one byte below limit) fails here at once,
++// not by the timeout, and the same check at the start of the test
++// binary (init above) stops it before any test that reads a real file
++// could hang, in every order of the tests (review 29A, finding 5).
++func TestReadAtMostNoEmptyRead(t *testing.T) {
++	if err := checkNoEmptyReadBy29a(noEmptyReadDeadline29a); err != nil {
++		t.Fatal(err)
++	}
+ }
+ 
+ // TestReadAtMostCapFull (review 28D2, finding 3): when the buffer is
+@@ -107,7 +164,8 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
+ // the Stat size is above it. The message is fixed, without content,
+ // and true also for a file of exactly maxCap bytes, whose end was not
+ // seen (review 29A, finding 2): not "more than N bytes". That readAtMost
+-// passes math.MaxInt as the cap is not tested: on 64 bit it shows only
++// passes math.MaxInt as the cap is checked in the source by
++// TestReadAtMostPassesMaxInt: by its behaviour it shows on 64 bit only
+ // with a buffer above 2 GiB (review 29A, finding 4).
+ func TestReadAtMostCapFull(t *testing.T) {
+ 	const maxCap = 4096
+@@ -134,6 +192,87 @@ func TestReadAtMostCapFull(t *testing.T) {
+ 	}
+ }
+ 
++// TestReadAtMostPassesMaxInt (review 29A, finding 4; backlog 116):
++// readAtMost is readAtMostCap with math.MaxInt as the largest buffer,
++// so that only the range of int stops the growth and ReadFileLimited
++// reads a file up to its limit on 64 bit. By its behaviour that shows
++// only above 2 GiB: a smaller cap, math.MaxInt32 say, gives the same
++// result for every smaller buffer, and a test that read more than
++// 2 GiB is out of the question here. So the test parses fs.go and
++// requires the body of readAtMost to be exactly
++// "return readAtMostCap(r, size, limit, math.MaxInt)", with the
++// parameters (r, size, limit) in this order and "math" the standard
++// package imported under its own name. What readAtMostCap does with
++// the cap is tested by TestReadAtMostCapFull. A change of readAtMost
++// that is the same in behaviour but different in the source fails
++// here as well; then this test is to be changed with it.
++func TestReadAtMostPassesMaxInt(t *testing.T) {
++	fset := token.NewFileSet()
++	f, err := parser.ParseFile(fset, "fs.go", nil, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	imported := false
++	for _, im := range f.Imports {
++		if path, err := strconv.Unquote(im.Path.Value); err == nil && path == "math" {
++			if im.Name != nil {
++				t.Fatalf("fs.go imports math as %s", im.Name.Name)
++			}
++			imported = true
++		}
++	}
++	if !imported {
++		t.Fatal("fs.go does not import math")
++	}
++	var fn *ast.FuncDecl
++	for _, d := range f.Decls {
++		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "readAtMost" {
++			if fn != nil {
++				t.Fatal("fs.go declares readAtMost twice")
++			}
++			fn = fd
++		}
++	}
++	if fn == nil {
++		t.Fatal("fs.go does not declare readAtMost")
++	}
++	var params []string
++	for _, field := range fn.Type.Params.List {
++		for _, n := range field.Names {
++			params = append(params, n.Name)
++		}
++	}
++	if fmt.Sprint(params) != "[r size limit]" {
++		t.Fatalf("readAtMost has the parameters %v, want [r size limit]", params)
++	}
++	var body bytes.Buffer
++	if err := format.Node(&body, fset, fn.Body); err != nil {
++		t.Fatal(err)
++	}
++	ok := false
++	if len(fn.Body.List) == 1 {
++		if ret, isRet := fn.Body.List[0].(*ast.ReturnStmt); isRet && len(ret.Results) == 1 {
++			if call, isCall := ret.Results[0].(*ast.CallExpr); isCall && call.Ellipsis == token.NoPos &&
++				isIdent41b(call.Fun, "readAtMostCap") && len(call.Args) == 4 &&
++				isIdent41b(call.Args[0], "r") && isIdent41b(call.Args[1], "size") && isIdent41b(call.Args[2], "limit") {
++				if sel, isSel := call.Args[3].(*ast.SelectorExpr); isSel && isIdent41b(sel.X, "math") && sel.Sel.Name == "MaxInt" {
++					ok = true
++				}
++			}
++		}
++	}
++	if !ok {
++		t.Fatalf("readAtMost at %s is %s, want { return readAtMostCap(r, size, limit, math.MaxInt) }",
++			fset.Position(fn.Pos()), body.String())
++	}
++}
++
++// isIdent41b reports whether e is the identifier name.
++func isIdent41b(e ast.Expr, name string) bool {
++	id, ok := e.(*ast.Ident)
++	return ok && id.Name == name
++}
++
+ // TestReadFileLimitedBounds (backlog 105): a file of exactly max bytes
+ // is read whole; one of max+1 bytes is refused by the size from Stat,
+ // with the message "has N bytes, at most M", before anything is read.
+diff --git a/internal/store/fs29a_test.go b/internal/store/fs29a_test.go
+index b95901e..c657711 100644
+--- a/internal/store/fs29a_test.go
++++ b/internal/store/fs29a_test.go
+@@ -59,9 +59,17 @@ func (r *mult8Reader29a) Read(p []byte) (int, error) {
+ // TestReadAtMostFirstRead (review 28D2, finding 1): with a Stat size of
+ // zero (or below), the first read asks for min(512, limit) bytes, as
+ // io.ReadAll does, not for one byte; with a Stat size it asks for
+-// size+1 bytes, at most limit. A reader that refuses counts that are
+-// not a multiple of 8 (as /proc/self/pagemap) gives the same result as
+-// io.ReadAll over io.LimitReader.
++// size+1 bytes, at most limit. For the limits and lengths checked here
++// (max from 7 bytes to 64 KiB, up to 1 MiB of data), a reader that
++// refuses counts that are not a multiple of 8 (as /proc/self/pagemap)
++// gives the same result as io.ReadAll over io.LimitReader. That does
++// not hold for every limit, since only the first read is the same
++// (review 29A, finding 1; backlog 116): with exactly 8 MiB of data,
++// this reader gives EINVAL where io.ReadAll gives the content for many
++// limits from 8 MiB up, 16 MiB among them; with the real pagemap of a
++// 386 process (about 8 MiB), review 29A found that for 30 of 471 other
++// limits, all between about 8.5 and 16 MiB, none of them the limit of
++// a caller (TestReadFileLimitedSpecialLikeOld). EINVAL is fail closed.
+ func TestReadAtMostFirstRead(t *testing.T) {
+ 	for _, c := range []struct{ size, limit, want int64 }{
+ 		{0, 1, 1}, {0, 8, 8}, {0, 100, 100}, {0, 512, 512}, {0, 513, 512},
+-- 
+2.43.0
+
