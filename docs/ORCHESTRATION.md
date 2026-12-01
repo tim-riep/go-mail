@@ -788,3 +788,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 22:26 UTC: **41C zusammengeführt** als 7dcd941 (Client-Schritte grün). Auftrag 41 damit vollständig.
 - 22:27 UTC: Doku-Nachzug 41g (`docs/tasks/41g-docs.md`, Aufträge 40 und 41, Funde 39g) gestartet.
 - 22:28 UTC: **42A zusammengeführt** als c4d6cf7 (Ceremony-Schritte grün).
+- 22:42 UTC: 41g fertig (0f840eb auf 63ac64c); Patch `docs/tasks/patches/41g-0f840eb.patch`. Ein Prüfer läuft. 20-notes 29A2: Berichtigung der Zahl 16,6 KiB vermerkt (Orchestrator).
