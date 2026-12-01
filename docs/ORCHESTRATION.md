@@ -777,3 +777,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 21:25 UTC: 41A Prüfer 2 abnahmefähig (nur Hinweise). Schritte `internal/ceremony` und `internal/store` auf `src-n41a` laufen, danach Merge.
 - 21:29 UTC: **41A zusammengeführt** als eedccc7 (Schritte ceremony/store grün).
 - 21:29 UTC: Auftrag 42 (`docs/tasks/42-nach-m1-nacht5d.md`): 42A Seed-/Anteilstests Nr. 121 (zwei Prüfer), 42B `internal/e2e` Nr. 125 Rest und Funde aus 40B (ein Prüfer). Gestartet.
+- 21:46 UTC: 41B2 fertig (963d9b6 auf 0f02b9c; Zahlen 3,7 × und Überschuss je Seite nachgemessen, Pin über alle Nicht-Test-Dateien, init überspringt im Kind); Patch `docs/tasks/patches/41b2-963d9b6.patch`. Zwei Nachprüfer laufen.
