@@ -820,3 +820,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 00:50 UTC: **43A zusammengeführt** als 622f44f. Auftrag 43 vollständig.
 - 01:08 UTC: 44A2 fertig (d579c0f auf 1d01c60; eigener Warnsatz „folders.gml … war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperrdatei mailboxes/<id>/lock ist nicht verwendbar.“, Kommentare); Patch `docs/tasks/patches/44a2-d579c0f.patch`. Nachprüfung läuft. Gemeinsame Quelle `src-n44` (c599235 + 44A + 44B, ohne Konflikt); vet (Modul) und Store/Client-Schritte laufen vorab. `fr-n42`: 67 ok.
 - 01:12 UTC: 44A2 Nachprüfung abnahmefähig (nur Hinweise). Merge von 44A/44B nach `fr-n44`.
+- 01:25 UTC: Check-in ohne Befund (uptime 1:13 h). **Volllauf `fr-n42` auf 4e6d9b9 (Code der Aufträge 39 bis 42): 67/67 grün** (über den Neustart fortgesetzt). `fr-n44`: Store alle drei und Client race grün, Client racetag und 386 laufen.
