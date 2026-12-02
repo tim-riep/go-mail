@@ -817,3 +817,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 00:37 UTC: 44B2 fertig (fe74ea2 auf 1d01c60; Ursache „in aller Regel“ mit zwei selteneren, „Zu prüfen (Betreiber)“, Fehlertext neu gefasst, negative Testprüfung genauer); Patch `docs/tasks/patches/44b2-fe74ea2.patch`. Nachprüfung läuft.
 - 00:46 UTC: 44B2 Nachprüfung abnahmefähig (niedrig: „kann nie eingetragen werden“ im user.rec-Fall zu stark, vorbestehender Satzanfang). Merge von 44B mit 44A nach gemeinsamen Client-Schritten.
 - 00:47 UTC: 44A von beiden Prüfern abnahmefähig, kein Haltepunkt; Nacharbeit 44A2 (eigener Warnsatz für die Sperrdatei statt „folders.gml ist ungültig“, Kommentare) gestartet.
+- 00:50 UTC: **43A zusammengeführt** als 622f44f. Auftrag 43 vollständig.
