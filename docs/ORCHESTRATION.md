@@ -853,3 +853,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 04:10 UTC: 48g Prüfer abnahmefähig (nur Hinweise). **48g zusammengeführt** als 2b53547 (nur Doku; Code gleich 7482ba3, Vektoren unverändert).
 - 04:24 UTC: Check-in: kein Neustart (Laufzeit 2:14 h seit 02:10), keine Agenten aktiv; `fr-n46full` 22/67, keiner rot (Client 386 läuft). Nächster Schritt: Ergebnis abwarten; danach letzter kleiner Nachzug (Ergebnis des Volllaufs, 48g-Hinweise H2/H3, 47b Hinweis 2), falls vor dem Anhalten prüfbar.
 - 04:41 UTC: **`fr-n46full` 67/67 grün** (Code 7482ba3, gleich dem Kopf; alle Aufträge 39–46 der Nacht voll geprüft). Nächster Schritt: letzter kleiner Nachzug 49g (Ergebnis des Volllaufs in die Köpfe, 48g-Hinweise H2/H3, 47b Hinweis 2).
+- 04:47 UTC: 49g Prüfer abnahmefähig (nur Hinweise). **49g zusammengeführt** als 8eaeb8e (nur Doku; Code gleich 7482ba3, Vektoren unverändert). Offen für die Doku nur Hinweise (Liste in 20-notes zu 48g/49g).

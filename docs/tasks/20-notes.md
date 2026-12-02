@@ -832,3 +832,8 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 ### Volllauf `fr-n46full` (Code 7482ba3 = Kopf nach Auftrag 48g)
 
 - 67/67 grün, keiner rot (gestartet 03:30, fertig 04:41 UTC; Testcache genutzt). Quelle `src-n46full` byte-gleich mit `internal`, `cmd`, `scripts`, `go.mod`, `go.sum` des Kopfes 4e5a450. Damit ist der Code aller Aufträge der Nacht (39–46) voll geprüft; `fr-n44full` (35/67 angehalten) ist überholt.
+
+### Auftrag 49g (Doku-Nachzug; 10d78c0 auf 4d0b39e): ein Prüfer
+
+- **Prüfer** (`scratchpad/rev49g/notes.md`): abnahmefähig, nur Hinweise. Fakten des Volllaufs am Zustandsordner belegt (67 `.ok`, 0 `.fail`, `rev` 7482ba3, 03:30:05–04:40:56 UTC, Quelle byte-gleich); 256dc30 = 45g2, 2b53547 = 48g; RUNBOOK 8.10 gegen Schritt 2 und `store.UserFile` richtig; M1-Bericht unverändert gelassen ist vom Auftrag gedeckt (dort keine Berichtigungen nach M1). Hinweise: Kopf lang statt „kurz“; M1-Bericht Abschnitt 9 Nr. 5 verweist weiter auf „HANDOFF Punkt 7“ (heute Punkt 8; der Bericht ist ein Stand, hier festgehalten).
+- **Orchestrator:** zusammengeführt als 8eaeb8e.
