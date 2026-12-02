@@ -19,3 +19,12 @@ Nur Testdateien.
 3. **44B Hinweis:** in `TestLogUnloggableEpochOneTexts` die Klammer „(ein regulär angelegtes Postfach …)“ festhalten (Mutant m2 der Nachprüfung übersteht heute); negative Prüfung in `TestLogUnloggableHeadTextsAfterOne` so, dass sie auch bei n = 2 nicht falsch anschlägt.
 
 Ein Prüfer (`internal/client` und `internal/store` nur Tests).
+
+## Nacharbeit 45B2
+
+Ausgangspunkt 802483f (`docs/tasks/patches/45b-802483f.patch` auf 27cc64f). Ergebnis: genau ein Commit auf 27cc64f mit 45B insgesamt. Quelle: `scratchpad/rev45b/notes.md` (Mutant mt in `keep/mt.diff`).
+
+1. **L1:** Die Prüfung `\bepoch 1\b` in `TestLogUnloggableHeadTextsAfterOne` ist auch für n > 2 auf den eigenen Teil des Fehlers verengt; für n > 2 darf der ganze Fehler „epoch 1“ nicht nennen (wie vor 45B). Abhilfe: nur für n == 2 auf `own` verengen. Mutant mt muss danach scheitern.
+2. Hinweis H1: Meldung „by %d subtests“ zählt Prüfungen, nicht Teiltests – Text berichtigen.
+
+Läufe wie in Paket 45B. Commit-Zeile zusätzlich `Task: docs/tasks/45-nach-m1-nacht5g.md (Nacharbeit 45B2)`.

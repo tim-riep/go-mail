@@ -830,3 +830,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 02:23 UTC: Prüfer 44g abnahmefähig (L1, L2 niedrig; L1 betrifft RUNBOOK 8.10 und geht vorrangig in den nächsten Nachzug). Zusammengeführt als c7876f9.
 - 02:24 UTC: Check-in ohne Befund (uptime seit dem zweiten Neustart). `fr-n44full`: 19 ok, keiner rot. Prüfungen 45A (zwei) und 45B laufen.
 - 02:27 UTC: 45A von beiden Prüfern abnahmefähig (kein Haltepunkt; L1 Doku, L2 Test niedrig). Merge mit 45B nach gemeinsamen Schritten.
+- 02:28 UTC: 45B Prüfer abnahmefähig, aber L1 (eine alte Prüfung für n > 2 geschwächt, Mutant mt) → Nacharbeit 45B2 gestartet.
