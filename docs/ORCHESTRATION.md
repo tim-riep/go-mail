@@ -824,3 +824,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 01:54 UTC: **44A zusammengeführt** als a52e271, **44B** als ecf7170. Auftrag 44 vollständig.
 - 01:55 UTC: Volllauf `fr-n44` auf 1779d37 gestartet. Auftrag 45 (Basis 1779d37) und Doku-Nachzug 44g (`docs/tasks/44g-docs.md`) gestartet.
 - 02:10 UTC: **Zweiter Neustart des Containers** (02:10 UTC; Scratchpad und Worktrees erhalten). `fr-n44full` fortgesetzt (4 ok); Implementierer 45A, 45B und Doku 44g per Nachricht fortgesetzt (Änderungen in den Worktrees erhalten, noch nicht committet).
+- 02:15 UTC: 45B fertig (802483f auf 27cc64f; Wächter für jede Seed in `checkSeeds`, Kommentare in `fs28d_test.go`, Klammer der Epoche-1-Warnung festgehalten, Teiltest „epoch 2“); Patch `docs/tasks/patches/45b-802483f.patch`. Ein Prüfer läuft.
