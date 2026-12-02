@@ -829,3 +829,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 02:18 UTC: 45A fertig (2e46e19 auf 27cc64f; Meldung „buffer is full“ mit Dateinamen, `store.ErrLockFailed` für fcntl-Fehler mit Ursache „Sperre nicht möglich“ und eigenem folders.gml-Satz, Kommentare zu Epoche 1 in `translog/doc.go` und `mailbox.go`); Patch `docs/tasks/patches/45a-2e46e19.patch`. Zwei Prüfer laufen.
 - 02:23 UTC: Prüfer 44g abnahmefähig (L1, L2 niedrig; L1 betrifft RUNBOOK 8.10 und geht vorrangig in den nächsten Nachzug). Zusammengeführt als c7876f9.
 - 02:24 UTC: Check-in ohne Befund (uptime seit dem zweiten Neustart). `fr-n44full`: 19 ok, keiner rot. Prüfungen 45A (zwei) und 45B laufen.
+- 02:27 UTC: 45A von beiden Prüfern abnahmefähig (kein Haltepunkt; L1 Doku, L2 Test niedrig). Merge mit 45B nach gemeinsamen Schritten.
