@@ -1158,14 +1158,24 @@ func (c *Client) loadChain(id store.ID, adopt bool) (*chain, error) {
 			// Append: ErrOrder; task 14b point 3). Readers report the
 			// fixed cause; a change (adopt, under the mailbox lock)
 			// replaces it by a new epoch with the same number (mutate,
-			// healHead); mailbox.rec is never set back (2.4).
+			// healHead); mailbox.rec is never set back (2.4). Epoch 1
+			// has no epoch n-1 whose members a replacement takes, so a
+			// change ends before healHead (mutate: "no epochs") and no
+			// member can repair it (S89); only the texts say so
+			// (errUnloggableEpochOne), the handling is the same.
 			c.warn("WARNUNG: Epochenkette von %s bricht bei Epoche %d ab: %s.", id, n, warnCause(err))
-			c.warn("WARNUNG: Epoche %d von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); ein Mitglied behebt das mit share, revoke oder sync.", n, id)
+			cause := errUnloggableHead
+			if n == 1 {
+				cause = errUnloggableEpochOne
+				c.warn("WARNUNG: Epoche 1 von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); da sie keine Vorgängerin hat, deren Mitglieder sie ersetzen könnten, hilft weder share noch revoke noch sync: das Postfach ist so nicht reparierbar. Ursache ist in aller Regel ein Schreibzugriff ins Datenverzeichnis (ein regulär angelegtes Postfach trägt Epoche 1 ins Log ein, bevor seine Dateien dorthin kommen), seltener ein verlorener Logeintrag oder eine fehlende oder ungültige user.rec des Signierers. Zu prüfen (Betreiber): wer in mailboxes/%s/ geschrieben hat und ob die user.rec des Signierers fehlt oder ungültig ist.", id, id)
+			} else {
+				c.warn("WARNUNG: Epoche %d von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); ein Mitglied behebt das mit share, revoke oder sync.", n, id)
+			}
 			if adopt {
 				ch.next = &nextEpoch{mailbox: id, number: n, replace: true, unlogged: true, data: data, cause: err}
 				ch.unloggableHead = true
 			} else {
-				ch.err = fmt.Errorf("%w: epoch %d: %w: %v", store.ErrChain, n, errUnloggableHead, err)
+				ch.err = fmt.Errorf("%w: epoch %d: %w: %v", store.ErrChain, n, cause, err)
 			}
 			break
 		}
@@ -1254,8 +1264,30 @@ func (c *Client) loadChain(id store.ID, adopt bool) (*chain, error) {
 
 // errUnloggableHead reports that the epoch.rec named by mailbox.rec can
 // never be logged (task 14b point 3); a user member replaces it with
-// share, revoke or sync (healHead).
+// share, revoke or sync (healHead). Epoch 1 has its own text
+// (errUnloggableEpochOne).
 var errUnloggableHead = errors.New("client: the head epoch can never be logged; a member repairs it with share, revoke or sync")
+
+// errUnloggableEpochOne is errUnloggableHead for epoch 1 (S89, backlog
+// 39): there is no epoch 0 whose members a replacement could take, so
+// the remedy of errUnloggableHead does not apply. Only the text differs:
+// it unwraps to errUnloggableHead, so errors.Is holds as for any other
+// unloggable head. The causes it names are likely, not certain (a lost
+// log entry or user.rec gives the same result), and it ends with "it can
+// never be logged", so the error that loadChain appends reads as the
+// reason.
+var errUnloggableEpochOne error = unloggableEpochOne{}
+
+type unloggableEpochOne struct{}
+
+func (unloggableEpochOne) Error() string {
+	return "client: no member can repair the first epoch (it has no predecessor; " +
+		"share, revoke and sync do not help; the operator checks the cause, " +
+		"usually a write to the data directory, rarely a lost log entry " +
+		"or a missing or invalid user.rec of the signer); it can never be logged"
+}
+
+func (unloggableEpochOne) Unwrap() error { return errUnloggableHead }
 
 // errEpochContradicts marks an epoch.rec that contradicts the log:
 // another epoch with its number is logged (CheckEpoch: ErrMismatch;
