@@ -839,3 +839,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 02:55 UTC: Auftrag 46 (`docs/tasks/46-nach-m1-nacht5h.md`, Paket 46A: Quelltext lesende Tests in ceremony und store; zwei Prüfer) gestartet.
 - 03:03 UTC: 46A fertig (c90cbfb auf 5925637; Dateien mit `.`/`_` vorn wie go/build übersprungen, `//go:linkname` auf `readAtMostCap` erkannt); Patch `docs/tasks/patches/46a-c90cbfb.patch`. Zwei Prüfer laufen.
 - 03:14 UTC: 46A von beiden Prüfern abnahmefähig (nur Info/Hinweise). Merge nach Auftrag 45.
+- 03:24 UTC: Check-in ohne Befund (uptime seit 02:10). `fr-n44full`: 24 ok, keiner rot. `fr-n45`: alles grün bis auf Client 386 (läuft). `fr-n46` (45 + 46A): store und ceremony grün.
