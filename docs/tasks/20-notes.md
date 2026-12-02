@@ -808,3 +808,8 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 - **Prüfer 2** (`scratchpad/rev46a-2/notes.md`): abnahmefähig, nur Hinweise. Volle Schritte grün, vet byte-gleich (darwin, windows, linux, 386), Laufzeit unverändert, `go test -c` anderswo wie vorher sicher scheiternd, unabhängig von Locale, Reihenfolge und Cache.
 - **Orchestrator:** Merge nach dem Merge von Auftrag 45 (beide ändern `internal/store/fs28d_test.go`; Konflikt prüfen).
 - **Auftrag 45 zusammengeführt:** 45A als 82f28ca, 45B (mit 45B2) als f9b36b1; `fr-n45` (Code gleich): gofmt, vet (Modul) mit und ohne Tags, store, translog, client je race, race mit Tags, 386 mit Tags grün. **45g** als 560ea86 (zehn Platzhalter vom Orchestrator gefüllt). **46A** als 48f3045; `fr-n46` (45 + 46A, Code gleich): gofmt, vet, store und ceremony je race, race mit Tags, 386 mit Tags grün. Phase-0-Vektoren unverändert.
+
+### 45g2 (kleiner Doku-Nachzug; 8033806 auf 6f7b50c): ein Prüfer
+
+- **Prüfer** (`scratchpad/rev45g2/notes.md`): abnahmefähig, nur Hinweise. Wörtliche Texte zeichengenau; EINVAL-Satz am Code belegt (`lock_linux.go` nutzt OFD-Sperren, F_OFD_SETLKW; vor Linux 3.15 EINVAL; Go 1.26 läuft ab 3.2); S89 nur „die Abhilfe“; Nr. 116/121/123 und AUDIT 6.2 richtig. Hinweise: „wieder dort liegt“ ohne klaren Ort; Nr. 116 Hinweis zum Arbeitsverzeichnis bleibt offen; HANDOFF Punkt 7; Satz in AUDIT 6.2.
+- **Orchestrator:** zusammengeführt als 256dc30; die Hinweise in die Liste beim nächsten Nachzug.

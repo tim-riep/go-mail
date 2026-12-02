@@ -843,3 +843,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 03:29 UTC: **Zusammengeführt:** 45A 82f28ca, 45B f9b36b1, Doku 45g 560ea86 (Platzhalter gefüllt), 46A 48f3045. Code jeweils gleich der geprüften Quelle, Vektoren unverändert. Offen: kleiner Doku-Nachzug 45g2 (L1/L2 der Prüfung 45g, Hinweise, 46A, S89-Hinweis), Volllauf `fr-n44full` läuft.
 - 03:30 UTC: Volllauf `fr-n44full` bei 35/67 angehalten (keiner rot, fortsetzbar; überholt). **Volllauf `fr-n46full` auf 7482ba3** (alle Aufträge der Nacht) gestartet. Doku-Nachzug 45g2 gestartet.
 - 03:36 UTC: 45g2 fertig (8033806 auf 6f7b50c); Patch `docs/tasks/patches/45g2-8033806.patch`. Ein Prüfer läuft.
+- 03:39 UTC: Prüfer 45g2 abnahmefähig (nur Hinweise). Zusammengeführt als 256dc30.
