@@ -828,3 +828,7 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 
 - **Prüfer** (`scratchpad/rev48g/notes.md`): abnahmefähig, nur Hinweise. Alle sieben Punkte richtig gegen die Quellen (QUESTIONS Q3/Q9, ORCHESTRATION 11/13/15, `store.UserFile`, `fs28d_test.go`); in ENTSCHEIDUNGEN-OFFEN nur Einleitung und Kopf der Tabelle in Teil B geändert, Teil D byte-gleich (sha256); Tabellen unverletzt; Köpfe 48g richtig. Hinweise: H1 Kopf sagt „statt unter dem Offenen“, der Satz zu Auftrag 41 in Punkt 7 nennt linkname weiter offen (zeitliche Folge, hinnehmbar); H2 Köpfe nennen 45g2 nicht als 256dc30; H3 RUNBOOK 8.10 „Liegt dort wieder“ (nach dem Satz klar, außerhalb des Auftrags). Dazu offen aus 47b: M1-Bericht 9 Nr. 5 verweist auf Punkt 7 statt 8.
 - **Orchestrator:** zusammengeführt als 2b53547. Hinweise H2, H3 und 47b Hinweis 2 in die Liste für den nächsten Nachzug.
+
+### Volllauf `fr-n46full` (Code 7482ba3 = Kopf nach Auftrag 48g)
+
+- 67/67 grün, keiner rot (gestartet 03:30, fertig 04:41 UTC; Testcache genutzt). Quelle `src-n46full` byte-gleich mit `internal`, `cmd`, `scripts`, `go.mod`, `go.sum` des Kopfes 4e5a450. Damit ist der Code aller Aufträge der Nacht (39–46) voll geprüft; `fr-n44full` (35/67 angehalten) ist überholt.
