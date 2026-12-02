@@ -21,3 +21,14 @@ Zwei Prüfer.
 2. Ein Test für den Fall Epoche 1 (heute keiner).
 
 Zwei Prüfer.
+
+## Nacharbeit 44B2
+
+Ausgangspunkt 8e14e73 (`docs/tasks/patches/44b-8e14e73.patch` auf 1d01c60). Ergebnis: genau ein Commit auf 1d01c60 mit 44B insgesamt. Quelle: `scratchpad/rev44b-2/notes.md` (und `rev44b-1/notes.md`). Weiter nur Text.
+
+1. **Ursache nicht als sicher hinstellen** (Prüfer 2, niedrig): „Ursache ist ein Schreibzugriff ins Datenverzeichnis“ trifft in zwei Randfällen nicht zu (verlorener Logeintrag mit späterem Widerruf; fehlende oder kaputte `users/<signer>/user.rec`). Text etwa „in aller Regel ein Schreibzugriff …; seltener ein verlorener Logeintrag oder eine fehlende user.rec des Signierers“, knapp.
+2. **Stil:** nach Doppelpunkt klein weiter wie in den anderen Warnungen; wenn passend, das Muster „Abhilfe (Betreiber): …“ wie in `warnContradicts`.
+3. **Fehlertext:** „which the operator checks: translog: …“ missverständlich, doppeltes „epoch 1“, Komma-Verbindung; knapp und eindeutig fassen.
+4. **Test:** die negative Prüfung `strings.Contains(err.Error(), "epoch 1")` in `TestLogUnloggableHeadTextsAfterOne` genauer (passt sonst auf n = 10 bis 19).
+
+Läufe und Mutanten wie in Paket 44B. Commit-Zeile zusätzlich `Task: docs/tasks/44-nach-m1-nacht5f.md (Nacharbeit 44B2)`. Bericht mit den neuen Texten wörtlich.

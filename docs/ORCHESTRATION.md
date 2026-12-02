@@ -811,3 +811,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 23:59 UTC: Prüfer 42g abnahmefähig (L1, L2 niedrig). Zusammengeführt als 0289c79.
 - 00:07 UTC: 44B fertig (8e14e73 auf 1d01c60; eigene Warnung und eigener Fehler `errUnloggableEpochOne` (packt `errUnloggableHead` aus) für Epoche 1, Texte für n > 1 unverändert, zwei neue Tests); Patch `docs/tasks/patches/44b-8e14e73.patch`. Zwei Prüfer laufen (Auftrag: Verhaltensänderung ausdrücklich als Haltepunkt melden). `fr-n42`: 22 ok.
 - 00:12 UTC: **Neustart des Containers** (uptime 0, Scratchpad und Worktrees erhalten). Volllauf `fr-n42` fortgesetzt (22 ok, keiner rot); Client-Schritte für 43A neu gestartet; Implementierer 44A und beide Prüfer von 44B per Nachricht fortgesetzt.
+- 00:19 UTC: 44B von beiden Prüfern abnahmefähig, kein Haltepunkt; Nacharbeit 44B2 (Ursache nicht als sicher, Stil, Fehlertext, Test) gestartet.
