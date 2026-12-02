@@ -822,3 +822,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 01:12 UTC: 44A2 Nachprüfung abnahmefähig (nur Hinweise). Merge von 44A/44B nach `fr-n44`.
 - 01:25 UTC: Check-in ohne Befund (uptime 1:13 h). **Volllauf `fr-n42` auf 4e6d9b9 (Code der Aufträge 39 bis 42): 67/67 grün** (über den Neustart fortgesetzt). `fr-n44`: Store alle drei und Client race grün, Client racetag und 386 laufen.
 - 01:54 UTC: **44A zusammengeführt** als a52e271, **44B** als ecf7170. Auftrag 44 vollständig.
+- 01:55 UTC: Volllauf `fr-n44` auf 1779d37 gestartet. Auftrag 45 (Basis 1779d37) und Doku-Nachzug 44g (`docs/tasks/44g-docs.md`) gestartet.

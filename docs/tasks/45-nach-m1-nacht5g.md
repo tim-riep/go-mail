@@ -1,6 +1,6 @@
 # Auftrag 45: Meldungstexte, Kommentare und Testreste (Nacht 01./02.12.2026)
 
-Es gilt der Kopf von `docs/tasks/39-nach-m1-nacht5.md` (Vorgaben, Läufe, Ergebnis) und die „Grenze (Haltepunkt)“ aus `docs/tasks/44-nach-m1-nacht5f.md` (nur Text und Einordnung von Meldungen; nichts an Annahme, Ablehnung, Lesen, Schreiben, Markerlöschung, Formaten, Befehlen). Commit-Zeile `Task: docs/tasks/45-nach-m1-nacht5g.md (Paket 45X)`, Notizen `scratchpad/impl45<x>/notes.md`, Patch `scratchpad/patches/45<x>-<hash>.patch`. Basis: aktueller Arbeitsbranch nach dem Merge von Auftrag 44 (der Orchestrator nennt den Commit beim Start). TMPDIR immer im eigenen Scratchpad-Ordner.
+Es gilt der Kopf von `docs/tasks/39-nach-m1-nacht5.md` (Vorgaben, Läufe, Ergebnis) und die „Grenze (Haltepunkt)“ aus `docs/tasks/44-nach-m1-nacht5f.md` (nur Text und Einordnung von Meldungen; nichts an Annahme, Ablehnung, Lesen, Schreiben, Markerlöschung, Formaten, Befehlen). Commit-Zeile `Task: docs/tasks/45-nach-m1-nacht5g.md (Paket 45X)`, Notizen `scratchpad/impl45<x>/notes.md`, Patch `scratchpad/patches/45<x>-<hash>.patch`. Basis: 1779d37 (Code mit Auftrag 44). TMPDIR immer im eigenen Scratchpad-Ordner.
 
 ## Paket 45A: Texte und Kommentare in `store`, `client`, `translog`
 
