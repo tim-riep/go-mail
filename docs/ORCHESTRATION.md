@@ -837,3 +837,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 02:49 UTC: 45g fertig (87d27aa auf 812667e; zehn Platzhalter für Merge-Hashes und Lauf); Patch `docs/tasks/patches/45g-87d27aa.patch`. Ein Prüfer läuft (mit dem wörtlichen Vorschlag L1 aus der Prüfung von 44g zum Vergleich). `fr-n45`: store, translog, client race grün; client racetag und 386 laufen. `fr-n44full`: 21 ok, Client-Schritt läuft.
 - 02:55 UTC: Prüfer 45g abnahmefähig (L1, L2 niedrig). Merge nach 45A/45B; Nachzug 45g2 danach.
 - 02:55 UTC: Auftrag 46 (`docs/tasks/46-nach-m1-nacht5h.md`, Paket 46A: Quelltext lesende Tests in ceremony und store; zwei Prüfer) gestartet.
+- 03:03 UTC: 46A fertig (c90cbfb auf 5925637; Dateien mit `.`/`_` vorn wie go/build übersprungen, `//go:linkname` auf `readAtMostCap` erkannt); Patch `docs/tasks/patches/46a-c90cbfb.patch`. Zwei Prüfer laufen.
