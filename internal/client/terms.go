@@ -154,10 +154,12 @@ func (c *Client) unprocessedTerms(ch *chain, folder store.ID, m *Mail, un *unrea
 // (causeUnreadable) for an error of the system on its open, stat or read
 // (*fs.PathError: EACCES, EIO, ELOOP, ...), whose text names the path,
 // else that of warnCause, which gives the same cause for a file that is
-// not a regular one (store.ErrNotRegular). warnCause does not know
-// *fs.PathError: elsewhere it is also an error of writing, or of a
-// directory. openMail returns no *fs.PathError for the epoch or its keys:
-// keysFor wraps the error of reading the wrap with %v (ErrWrap).
+// not a regular one (store.ErrNotRegular) and, since task 44 (Nr. 113),
+// for such an error of the system from store.ReadFileLimited, which
+// store.ReadMail uses (store.ErrUnreadable). warnCause does not know
+// *fs.PathError as such: elsewhere it is also an error of writing, or of
+// a directory. openMail returns no *fs.PathError for the epoch or its
+// keys: keysFor wraps the error of reading the wrap with %v (ErrWrap).
 func unreadableCause(err error) string {
 	var pe *fs.PathError
 	if errors.As(err, &pe) {

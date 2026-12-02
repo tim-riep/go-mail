@@ -73,21 +73,34 @@ func unreserve(path string) {
 
 // openLockFile opens path for reading and writing, creating it with mode
 // FilePerm if it does not exist. An existing path is opened with
-// openExistingLock.
+// openExistingLock. Every error is marked as ErrLockFile, with its text
+// unchanged (lockFileErr).
 func openLockFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
 		if err := f.Chmod(FilePerm); err != nil {
 			f.Close()
-			return nil, err
+			return nil, lockFileErr(err)
 		}
 		return f, nil
 	}
 	if !errors.Is(err, fs.ErrExist) {
-		return nil, err
+		return nil, lockFileErr(err)
 	}
 	return openExistingLock(path)
 }
+
+// lockFileErr marks err, an error of the lock file itself, as
+// ErrLockFile (backlog 113, task 44 A): the cause of a warning then
+// names the lock file, not the file that was to be read or written
+// under the lock. The text of err and everything errors.Is and
+// errors.As find in it stay (classified). Only errors of the lock file
+// itself are marked (openLockFile, openExistingLock): an error of fcntl
+// on the lock file once it is open (lockPath: "store: lock <name>: ...",
+// for example ENOLCK where the file system has no lock service) is not
+// ErrLockFile, and neither is ErrLocked (the lock is held, without
+// waiting) nor an error of filepath.Abs (task 44 A2, MR4).
+func lockFileErr(err error) error { return &classified{kind: ErrLockFile, err: err} }
 
 // openExistingLock opens the existing lock file path for reading and
 // writing (task 20l point 3, F3 of the attack review of task 20i): with
@@ -97,20 +110,21 @@ func openLockFile(path string) (*os.File, error) {
 // does not wait for a peer; the record locks do not depend on it. After
 // the open fstat must show a regular file; anything else is refused
 // (ErrNotRegular) before it is locked. A missing path is the error of
-// the open (fs.ErrNotExist).
+// the open (fs.ErrNotExist). Every error is marked as ErrLockFile as
+// well, with its text unchanged (lockFileErr).
 func openExistingLock(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, lockFileErr(err)
 	}
 	fi, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, lockFileErr(err)
 	}
 	if !fi.Mode().IsRegular() {
 		f.Close()
-		return nil, fmt.Errorf("store: lock %s is %w", filepath.Base(path), ErrNotRegular)
+		return nil, lockFileErr(fmt.Errorf("store: lock %s is %w", filepath.Base(path), ErrNotRegular))
 	}
 	return f, nil
 }
@@ -183,7 +197,7 @@ func tryLockFile(path string) (func(), error) { return lockPath(path, true, fals
 // without waiting and releases it at once. It returns nil if the lock was
 // free, ErrLocked if someone holds a lock on the file, fs.ErrNotExist if
 // there is no such file and ErrNotRegular if it is no regular file
-// (openExistingLock).
+// (openExistingLock; every error of that is ErrLockFile as well).
 func probeLock(path string) error {
 	path, err := filepath.Abs(path)
 	if err != nil {

@@ -10,10 +10,20 @@ import (
 )
 
 // causeUnreadable is the fixed cause for a file that cannot be read: not
-// a regular file (store.ErrNotRegular, warnCause), or for a mail file of
-// an entry marked unprocessed an error of the system on its open, stat or
-// read (unreadableCause).
+// a regular file (store.ErrNotRegular) or an error of the system on its
+// open, fstat or read (store.ErrUnreadable, from store.ReadFileLimited),
+// in warnCause; for a mail file of an entry marked unprocessed also any
+// other *fs.PathError (unreadableCause).
 const causeUnreadable = "Datei nicht lesbar"
+
+// causeLockFile is the fixed cause for a lock file that cannot be used
+// (store.ErrLockFile): no regular file, or an error of the system on its
+// create, chmod, open or fstat. It names the lock file, so that a warning
+// about the file to be read or written under the lock does not point at
+// that file (backlog 113, task 44 A). folders.gml that cannot be signed
+// again for this reason has a warning of its own, which names the lock
+// file mailboxes/<id>/lock (inbox, task 44 A2).
+const causeLockFile = "Sperrdatei nicht verwendbar"
 
 // warnCause returns a fixed description of err for a warning. A warning
 // names IDs, numbers and this cause only, never the text of an error: it
@@ -86,16 +96,34 @@ func warnCause(err error) string {
 		errors.Is(err, envelope.ErrEmptyBlock), errors.Is(err, envelope.ErrElementType), errors.Is(err, envelope.ErrElement),
 		errors.Is(err, envelope.ErrTrailer), errors.Is(err, envelope.ErrTrailerSize):
 		return "Format ungültig"
-	case errors.Is(err, store.ErrNotRegular):
-		// A directory, a FIFO, a device or a socket in place of a file
-		// that is read (store.OpenRegular, store.OpenRegularIn) or of
-		// a lock file (store: lock ... is not a regular file, from
-		// openExistingLock: the lock of a mailbox, for example while a
-		// file is signed again). The cause names no file, so for a
-		// lock file it fits only loosely. Checked after every other
-		// cause, so that it only names what was "Prüfung
-		// fehlgeschlagen" before (task 28, Nr. 104) and a cause of the
-		// step, such as errResign, wins (TestWarnCause).
+	case errors.Is(err, store.ErrLockFile):
+		// A lock file that cannot be used (store: openExistingLock and
+		// openLockFile): a FIFO or a device with a driver in its place
+		// (then store.ErrNotRegular as well, so this case comes before
+		// that one), a directory or a socket (EISDIR, ENXIO on the
+		// open), permissions; the lock of a mailbox
+		// (mailboxes/<id>/lock), for example while a file is signed
+		// again. An error of the lock of the log (log/lock) never comes
+		// here: translog wraps it with %v under translog.ErrConsistency
+		// ("log lock: ..."), so the mark is lost, and the case of ErrLog
+		// and translog.ErrConsistency above names it.
+		// Before task 44 that was "Datei nicht lesbar" for a lock file
+		// that is no regular file, which pointed at the file to be read
+		// under the lock, and "Prüfung fehlgeschlagen" for any other.
+		return causeLockFile
+	case errors.Is(err, store.ErrNotRegular), errors.Is(err, store.ErrUnreadable):
+		// store.ErrNotRegular: a directory, a FIFO or a device with a
+		// driver in place of a file that is read, opened and found so
+		// by fstat (store.OpenRegular, store.OpenRegularIn).
+		// store.ErrUnreadable: an error of the system on the open,
+		// fstat or read of a file read by store.ReadFileLimited
+		// (epoch.rec, folders.gml, index segments, ...): permissions,
+		// an I/O error, ENXIO for a socket or a device without a
+		// driver in its place, ELOOP (task 44, Nr. 113; before, that
+		// was "Prüfung fehlgeschlagen"). These two cases, after every
+		// other cause, only name what was "Prüfung fehlgeschlagen"
+		// before (task 28, Nr. 104), and a cause of the step, such as
+		// errResign, wins (TestWarnCause, TestWarnCauseSystem).
 		return causeUnreadable
 	default:
 		return "Prüfung fehlgeschlagen"

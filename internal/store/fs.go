@@ -27,7 +27,47 @@ var (
 	// ErrNotRegular reports a file that must be a regular file and is
 	// not (a FIFO, a device, a directory); OpenRegular, ReadFileLimited.
 	ErrNotRegular = errors.New("not a regular file")
+	// ErrUnreadable reports an error of the system on the open, fstat
+	// or read of a file that ReadFileLimited reads (an *fs.PathError:
+	// permissions, an I/O error, ENXIO for a socket or a device without
+	// a driver, ELOOP, ENOTDIR, ...), as against a file that is missing
+	// (ErrNotFound), is no regular file (ErrNotRegular) or is too large
+	// (ErrTooLarge). Only errors.Is finds it: the error keeps its text
+	// and the error of the system in it (see classified).
+	ErrUnreadable = errors.New("store: file cannot be read")
+	// ErrLockFile reports a lock file that cannot be used: an error of
+	// the system on its create, chmod, open or fstat, or a lock file
+	// that is no regular file (then ErrNotRegular as well); as against a
+	// lock held by another process (ErrLocked). Only errors.Is finds it,
+	// as for ErrUnreadable.
+	ErrLockFile = errors.New("store: lock file cannot be used")
 )
+
+// classified is err marked as one of kind (ErrUnreadable, ErrLockFile)
+// for errors.Is (backlog 113, task 44 A): the text is that of err, and
+// Unwrap gives err itself, so errors.Is and errors.As find in it what
+// they found in err before, and errors.Is finds kind as well. Nothing
+// but the cause of a warning (client warnCause) looks for kind.
+type classified struct {
+	kind error
+	err  error
+}
+
+func (e *classified) Error() string        { return e.err.Error() }
+func (e *classified) Unwrap() error        { return e.err }
+func (e *classified) Is(target error) bool { return target == e.kind }
+
+// unreadable marks err as ErrUnreadable if it holds an *fs.PathError, an
+// error of the system on the open, fstat or read of the file; every
+// other error (nil, ErrNotFound, ErrNotRegular, ErrTooLarge) is returned
+// as it is.
+func unreadable(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return &classified{kind: ErrUnreadable, err: err}
+	}
+	return err
+}
 
 // tmpPrefix marks temporary files. They are never valid data files; a
 // crash may leave them behind and RemoveTemp deletes them.
@@ -344,6 +384,12 @@ func RemoveDurable(path string) error {
 // it. A terminal device does not become the controlling terminal
 // (O_NOCTTY of OpenRegular, task 20i point 4).
 //
+// An error of the system on the open, fstat or read (an *fs.PathError)
+// is marked as ErrUnreadable, with its text unchanged (backlog 113,
+// task 44 A); a missing file stays ErrNotFound, a file that is no
+// regular one ErrNotRegular, one too large ErrTooLarge, none of them
+// ErrUnreadable.
+//
 // The buffer is allocated once with the size from Stat plus one byte
 // (backlog 105), at most max+1 bytes, so a file that keeps its size is
 // read without growing the buffer: about once its size is allocated,
@@ -358,7 +404,7 @@ func RemoveDurable(path string) error {
 func ReadFileLimited(path string, max int64) ([]byte, error) {
 	f, fi, err := OpenRegular(path)
 	if err != nil {
-		return nil, err
+		return nil, unreadable(err)
 	}
 	defer f.Close()
 	if fi.Size() > max {
@@ -370,7 +416,7 @@ func ReadFileLimited(path string, max int64) ([]byte, error) {
 	// Read at most max+1 bytes: the file may grow after Stat.
 	data, err := readAtMost(f, fi.Size(), max+1)
 	if err != nil {
-		return nil, err
+		return nil, unreadable(err)
 	}
 	if int64(len(data)) > max {
 		return nil, fmt.Errorf("%w: %s grew beyond %d bytes", ErrTooLarge, filepath.Base(path), max)

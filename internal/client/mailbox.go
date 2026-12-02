@@ -1884,10 +1884,21 @@ func (c *Client) readFolders(ch *chain, n uint32) (*store.FolderList, store.ID, 
 // inbox returns the inbox from the signed folders.gml (D56). mailbox.rec
 // is not signed; if it names another folder, the server delivers there
 // and the client warns.
+//
+// A lock file that cannot be used (store.ErrLockFile) can only come from
+// resignFolders here: folders.gml is valid and was checked before, signed
+// by a revoked generation, and signing it again failed on the lock of the
+// mailbox, mailboxes/<id>/lock (store.LockMailbox). Its warning says so
+// instead of "ist ungültig" (task 44 A2, L1); the error and the result
+// are the same as for any other error.
 func (c *Client) inbox(ch *chain) (store.ID, []store.Folder, error) {
 	list, err := c.folders(ch)
 	if err != nil {
-		c.warn("WARNUNG: folders.gml von %s ist ungültig: %s.", ch.mailbox.ID, warnCause(err))
+		if errors.Is(err, store.ErrLockFile) {
+			c.warn("WARNUNG: folders.gml von %s war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperrdatei mailboxes/%s/lock ist nicht verwendbar.", ch.mailbox.ID, ch.mailbox.ID)
+		} else {
+			c.warn("WARNUNG: folders.gml von %s ist ungültig: %s.", ch.mailbox.ID, warnCause(err))
+		}
 		return store.ID{}, nil, err
 	}
 	var inbox store.ID
