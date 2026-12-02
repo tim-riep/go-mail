@@ -1,0 +1,297 @@
+From 8e14e735d40625f17de5f2fa9bcba6b44fb80806 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 00:06:18 +0000
+Subject: [PATCH] client: own texts for an unloggable epoch 1
+
+Backlog 39 (S89): the warning and the reader's error for a head epoch
+that can never be logged named "share, revoke oder sync" as the remedy
+also for epoch 1, which has no predecessor whose members could replace
+it. For epoch 1 the warning now says that no member can repair the
+mailbox, that the cause is a write to the data directory (a regular
+mailbox logs epoch 1 before its files are written) and that the
+operator checks who wrote to mailboxes/<id>/; the error of a reader is
+errUnloggableEpochOne with the same content, which unwraps to
+errUnloggableHead. The texts for epochs n > 1 and what is accepted,
+rejected, read or written are unchanged.
+
+TestLogUnloggableEpochOneTexts pins the texts for epoch 1 (share,
+SetFlags, List), TestLogUnloggableHeadTextsAfterOne those for n > 1.
+
+Task: docs/tasks/44-nach-m1-nacht5f.md (Paket 44B)
+---
+ internal/client/epochone44b_test.go | 187 ++++++++++++++++++++++++++++
+ internal/client/export44b_test.go   |   6 +
+ internal/client/mailbox.go          |  36 +++++-
+ 3 files changed, 225 insertions(+), 4 deletions(-)
+ create mode 100644 internal/client/epochone44b_test.go
+ create mode 100644 internal/client/export44b_test.go
+
+diff --git a/internal/client/epochone44b_test.go b/internal/client/epochone44b_test.go
+new file mode 100644
+index 0000000..41b791a
+--- /dev/null
++++ b/internal/client/epochone44b_test.go
+@@ -0,0 +1,187 @@
++package client_test
++
++import (
++	"crypto/rand"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/tim-riep/go-mail/internal/client"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++)
++
++// Tests of task 44 package B (backlog 39, S89): the texts for a head
++// epoch that can never be logged. For epoch 1 there is no predecessor
++// whose members could replace it, so the remedy of the other epochs
++// ("share, revoke oder sync") is not named; what is accepted, rejected
++// or written is pinned by TestLogUnloggableEpochOneNotHealed.
++
++// The remedy for a head epoch n > 1 (healHead), in the warning and in
++// the error of a reader.
++const (
++	remedyWarning = "ein Mitglied behebt das mit share, revoke oder sync"
++	remedyError   = "a member repairs it with share, revoke or sync"
++)
++
++// TestLogUnloggableEpochOneTexts: the mailbox of
++// TestLogUnloggableEpochOneNotHealed, epoch 1 signed by alice's revoked
++// generation 1 and put into the data directory by someone with write
++// access. A change (share), a reader that returns the error of the chain
++// (SetFlags) and a reader that does not (List) each warn that epoch 1 is
++// not loggable, that no member can repair it (share, revoke and sync do
++// not help) and that the cause is a write to the data directory, naming
++// the mailbox directory; none names the remedy of the other epochs. The
++// reader's error says the same and still is store.ErrChain and the
++// error of an unloggable head. The results are those of today.
++func TestLogUnloggableEpochOneTexts(t *testing.T) {
++	f := newFixture(t)
++	id := plantUnloggableEpochOne(t, f)
++	c := f.env.Reopen(f.u)
++	f.env.Warnings.Take()
++	epochOneWarned := func(name string) {
++		t.Helper()
++		warnings := f.env.Warnings.Take()
++		warningWith(t, warnings,
++			fmt.Sprintf("WARNUNG: Epoche 1 von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden)", id),
++			"keine Vorgängerin", "hilft weder share noch revoke noch sync", "nicht reparierbar",
++			"Ursache ist ein Schreibzugriff ins Datenverzeichnis",
++			fmt.Sprintf("der Betreiber prüft, wer in mailboxes/%s/ geschrieben hat.", id))
++		warningWith(t, warnings, fmt.Sprintf("WARNUNG: Epochenkette von %s bricht bei Epoche 1 ab:", id))
++		noWarningWith(t, warnings, "behebt das")
++		if t.Failed() {
++			t.Fatalf("%s: warnings", name)
++		}
++	}
++	for run := 0; run < 2; run++ {
++		if _, err := c.Share(id, f.env.NewUser(fmt.Sprintf("bob%d", run)).ID, client.ShareOptions{}); !errors.Is(err, store.ErrChain) || !strings.Contains(err.Error(), "no epochs") {
++			t.Fatalf("share: %v", err)
++		}
++		epochOneWarned("share")
++		var mail store.ID
++		rand.Read(mail[:])
++		_, err := c.SetFlags(id, mail, []string{"seen"}, nil)
++		if !errors.Is(err, store.ErrChain) || !errors.Is(err, client.ErrUnloggableHead) {
++			t.Fatalf("flag: %v", err)
++		}
++		for _, part := range []string{
++			"epoch 1: client: epoch 1 can never be logged and has no predecessor whose members could replace it; ",
++			"share, revoke and sync do not help, the mailbox cannot be repaired; ",
++			"cause is a write to the data directory, which the operator checks: ",
++		} {
++			if !strings.Contains(err.Error(), part) {
++				t.Fatalf("flag: %q not in %v", part, err)
++			}
++		}
++		if strings.Contains(err.Error(), remedyError) {
++			t.Fatalf("flag: the remedy of epoch n > 1 in %v", err)
++		}
++		epochOneWarned("flag")
++		if _, err := c.List(id, store.ID{}); !errors.Is(err, store.ErrChain) && !errors.Is(err, client.ErrWrap) {
++			t.Fatalf("list: %v", err)
++		}
++		epochOneWarned("list")
++		c = f.env.Reopen(f.u)
++		f.env.Warnings.Take()
++	}
++}
++
++// TestLogUnloggableHeadTextsAfterOne: for an unloggable head epoch
++// n > 1 the texts stay those with the remedy of a member (healHead); the
++// texts of epoch 1 do not appear. The planted epoch has a wrong
++// prev_hash (ErrOrder for good), as in TestLogUnloggableHeadNonMember.
++func TestLogUnloggableHeadTextsAfterOne(t *testing.T) {
++	f := newFixture(t)
++	f.env.Clock.Advance(time.Minute)
++	ks := f.env.Keystore(f.u)
++	defer ks.Zero()
++	var other [32]byte
++	rand.Read(other[:])
++	planted := beyondEpoch(t, f, func(e *store.Epoch) { e.PrevHash = other }, ks.Identity)
++	if _, err := f.env.LogOperator().Append(translog.KindEpoch, planted); !errors.Is(err, translog.ErrOrder) {
++		t.Fatalf("planted epoch: %v", err)
++	}
++	n := headOf(t, f.env, f.mbx) + 1
++	if n < 2 {
++		t.Fatalf("head %d", n)
++	}
++	if err := store.MkdirAll(f.env.Store.EpochDir(f.mbx, n)); err != nil {
++		t.Fatal(err)
++	}
++	if err := store.WriteFileAtomic(f.env.Store.EpochFile(f.mbx, n), planted); err != nil {
++		t.Fatal(err)
++	}
++	mrec, err := f.env.Store.ReadMailbox(f.mbx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	mrec.Epoch = n
++	if err := f.env.Store.WriteMailbox(mrec); err != nil {
++		t.Fatal(err)
++	}
++	c := f.env.Reopen(f.u)
++	f.env.Warnings.Take()
++	var mail store.ID
++	rand.Read(mail[:])
++	_, err = c.SetFlags(f.mbx, mail, []string{"seen"}, nil)
++	if !errors.Is(err, store.ErrChain) || !errors.Is(err, client.ErrUnloggableHead) ||
++		!strings.Contains(err.Error(), fmt.Sprintf("epoch %d: client: the head epoch can never be logged; %s: ", n, remedyError)) {
++		t.Fatalf("flag: %v", err)
++	}
++	if strings.Contains(err.Error(), "epoch 1") || strings.Contains(err.Error(), "cannot be repaired") {
++		t.Fatalf("flag: the text of epoch 1 in %v", err)
++	}
++	warnings := f.env.Warnings.Take()
++	warningWith(t, warnings, fmt.Sprintf("WARNUNG: Epoche %d von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); %s.", n, f.mbx, remedyWarning))
++	noWarningWith(t, warnings, "nicht reparierbar")
++	noWarningWith(t, warnings, "Schreibzugriff")
++}
++
++// plantUnloggableEpochOne makes the mailbox of
++// TestLogUnloggableEpochOneNotHealed: alice prepares a mailbox
++// (CreateMailbox stopped before the log entry), the copy is taken away,
++// her generation 1, which signed epoch 1, is revoked, and the files of
++// the copy are put into the data directory. Append refuses epoch 1 with
++// ErrOrder.
++func plantUnloggableEpochOne(t *testing.T, f *fixture) store.ID {
++	t.Helper()
++	client.SetCrashHook(t, func(p string) bool { return p == "mailbox-copy" })
++	if _, err := f.u.Client.CreateMailbox("U"); !errors.Is(err, client.ErrCrashed) {
++		t.Fatal(err)
++	}
++	client.SetCrashHook(t, nil)
++	copies := newMailboxCopies(t, f.u.Dir)
++	if len(copies) != 1 {
++		t.Fatalf("copies %v", copies)
++	}
++	id := copies[0]
++	stolen := filepath.Join(f.env.Base, "stolen44b")
++	if err := os.Rename(filepath.Join(f.u.Dir, "new-mailboxes", id.String()), stolen); err != nil {
++		t.Fatal(err)
++	}
++	f.env.Clock.Advance(time.Minute)
++	if gen := f.env.DeviceLost(f.u); gen != 2 {
++		t.Fatal(gen)
++	}
++	for _, w := range []struct{ path, name string }{
++		{f.env.Store.WrapFile(id, 1, f.u.ID), "wrap"},
++		{f.env.Store.FoldersFile(id, 1), "folders.gml"},
++		{f.env.Store.EpochFile(id, 1), "epoch.rec"},
++		{f.env.Store.MailboxFile(id), "mailbox.rec"},
++	} {
++		if err := store.MkdirAll(filepath.Dir(w.path)); err != nil {
++			t.Fatal(err)
++		}
++		if err := store.WriteFileAtomic(w.path, mustRead(t, filepath.Join(stolen, w.name))); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if _, err := f.env.LogOperator().Append(translog.KindEpoch, mustRead(t, filepath.Join(stolen, "epoch.rec"))); !errors.Is(err, translog.ErrOrder) {
++		t.Fatalf("epoch 1 signed by the revoked generation: %v", err)
++	}
++	return id
++}
+diff --git a/internal/client/export44b_test.go b/internal/client/export44b_test.go
+new file mode 100644
+index 0000000..3a092af
+--- /dev/null
++++ b/internal/client/export44b_test.go
+@@ -0,0 +1,6 @@
++package client
++
++// ErrUnloggableHead is errUnloggableHead, for tests (task 44 package B):
++// the error of a reader whose chain ends at a head epoch that can never
++// be logged, for epoch 1 as for any other.
++var ErrUnloggableHead = errUnloggableHead
+diff --git a/internal/client/mailbox.go b/internal/client/mailbox.go
+index dbb4643..99340a3 100644
+--- a/internal/client/mailbox.go
++++ b/internal/client/mailbox.go
+@@ -1158,14 +1158,24 @@ func (c *Client) loadChain(id store.ID, adopt bool) (*chain, error) {
+ 			// Append: ErrOrder; task 14b point 3). Readers report the
+ 			// fixed cause; a change (adopt, under the mailbox lock)
+ 			// replaces it by a new epoch with the same number (mutate,
+-			// healHead); mailbox.rec is never set back (2.4).
++			// healHead); mailbox.rec is never set back (2.4). Epoch 1
++			// has no epoch n-1 whose members a replacement takes, so a
++			// change ends before healHead (mutate: "no epochs") and no
++			// member can repair it (S89); only the texts say so
++			// (errUnloggableEpochOne), the handling is the same.
+ 			c.warn("WARNUNG: Epochenkette von %s bricht bei Epoche %d ab: %s.", id, n, warnCause(err))
+-			c.warn("WARNUNG: Epoche %d von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); ein Mitglied behebt das mit share, revoke oder sync.", n, id)
++			cause := errUnloggableHead
++			if n == 1 {
++				cause = errUnloggableEpochOne
++				c.warn("WARNUNG: Epoche 1 von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); da sie keine Vorgängerin hat, deren Mitglieder sie ersetzen könnten, hilft weder share noch revoke noch sync: Das Postfach ist so nicht reparierbar. Ursache ist ein Schreibzugriff ins Datenverzeichnis (ein regulär angelegtes Postfach trägt Epoche 1 ins Log ein, bevor seine Dateien dorthin kommen); der Betreiber prüft, wer in mailboxes/%s/ geschrieben hat.", id, id)
++			} else {
++				c.warn("WARNUNG: Epoche %d von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); ein Mitglied behebt das mit share, revoke oder sync.", n, id)
++			}
+ 			if adopt {
+ 				ch.next = &nextEpoch{mailbox: id, number: n, replace: true, unlogged: true, data: data, cause: err}
+ 				ch.unloggableHead = true
+ 			} else {
+-				ch.err = fmt.Errorf("%w: epoch %d: %w: %v", store.ErrChain, n, errUnloggableHead, err)
++				ch.err = fmt.Errorf("%w: epoch %d: %w: %v", store.ErrChain, n, cause, err)
+ 			}
+ 			break
+ 		}
+@@ -1254,9 +1264,27 @@ func (c *Client) loadChain(id store.ID, adopt bool) (*chain, error) {
+ 
+ // errUnloggableHead reports that the epoch.rec named by mailbox.rec can
+ // never be logged (task 14b point 3); a user member replaces it with
+-// share, revoke or sync (healHead).
++// share, revoke or sync (healHead). Epoch 1 has its own text
++// (errUnloggableEpochOne).
+ var errUnloggableHead = errors.New("client: the head epoch can never be logged; a member repairs it with share, revoke or sync")
+ 
++// errUnloggableEpochOne is errUnloggableHead for epoch 1 (S89, backlog
++// 39): there is no epoch 0 whose members a replacement could take, so
++// the remedy of errUnloggableHead does not apply. Only the text differs:
++// it unwraps to errUnloggableHead, so errors.Is holds as for any other
++// unloggable head.
++var errUnloggableEpochOne error = unloggableEpochOne{}
++
++type unloggableEpochOne struct{}
++
++func (unloggableEpochOne) Error() string {
++	return "client: epoch 1 can never be logged and has no predecessor whose members could replace it; " +
++		"share, revoke and sync do not help, the mailbox cannot be repaired; " +
++		"cause is a write to the data directory, which the operator checks"
++}
++
++func (unloggableEpochOne) Unwrap() error { return errUnloggableHead }
++
+ // errEpochContradicts marks an epoch.rec that contradicts the log:
+ // another epoch with its number is logged (CheckEpoch: ErrMismatch;
+ // Append: ErrDuplicate, K2 rule 4). It is never replaced (translog
+-- 
+2.43.0
+
