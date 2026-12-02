@@ -846,3 +846,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 03:39 UTC: Prüfer 45g2 abnahmefähig (nur Hinweise). Zusammengeführt als 256dc30.
 - 03:39 UTC: Auftrag 47 (`docs/tasks/47-entscheidungsvorlage.md`): Entscheidungsvorlage aller offenen Haltepunkte als `docs/ENTSCHEIDUNGEN-OFFEN.md`; ein Prüfer.
 - 03:47 UTC: Entscheidungsvorlage fertig (ba01716 auf ba25ee1; `docs/ENTSCHEIDUNGEN-OFFEN.md`, zwölf Haltepunkte A1–A12 mit Antwortbogen, offene Fragen und Hinweise); Patch `docs/tasks/patches/47-ba01716.patch`. Ein Prüfer läuft. `fr-n46full`: 4 ok.
+- 03:53 UTC: Prüfer 47 abnahmefähig (L1–L8 niedrig); Nacharbeit 47b gestartet.

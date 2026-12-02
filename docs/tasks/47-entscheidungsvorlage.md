@@ -22,3 +22,7 @@ Eine kurze, vollständige Vorlage aller offenen Entscheidungen des Auftraggebers
 6. Weitere Haltepunkte, die die Liste nach M1, HANDOFF Punkt 9 oder SPEC-ISSUES als „Entscheidung des Auftraggebers“ führen (vollständig suchen).
 
 Quellen: `docs/tasks/backlog-nach-m1.md`, `docs/HANDOFF.md` (Punkt 9, „Bekannte Grenzen“), `docs/DECISIONS.md`, `docs/SPEC-ISSUES.md`, `docs/ORCHESTRATION.md` (Abschnitte 13, 15, 16), `docs/tasks/20-notes.md`. Nichts erfinden; jede Aussage mit Fundstelle. Deutsch, knapp, im Stil der übrigen Dokumente.
+
+## Nacharbeit 47b
+
+Ausgangspunkt ba01716 (`docs/tasks/patches/47-ba01716.patch` auf ba25ee1). Ergebnis: genau ein Commit auf ba25ee1 mit 47 insgesamt. Quelle: `scratchpad/rev47/notes.md` (Textvorschläge). Umzusetzen: L1–L8 (Laufzeit in A2 als frühere Messung, Startdaten der Haltepunkte, Reihenfolge, Quelle HANDOFF Punkt 2 bei A12, Satz in Teil B, Kennzeichnung „Haltepunkt 1“, eindeutige Antwortzeilen 5 und 12, Antwortzeilen 13–15 „zur Kenntnis/Erlaubnis, hält nichts an“) und die Hinweise H1–H6. Für H6 die Entscheidungen des Orchestrators aus ORCHESTRATION Abschnitt 10 und 16 in Teil C nennen. Commit-Zeile zusätzlich `Task: docs/tasks/47-entscheidungsvorlage.md (Nacharbeit 47b)`.

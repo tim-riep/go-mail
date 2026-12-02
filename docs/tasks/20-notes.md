@@ -813,3 +813,8 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 
 - **Prüfer** (`scratchpad/rev45g2/notes.md`): abnahmefähig, nur Hinweise. Wörtliche Texte zeichengenau; EINVAL-Satz am Code belegt (`lock_linux.go` nutzt OFD-Sperren, F_OFD_SETLKW; vor Linux 3.15 EINVAL; Go 1.26 läuft ab 3.2); S89 nur „die Abhilfe“; Nr. 116/121/123 und AUDIT 6.2 richtig. Hinweise: „wieder dort liegt“ ohne klaren Ort; Nr. 116 Hinweis zum Arbeitsverzeichnis bleibt offen; HANDOFF Punkt 7; Satz in AUDIT 6.2.
 - **Orchestrator:** zusammengeführt als 256dc30; die Hinweise in die Liste beim nächsten Nachzug.
+
+### Auftrag 47 (Entscheidungsvorlage; ba01716 auf ba25ee1): ein Prüfer
+
+- **Prüfer** (`scratchpad/rev47/notes.md`): abnahmefähig. Vollständig für die Haltepunkte (HANDOFF Punkt 9 = A1–A10; alle Zeilen mit Abhängigkeit Auftraggeber in A oder B; alle 21 `TODO(ask)` abgedeckt; nichts Entschiedenes in A); Aussagen mit Fundstellen richtig; einzige Empfehlung A1 (b) belegt; neutral. Niedrig: L1 Laufzeit in A2 ist eine frühere Messung unter fremder Last; L2 Startdatum; L3 Reihenfolge zu breit zugeschrieben; L4 Quelle HANDOFF Punkt 2 bei A12; L5 Satz in Teil B zu breit; L6 Kennzeichnung „Haltepunkt 1“ uneinheitlich; L7 Antwortzeilen 5 und 12 uneindeutig; L8 drei offene Bitten ohne Antwortzeile. Hinweise H1–H6.
+- **Orchestrator:** das Papier ist für den Auftraggeber: Nacharbeit 47b.
