@@ -818,3 +818,8 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 
 - **Prüfer** (`scratchpad/rev47/notes.md`): abnahmefähig. Vollständig für die Haltepunkte (HANDOFF Punkt 9 = A1–A10; alle Zeilen mit Abhängigkeit Auftraggeber in A oder B; alle 21 `TODO(ask)` abgedeckt; nichts Entschiedenes in A); Aussagen mit Fundstellen richtig; einzige Empfehlung A1 (b) belegt; neutral. Niedrig: L1 Laufzeit in A2 ist eine frühere Messung unter fremder Last; L2 Startdatum; L3 Reihenfolge zu breit zugeschrieben; L4 Quelle HANDOFF Punkt 2 bei A12; L5 Satz in Teil B zu breit; L6 Kennzeichnung „Haltepunkt 1“ uneinheitlich; L7 Antwortzeilen 5 und 12 uneindeutig; L8 drei offene Bitten ohne Antwortzeile. Hinweise H1–H6.
 - **Orchestrator:** das Papier ist für den Auftraggeber: Nacharbeit 47b.
+
+### 47b (Nacharbeit der Entscheidungsvorlage; f34874c auf ba25ee1): Nachprüfung
+
+- **Nachprüfer** (`scratchpad/rev47b/notes.md`): abnahmefähig. L1–L8 und H1–H6 richtig umgesetzt; neue Aussagen belegt (Startdaten, Entscheidungen aus ORCH 10 und 16, D80 ohne den angekündigten Nachtrag, Block HANDOFF Punkt 8); weiter neutral. Niedrig: N1 Tabellenkopf Teil B nennt nur Q3 mit zweitem Haltepunkt, Q9 hat Haltepunkt 2. Hinweise: Datum „seit dem 25.11.“ ist der Tag des Berichts (V2 seit 24.11., Teile von 27g seit 10.11.); M1-Bericht verweist auf Punkt 7 statt 8.
+- **Orchestrator:** zusammengeführt als 101899d. N1 und der Datumshinweis beim nächsten Nachzug.
