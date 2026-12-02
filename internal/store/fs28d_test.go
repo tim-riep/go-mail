@@ -211,6 +211,10 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
 // check at its start also when the variable is set from outside, and
 // leaveOutStartCheck43c leaves it out only for the variable together
 // with the flag of the child holding its value (task 43 C point 1).
+// The test parses that one file by its name, no other file of the
+// directory, so a file that the go tool passes over (.#fs.go, a
+// dangling lock link of an editor, or a _scratch.go that is no Go)
+// does not concern it (task 46 A point 2).
 func TestNoEmptyReadChildEnv(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "fsroot36a_linux_test.go", nil, 0)
@@ -335,15 +339,22 @@ func TestReadAtMostCapFull(t *testing.T) {
 // mutant of the review of 41B: ReadFileLimited calling readAtMostCap
 // with math.MaxInt32): outside of its declaration and the body of
 // readAtMost in fs.go, no file of the package but the tests may name
-// readAtMostCap, every build constraint included. What readAtMostCap
-// does with the cap is tested by TestReadAtMostCapFull. A change of
-// readAtMost that is the same in behaviour but different in the source
-// fails here as well; then this test is to be changed with it. The
-// test reads the source from the package directory, the working
-// directory of go test.
+// readAtMostCap, every build constraint included, and none may name it
+// in a //go:linkname directive either, as the local or the remote name
+// (task 46 A point 3, review of 41B2, F2: a function without a body,
+// linked to readAtMostCap, called it unseen with math.MaxInt32). As
+// go/build, the test passes over files whose names begin with "." or
+// "_", which the go tool never builds (an editor's lock link .#fs.go
+// would fail it otherwise; task 46 A point 2); every other file must be
+// parsed. Not seen: a reference from assembly, or a //go:linkname in a
+// file of another package. What readAtMostCap does with the cap is
+// tested by TestReadAtMostCapFull. A change of readAtMost that is the
+// same in behaviour but different in the source fails here as well;
+// then this test is to be changed with it. The test reads the source
+// from the package directory, the working directory of go test.
 func TestReadAtMostPassesMaxInt(t *testing.T) {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "fs.go", nil, 0)
+	f, err := parser.ParseFile(fset, "fs.go", nil, parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,12 +421,13 @@ func TestReadAtMostPassesMaxInt(t *testing.T) {
 	files := 0
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") ||
+			strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
 		}
 		pf := f
 		if name != "fs.go" {
-			if pf, err = parser.ParseFile(fset, name, nil, 0); err != nil {
+			if pf, err = parser.ParseFile(fset, name, nil, parser.ParseComments); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -431,10 +443,35 @@ func TestReadAtMostPassesMaxInt(t *testing.T) {
 			}
 			return true
 		})
+		for _, cg := range pf.Comments {
+			for _, c := range cg.List {
+				if linksReadAtMostCap46a(c.Text) {
+					t.Errorf("%s names readAtMostCap in %s: only readAtMost in fs.go may call it",
+						fset.Position(c.Pos()), c.Text)
+				}
+			}
+		}
 	}
 	if files < 2 {
 		t.Fatalf("%d files of the package besides the tests, want them all", files)
 	}
+}
+
+// linksReadAtMostCap46a reports whether the comment text is a
+// //go:linkname directive that names readAtMostCap, as its local name or
+// as the name after the last "." of the remote one. Any blank after the
+// directive counts, also one the compiler would not take.
+func linksReadAtMostCap46a(text string) bool {
+	f := strings.Fields(text)
+	if len(f) == 0 || f[0] != "//go:linkname" {
+		return false
+	}
+	for _, n := range f[1:] {
+		if n[strings.LastIndex(n, ".")+1:] == "readAtMostCap" {
+			return true
+		}
+	}
+	return false
 }
 
 // isIdent41b reports whether e is the identifier name.

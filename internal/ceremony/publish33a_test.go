@@ -32,10 +32,27 @@ import (
 // is called in the declaration but not on the path that changes the
 // limit, or with the t of another test (keepNofile: subtests); a
 // setNofile that lowers the hard limit (keepNofile).
+//
+// As go/build, the check passes over files whose names begin with "."
+// or "_", which the go tool never builds (task 46 A point 1, review of
+// task 41 A): an editor's lock link .#publish.go, a dangling symbolic
+// link, or a _scratch.go that is no Go would fail it otherwise. Every
+// other file must be read and parsed, or the test fails.
 func TestNofileOnlyThroughSetNofile(t *testing.T) {
-	names, err := filepath.Glob("*.go")
+	matches, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
+	}
+	var names, ignored []string
+	for _, n := range matches {
+		if strings.HasPrefix(n, ".") || strings.HasPrefix(n, "_") {
+			ignored = append(ignored, n)
+			continue
+		}
+		names = append(names, n)
+	}
+	if len(ignored) != 0 {
+		t.Logf("passed over as the go tool does: %q", ignored)
 	}
 	fset := token.NewFileSet()
 	var bad []string
