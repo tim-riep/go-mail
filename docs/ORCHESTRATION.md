@@ -850,3 +850,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 03:58 UTC: 47b fertig (f34874c auf ba25ee1); Patch `docs/tasks/patches/47b-f34874c.patch`. Nachprüfung läuft. `fr-n46full`: 21 ok, keiner rot.
 - 04:01 UTC: 47b Nachprüfung abnahmefähig (N1 niedrig). **Entscheidungsvorlage zusammengeführt** als 101899d (`docs/ENTSCHEIDUNGEN-OFFEN.md`).
 - 04:03 UTC: Auftrag 48g (Doku-Nachzug: 47b N1 und Datumshinweis, 45g2 H1–H4) angelegt (940bade), Umsetzer gestartet. `fr-n46full` 21/67, keiner rot.
+- 04:10 UTC: 48g Prüfer abnahmefähig (nur Hinweise). **48g zusammengeführt** als 2b53547 (nur Doku; Code gleich 7482ba3, Vektoren unverändert).

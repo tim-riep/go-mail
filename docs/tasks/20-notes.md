@@ -823,3 +823,8 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 
 - **Nachprüfer** (`scratchpad/rev47b/notes.md`): abnahmefähig. L1–L8 und H1–H6 richtig umgesetzt; neue Aussagen belegt (Startdaten, Entscheidungen aus ORCH 10 und 16, D80 ohne den angekündigten Nachtrag, Block HANDOFF Punkt 8); weiter neutral. Niedrig: N1 Tabellenkopf Teil B nennt nur Q3 mit zweitem Haltepunkt, Q9 hat Haltepunkt 2. Hinweise: Datum „seit dem 25.11.“ ist der Tag des Berichts (V2 seit 24.11., Teile von 27g seit 10.11.); M1-Bericht verweist auf Punkt 7 statt 8.
 - **Orchestrator:** zusammengeführt als 101899d. N1 und der Datumshinweis beim nächsten Nachzug.
+
+### Auftrag 48g (Doku-Nachzug; f5f6cb8 auf 940bade): ein Prüfer
+
+- **Prüfer** (`scratchpad/rev48g/notes.md`): abnahmefähig, nur Hinweise. Alle sieben Punkte richtig gegen die Quellen (QUESTIONS Q3/Q9, ORCHESTRATION 11/13/15, `store.UserFile`, `fs28d_test.go`); in ENTSCHEIDUNGEN-OFFEN nur Einleitung und Kopf der Tabelle in Teil B geändert, Teil D byte-gleich (sha256); Tabellen unverletzt; Köpfe 48g richtig. Hinweise: H1 Kopf sagt „statt unter dem Offenen“, der Satz zu Auftrag 41 in Punkt 7 nennt linkname weiter offen (zeitliche Folge, hinnehmbar); H2 Köpfe nennen 45g2 nicht als 256dc30; H3 RUNBOOK 8.10 „Liegt dort wieder“ (nach dem Satz klar, außerhalb des Auftrags). Dazu offen aus 47b: M1-Bericht 9 Nr. 5 verweist auf Punkt 7 statt 8.
+- **Orchestrator:** zusammengeführt als 2b53547. Hinweise H2, H3 und 47b Hinweis 2 in die Liste für den nächsten Nachzug.
