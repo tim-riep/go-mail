@@ -32,3 +32,13 @@ Ausgangspunkt 8e14e73 (`docs/tasks/patches/44b-8e14e73.patch` auf 1d01c60). Erge
 4. **Test:** die negative Prüfung `strings.Contains(err.Error(), "epoch 1")` in `TestLogUnloggableHeadTextsAfterOne` genauer (passt sonst auf n = 10 bis 19).
 
 Läufe und Mutanten wie in Paket 44B. Commit-Zeile zusätzlich `Task: docs/tasks/44-nach-m1-nacht5f.md (Nacharbeit 44B2)`. Bericht mit den neuen Texten wörtlich.
+
+## Nacharbeit 44A2
+
+Ausgangspunkt 64f6d8d (`docs/tasks/patches/44a-64f6d8d.patch` auf 1d01c60). Ergebnis: genau ein Commit auf 1d01c60 mit 44A insgesamt. Quelle: `scratchpad/rev44a-1/notes.md`, `rev44a-2/notes.md`. Weiter nur Text.
+
+1. **L1 (Prüfer 2):** Scheitert das neue Signieren von `folders.gml` an der Sperrdatei (`store.ErrLockFile`), lautet die Warnung heute `WARNUNG: folders.gml von <id> ist ungültig: Sperrdatei nicht verwendbar.`, obwohl `folders.gml` gültig und geprüft ist. Entscheidung des Orchestrators: ein eigener Satz für diesen Fall in `inbox()` (etwa `WARNUNG: folders.gml von <id> wurde nicht neu signiert: die Sperrdatei mailboxes/<id>/lock ist nicht verwendbar.`), ohne Änderung des Verhaltens. Test dafür; Mutant (alter Satz) scheitert.
+2. **H1 (beide Prüfer):** Kommentar am Fall `ErrLockFile` in `warncause.go` („or of the log“) berichtigen: Fehler von `log/lock` kommen über `ErrConsistency` mit `%v` und erreichen den Fall nie.
+3. **MR4 (Prüfer 1):** im Kommentar von `lockFileErr` festhalten, dass fcntl-Fehler (außer `ErrLocked`) nicht als `ErrLockFile` markiert werden.
+
+Läufe und Mutanten wie in Paket 44A. Commit-Zeile zusätzlich `Task: docs/tasks/44-nach-m1-nacht5f.md (Nacharbeit 44A2)`. Bericht mit den Texten wörtlich.
