@@ -840,3 +840,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 03:03 UTC: 46A fertig (c90cbfb auf 5925637; Dateien mit `.`/`_` vorn wie go/build übersprungen, `//go:linkname` auf `readAtMostCap` erkannt); Patch `docs/tasks/patches/46a-c90cbfb.patch`. Zwei Prüfer laufen.
 - 03:14 UTC: 46A von beiden Prüfern abnahmefähig (nur Info/Hinweise). Merge nach Auftrag 45.
 - 03:24 UTC: Check-in ohne Befund (uptime seit 02:10). `fr-n44full`: 24 ok, keiner rot. `fr-n45`: alles grün bis auf Client 386 (läuft). `fr-n46` (45 + 46A): store und ceremony grün.
+- 03:29 UTC: **Zusammengeführt:** 45A 82f28ca, 45B f9b36b1, Doku 45g 560ea86 (Platzhalter gefüllt), 46A 48f3045. Code jeweils gleich der geprüften Quelle, Vektoren unverändert. Offen: kleiner Doku-Nachzug 45g2 (L1/L2 der Prüfung 45g, Hinweise, 46A, S89-Hinweis), Volllauf `fr-n44full` läuft.
