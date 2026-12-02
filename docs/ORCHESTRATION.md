@@ -832,3 +832,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 02:27 UTC: 45A von beiden Prüfern abnahmefähig (kein Haltepunkt; L1 Doku, L2 Test niedrig). Merge mit 45B nach gemeinsamen Schritten.
 - 02:28 UTC: 45B Prüfer abnahmefähig, aber L1 (eine alte Prüfung für n > 2 geschwächt, Mutant mt) → Nacharbeit 45B2 gestartet.
 - 02:31 UTC: 45B2 fertig (fc8b177 auf 27cc64f; Prüfung für n > 2 wieder über den ganzen Fehler, Mutant mt scheitert; Meldungstext). Patch `docs/tasks/patches/45b2-fc8b177.patch`. Nachprüfung läuft. Gemeinsame Quelle `src-n45` (1f28577-Stand + 45A + 45B2, ohne Konflikt); vet (Modul) und Schritte store, translog, client laufen vorab.
+- 02:33 UTC: 45B2 Nachprüfung abnahmefähig ohne Fund. Merge von 45A/45B nach `fr-n45`.

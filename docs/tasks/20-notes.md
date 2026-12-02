@@ -791,3 +791,8 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 
 - **Prüfer** (`scratchpad/rev45b/notes.md`): abnahmefähig. Seed-Wächter richtig (Aufräumen erst nach allen parallelen Teiltests, Zählung über die Adresse in `checks`, atomar, Filter schwächen nur, `-failfast` ohne Restfall); Store-Kommentare wahr; Epoche-2-Aufbau deterministisch (20× race). Mutanten msp (geteiltes `part`) gefangen. **L1 niedrig:** die Prüfung `\bepoch 1\b` ist auch für n = 5 auf den eigenen Teil verengt; eigener Mutant mt (Zusatz „not repaired since epoch 1“ für n > 2) übersteht auf 802483f, scheitert auf 27cc64f — eine alte Prüfung ist geschwächt. Hinweise: „by %d subtests“ zählt Prüfungen; `-failfast`-Fall der Notizen tritt nicht auf; Kommentar zum Fehlschlag der Startprüfung im Kind.
 - **Orchestrator:** Geschwächte Prüfung nicht zusammenführen: Nacharbeit 45B2 (eine Zeile).
+
+### 45B2 (Nacharbeit; fc8b177 auf 27cc64f): Nachprüfung
+
+- **Nachprüfer** (`scratchpad/rev45b2/notes.md`): abnahmefähig, ohne Fund. L1 behoben (für n > 2 wieder der ganze Fehler, für n == 2 nur der eigene Teil); Mutant mt scheitert jetzt in „after_the_head“; H1 behoben; sonst nichts geschwächt.
+- **Orchestrator:** Merge mit 45A nach den gemeinsamen Schritten auf `src-n45`.
