@@ -801,3 +801,9 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 
 - **Prüfer** (`scratchpad/rev45g/notes.md`): abnahmefähig. Meldungstexte wörtlich am Code (2e46e19, fc8b177), neue 8.6-Zeile nur aus Code und Prüfnotizen und richtig (errnos, nur Postfachsperre, Abhilfe nach 9.1), DECISIONS nur Einfügungen, erledigt/offen richtig, Funde von 44g umgesetzt. Niedrig: L1 RUNBOOK 8.10 Schritt 2 nicht wörtlich der Vorschlag von 44g (inhaltlich richtig, Anfang zirkulär; Textvorschlag mit `ls -ld` in den Notizen); L2 Satz in Nr. 121 zum Wächter liest sich umgekehrt zum Code. Hinweise: 8.6 Epoche-1-Zeile „unbrauchbar, außer …“ zu stark; S89 in SPEC-ISSUES „nicht mehr die Abhilfe …“ (nicht auf der Liste von 45g); Spalte von Nr. 116; EINVAL hilft keine Einhängungsprüfung; Name des Volllaufs.
 - **Orchestrator:** Merge nach 45A/45B mit gefüllten Platzhaltern; L1, L2 und Hinweise in einen kleinen Nachzug 45g2.
+
+### Auftrag 46, Paket 46A (c90cbfb auf 5925637): zwei Prüfer
+
+- **Prüfer 1** (`scratchpad/rev46a-1/notes.md`): abnahmefähig, nur Info. Regel gleich go/build (`matchFile`, modindex: Präfix `_` oder `.` am Basisnamen); Dateien mit `//go:build ignore` und fremdem GOOS werden weiter gelesen (Proben); linkname-Erkennung richtig, ohne Fehlalarm im Baum; eigener Mutant M1 (linkname in `fs.go` selbst) erst durch `ParseComments` gefangen. Info: ceremony protokolliert übersprungene Namen, store nicht; Verzeichnis namens `x.go` (vorbestehend).
+- **Prüfer 2** (`scratchpad/rev46a-2/notes.md`): abnahmefähig, nur Hinweise. Volle Schritte grün, vet byte-gleich (darwin, windows, linux, 386), Laufzeit unverändert, `go test -c` anderswo wie vorher sicher scheiternd, unabhängig von Locale, Reihenfolge und Cache.
+- **Orchestrator:** Merge nach dem Merge von Auftrag 45 (beide ändern `internal/store/fs28d_test.go`; Konflikt prüfen).
