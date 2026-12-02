@@ -1,0 +1,985 @@
+From d579c0f9739bd0006659b58ef6db4d42f231abf0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 00:31:25 +0000
+Subject: [PATCH] store, client: name the cause of read errors of the system
+ and of lock files
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+store marks an error of the system on the open, fstat or read of a
+file read by ReadFileLimited as ErrUnreadable, and every error of a
+lock file itself (create, chmod, open, fstat, no regular file) as
+ErrLockFile. The mark keeps the text of the error and everything
+errors.Is and errors.As found in it; only errors.Is finds the new
+sentinel as well. warnCause gives "Datei nicht lesbar" for
+ErrUnreadable (before "Prüfung fehlgeschlagen") and "Sperrdatei nicht
+verwendbar" for ErrLockFile (before "Datei nicht lesbar" for a lock
+file that is no regular file, which pointed at the file read under
+the lock), both after every other cause. Nothing that is accepted,
+rejected, read or written changes (backlog 113).
+
+Nacharbeit 44A2: when folders.gml, checked before and signed by a
+revoked generation, is not signed again because the lock file of the
+mailbox cannot be used, inbox warns with a sentence of its own that
+names mailboxes/<id>/lock instead of "ist ungültig: Sperrdatei nicht
+verwendbar"; the comments on the ErrLockFile case of warnCause (an
+error of log/lock never reaches it) and on lockFileErr (errors of
+fcntl are not marked) are corrected. Only text changes.
+
+Task: docs/tasks/44-nach-m1-nacht5f.md (Paket 44A)
+Task: docs/tasks/44-nach-m1-nacht5f.md (Nacharbeit 44A2)
+---
+ internal/client/mailbox.go                  |  13 +-
+ internal/client/terms.go                    |  10 +-
+ internal/client/unreadable44a_linux_test.go | 304 ++++++++++++++++++++
+ internal/client/warncause.go                |  54 +++-
+ internal/client/warncause44a_linux_test.go  |  91 ++++++
+ internal/store/fs.go                        |  50 +++-
+ internal/store/lock_unix.go                 |  30 +-
+ internal/store/unreadable44a_linux_test.go  | 240 ++++++++++++++++
+ 8 files changed, 764 insertions(+), 28 deletions(-)
+ create mode 100644 internal/client/unreadable44a_linux_test.go
+ create mode 100644 internal/client/warncause44a_linux_test.go
+ create mode 100644 internal/store/unreadable44a_linux_test.go
+
+diff --git a/internal/client/mailbox.go b/internal/client/mailbox.go
+index dbb4643..9100416 100644
+--- a/internal/client/mailbox.go
++++ b/internal/client/mailbox.go
+@@ -1884,10 +1884,21 @@ func (c *Client) readFolders(ch *chain, n uint32) (*store.FolderList, store.ID,
+ // inbox returns the inbox from the signed folders.gml (D56). mailbox.rec
+ // is not signed; if it names another folder, the server delivers there
+ // and the client warns.
++//
++// A lock file that cannot be used (store.ErrLockFile) can only come from
++// resignFolders here: folders.gml is valid and was checked before, signed
++// by a revoked generation, and signing it again failed on the lock of the
++// mailbox, mailboxes/<id>/lock (store.LockMailbox). Its warning says so
++// instead of "ist ungültig" (task 44 A2, L1); the error and the result
++// are the same as for any other error.
+ func (c *Client) inbox(ch *chain) (store.ID, []store.Folder, error) {
+ 	list, err := c.folders(ch)
+ 	if err != nil {
+-		c.warn("WARNUNG: folders.gml von %s ist ungültig: %s.", ch.mailbox.ID, warnCause(err))
++		if errors.Is(err, store.ErrLockFile) {
++			c.warn("WARNUNG: folders.gml von %s war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperrdatei mailboxes/%s/lock ist nicht verwendbar.", ch.mailbox.ID, ch.mailbox.ID)
++		} else {
++			c.warn("WARNUNG: folders.gml von %s ist ungültig: %s.", ch.mailbox.ID, warnCause(err))
++		}
+ 		return store.ID{}, nil, err
+ 	}
+ 	var inbox store.ID
+diff --git a/internal/client/terms.go b/internal/client/terms.go
+index 6ef5e17..7f3ffc4 100644
+--- a/internal/client/terms.go
++++ b/internal/client/terms.go
+@@ -154,10 +154,12 @@ func (c *Client) unprocessedTerms(ch *chain, folder store.ID, m *Mail, un *unrea
+ // (causeUnreadable) for an error of the system on its open, stat or read
+ // (*fs.PathError: EACCES, EIO, ELOOP, ...), whose text names the path,
+ // else that of warnCause, which gives the same cause for a file that is
+-// not a regular one (store.ErrNotRegular). warnCause does not know
+-// *fs.PathError: elsewhere it is also an error of writing, or of a
+-// directory. openMail returns no *fs.PathError for the epoch or its keys:
+-// keysFor wraps the error of reading the wrap with %v (ErrWrap).
++// not a regular one (store.ErrNotRegular) and, since task 44 (Nr. 113),
++// for such an error of the system from store.ReadFileLimited, which
++// store.ReadMail uses (store.ErrUnreadable). warnCause does not know
++// *fs.PathError as such: elsewhere it is also an error of writing, or of
++// a directory. openMail returns no *fs.PathError for the epoch or its
++// keys: keysFor wraps the error of reading the wrap with %v (ErrWrap).
+ func unreadableCause(err error) string {
+ 	var pe *fs.PathError
+ 	if errors.As(err, &pe) {
+diff --git a/internal/client/unreadable44a_linux_test.go b/internal/client/unreadable44a_linux_test.go
+new file mode 100644
+index 0000000..e525505
+--- /dev/null
++++ b/internal/client/unreadable44a_linux_test.go
+@@ -0,0 +1,304 @@
++//go:build linux
++
++package client_test
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strconv"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/tim-riep/go-mail/internal/client"
++	"github.com/tim-riep/go-mail/internal/store"
++)
++
++// causeSystem is the cause a warning names for an error of the system on
++// the open or read of epoch.rec, folders.gml or an index segment (backlog
++// 113, task 44 A; before task 44 it was "Prüfung fehlgeschlagen"). The
++// tests of this file check nothing else that changed with task 44: with
++// this constant set back to "Prüfung fehlgeschlagen" and lockWarning to
++// the warnings before it (see there) they pass on the code before it
++// (1d01c60), so the errors, the results and the other warnings are the
++// same.
++const causeSystem = "Datei nicht lesbar"
++
++// replaceBySocket puts a socket in place of the file p: made under
++// another name and renamed over p. An open of it fails with ENXIO.
++func replaceBySocket(t *testing.T, p string) {
++	t.Helper()
++	tmp := p + ".sock"
++	if err := syscall.Mknod(tmp, syscall.S_IFSOCK|0o600, 0); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(tmp, p); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// replaceByLoop puts a symbolic link to itself in place of the file p:
++// an open of it fails with ELOOP.
++func replaceByLoop(t *testing.T, p string) {
++	t.Helper()
++	tmp := p + ".loop"
++	if err := os.Symlink(filepath.Base(p), tmp); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(tmp, p); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// unreadableKinds are the entries put in place of a file, with the error
++// of the system on its open.
++var unreadableKinds = []struct {
++	name    string
++	replace func(*testing.T, string)
++	errno   syscall.Errno
++	text    string
++}{
++	{"socket", replaceBySocket, syscall.ENXIO, "no such device or address"},
++	{"loop", replaceByLoop, syscall.ELOOP, "too many levels of symbolic links"},
++}
++
++// sameWarnings fails unless got is want.
++func sameWarnings(t *testing.T, stage string, got, want []string) {
++	t.Helper()
++	onlyIDs(t, got)
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("%s: warnings\n%q\nwant\n%q", stage, got, want)
++	}
++}
++
++// TestEpochRecUnreadableCause (backlog 113, task 44 A): a socket (ENXIO)
++// or a symbolic link to itself (ELOOP) in place of epochs/1/epoch.rec.
++// List fails as before, with the same error and the same warnings; the
++// first names the cause causeSystem.
++func TestEpochRecUnreadableCause(t *testing.T) {
++	for _, kind := range unreadableKinds {
++		t.Run(kind.name, func(t *testing.T) {
++			f := newFixture(t)
++			f.deliver(t, "s1", "b1")
++			c := f.u.Client
++			kind.replace(t, f.env.Store.EpochFile(f.mbx, 1))
++			f.env.Warnings.Take()
++			mb := f.mbx.String()
++			for _, stage := range []string{"list", "list again"} {
++				_, err := c.List(f.mbx, store.ID{})
++				if err == nil || err.Error() != "client: epoch keys not available: no epoch of "+mb+" with access" {
++					t.Fatalf("%s: %v", stage, err)
++				}
++				sameWarnings(t, stage, f.env.Warnings.Take(), []string{
++					"WARNUNG: Epochenkette von " + mb + " bricht bei Epoche 1 ab: " + causeSystem + ".",
++					"WARNUNG: Epoche 4 von " + mb + " fehlt oder ist ungültig, war aber bereits gesehen.",
++					"WARNUNG: folders.gml von " + mb + " ist ungültig: Epochenschlüssel nicht verfügbar.",
++				})
++			}
++		})
++	}
++}
++
++// TestFoldersUnreadableCause (backlog 113, task 44 A): a socket or a
++// symbolic link to itself in place of folders.gml of the newest epoch.
++// List and Search fail as before, with the error of the open (its text
++// and errno) and the warning "folders.gml von <id> ist ungültig" with
++// the cause causeSystem.
++func TestFoldersUnreadableCause(t *testing.T) {
++	for _, kind := range unreadableKinds {
++		t.Run(kind.name, func(t *testing.T) {
++			f := newFixture(t)
++			f.deliver(t, "s1", "b1")
++			c := f.u.Client
++			mbx, err := f.env.Store.ReadMailbox(f.mbx)
++			if err != nil {
++				t.Fatal(err)
++			}
++			p := f.env.Store.FoldersFile(f.mbx, mbx.Epoch)
++			kind.replace(t, p)
++			f.env.Warnings.Take()
++			want := []string{"WARNUNG: folders.gml von " + f.mbx.String() + " ist ungültig: " + causeSystem + "."}
++			_, err = c.List(f.mbx, store.ID{})
++			if !errors.Is(err, kind.errno) || err.Error() != "open "+p+": "+kind.text {
++				t.Fatalf("list: %v", err)
++			}
++			sameWarnings(t, "list", f.env.Warnings.Take(), want)
++			_, err = c.Search(f.mbx, "from:s@x.example", client.SearchOptions{})
++			if !errors.Is(err, kind.errno) || err.Error() != "open "+p+": "+kind.text {
++				t.Fatalf("search: %v", err)
++			}
++			sameWarnings(t, "search", f.env.Warnings.Take(), want)
++		})
++	}
++}
++
++// TestUnreadableCauseEACCES (backlog 113, task 44 A): epoch.rec,
++// folders.gml and an index segment the client may not read (mode 000,
++// EACCES on the open). The warnings name the cause causeSystem; List
++// and Search fail or leave the segment out as before. It runs only
++// where a file with mode 000 gives EACCES, that is without
++// CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH; as root it is skipped (run
++// it once with setpriv --bounding-set=-dac_override,-dac_read_search,
++// as TestUnprocessedMailEACCES).
++func TestUnreadableCauseEACCES(t *testing.T) {
++	probe := filepath.Join(t.TempDir(), "probe")
++	if err := os.WriteFile(probe, []byte("x"), 0); err != nil {
++		t.Fatal(err)
++	}
++	if fh, err := os.Open(probe); !errors.Is(err, syscall.EACCES) {
++		if err == nil {
++			fh.Close()
++		}
++		t.Skipf("a file with mode 000 gives no EACCES here (%v): the process may read it anyway (CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, as root)", err)
++	}
++	f := newFixture(t)
++	m := f.deliver(t, "s1", "b1")
++	c := f.u.Client
++	if n, err := c.Index(f.mbx); err != nil || n != 1 {
++		t.Fatal(n, err)
++	}
++	if got := search(t, c, f.mbx, "from:s@x.example", ""); got != "s1" {
++		t.Fatalf("search before: %q", got)
++	}
++	f.env.Warnings.Take()
++	mb := f.mbx.String()
++	denied := func(p string, run func()) {
++		t.Helper()
++		if err := os.Chmod(p, 0); err != nil {
++			t.Fatal(err)
++		}
++		run()
++		if err := os.Chmod(p, 0o660); err != nil {
++			t.Fatal(err)
++		}
++	}
++	refs, err := f.env.Store.ListIndexSegments(f.mbx, m.Epoch)
++	if err != nil || len(refs) != 1 {
++		t.Fatalf("segments %v %v", refs, err)
++	}
++	r := refs[0]
++	denied(f.env.Store.IndexSegmentFile(f.mbx, m.Epoch, r.Device, r.Seq), func() {
++		if got := search(t, c, f.mbx, "from:s@x.example", ""); got != "" {
++			t.Fatalf("search without the segment: %q", got)
++		}
++		sameWarnings(t, "segment", f.env.Warnings.Take(), []string{
++			"WARNUNG: Indexsegment " + r.Device.String() + "-" + itoa(r.Seq) + " der Epoche " + itoa(uint64(m.Epoch)) + " von " + mb + " wird ignoriert: " + causeSystem + ".",
++		})
++	})
++	mbx, err := f.env.Store.ReadMailbox(f.mbx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	folders := f.env.Store.FoldersFile(f.mbx, mbx.Epoch)
++	denied(folders, func() {
++		if _, err := c.List(f.mbx, store.ID{}); !errors.Is(err, syscall.EACCES) || err.Error() != "open "+folders+": permission denied" {
++			t.Fatalf("list without folders.gml: %v", err)
++		}
++		sameWarnings(t, "folders.gml", f.env.Warnings.Take(), []string{
++			"WARNUNG: folders.gml von " + mb + " ist ungültig: " + causeSystem + ".",
++		})
++	})
++	denied(f.env.Store.EpochFile(f.mbx, 1), func() {
++		if _, err := c.List(f.mbx, store.ID{}); err == nil || err.Error() != "client: epoch keys not available: no epoch of "+mb+" with access" {
++			t.Fatalf("list without epoch.rec: %v", err)
++		}
++		sameWarnings(t, "epoch.rec", f.env.Warnings.Take(), []string{
++			"WARNUNG: Epochenkette von " + mb + " bricht bei Epoche 1 ab: " + causeSystem + ".",
++			"WARNUNG: Epoche 4 von " + mb + " fehlt oder ist ungültig, war aber bereits gesehen.",
++			"WARNUNG: folders.gml von " + mb + " ist ungültig: Epochenschlüssel nicht verfügbar.",
++		})
++	})
++	if got := search(t, c, f.mbx, "from:s@x.example", ""); got != "s1" {
++		t.Fatalf("search after: %q", got)
++	}
++	sameWarnings(t, "after", f.env.Warnings.Take(), nil)
++}
++
++// itoa is the decimal form of n.
++func itoa(n uint64) string { return strconv.FormatUint(n, 10) }
++
++// lockWarning is the warning of List and Search when folders.gml, valid
++// and checked before but signed by a revoked generation, is not signed
++// again because the lock file mailboxes/<mb>/lock cannot be used
++// (backlog 113, task 44 A point 3 and Nacharbeit 44 A2, L1). Before
++// task 44 it was "WARNUNG: folders.gml von <mb> ist ungültig: Datei
++// nicht lesbar." for a lock file that is no regular file (the FIFO),
++// which pointed at folders.gml, and "... ist ungültig: Prüfung
++// fehlgeschlagen." for any other (the socket); with 44 A alone "... ist
++// ungültig: Sperrdatei nicht verwendbar.", although folders.gml is valid.
++func lockWarning(mb string) string {
++	return "WARNUNG: folders.gml von " + mb + " war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperrdatei mailboxes/" + mb + "/lock ist nicht verwendbar."
++}
++
++// TestFoldersLockFileCause (backlog 113, task 44 A point 3, Nacharbeit
++// 44 A2): folders.gml of the newest epoch is signed by bob's generation
++// 1, which alice checked before bob moved to generation 2 (as in
++// TestDeviceLostFoldersTakeoverOnce). Alice's List takes it over and
++// signs it again under the mailbox lock (resignFolders); a FIFO
++// (store.ErrNotRegular) or a socket (ENXIO on the open) in place of the
++// lock file fails that, and Search, as before, with the same error, and
++// the warning is lockWarning: it names the lock file, not folders.gml as
++// invalid or unreadable. Without them the next List takes the file over.
++func TestFoldersLockFileCause(t *testing.T) {
++	f := newFixture(t)
++	bob := f.env.NewUser("bob")
++	f.env.Clock.Advance(time.Hour)
++	f.env.Share(f.u, f.mbx, bob, client.ShareOptions{})
++	list, err := bob.Client.Folders(f.mbx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	id, err := store.NewID(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := bob.Client.SetFolders(f.mbx, append(list, store.Folder{ID: id, Name: "Archiv"})); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.u.Client.Sync(); err != nil {
++		t.Fatal(err)
++	}
++	f.env.Rotate(bob)
++	f.env.Clock.Advance(time.Minute)
++	c := f.env.Reopen(f.u)
++	lock := filepath.Join(f.env.Store.MailboxDir(f.mbx), "lock")
++	fifo := lock + ".fifo"
++	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(fifo, lock); err != nil {
++		t.Fatal(err)
++	}
++	f.env.Warnings.Take()
++	_, err = c.List(f.mbx, store.ID{})
++	if !errors.Is(err, store.ErrNotRegular) || err.Error() != "store: lock lock is not a regular file" {
++		t.Fatalf("list with a FIFO as the lock: %v", err)
++	}
++	sameWarnings(t, "fifo", f.env.Warnings.Take(), []string{lockWarning(f.mbx.String())})
++	replaceBySocket(t, lock)
++	_, err = c.List(f.mbx, store.ID{})
++	if !errors.Is(err, syscall.ENXIO) || errors.Is(err, store.ErrNotRegular) || err.Error() != "open "+lock+": no such device or address" {
++		t.Fatalf("list with a socket as the lock: %v", err)
++	}
++	sameWarnings(t, "socket", f.env.Warnings.Take(), []string{lockWarning(f.mbx.String())})
++	_, err = c.Search(f.mbx, "from:s@x.example", client.SearchOptions{})
++	if !errors.Is(err, syscall.ENXIO) || err.Error() != "open "+lock+": no such device or address" {
++		t.Fatalf("search with a socket as the lock: %v", err)
++	}
++	sameWarnings(t, "search", f.env.Warnings.Take(), []string{lockWarning(f.mbx.String())})
++	if err := os.Remove(lock); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := c.List(f.mbx, store.ID{}); err != nil {
++		t.Fatalf("list after: %v", err)
++	}
++	mbx, err := f.env.Store.ReadMailbox(f.mbx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sameWarnings(t, "after", f.env.Warnings.Take(), []string{
++		"Hinweis: folders.gml der Epoche " + itoa(uint64(mbx.Epoch)) + " von " + f.mbx.String() + " war von einer widerrufenen Generation signiert; sie wurde übernommen und neu signiert.",
++	})
++}
+diff --git a/internal/client/warncause.go b/internal/client/warncause.go
+index 74280b1..dce223d 100644
+--- a/internal/client/warncause.go
++++ b/internal/client/warncause.go
+@@ -10,11 +10,21 @@ import (
+ )
+ 
+ // causeUnreadable is the fixed cause for a file that cannot be read: not
+-// a regular file (store.ErrNotRegular, warnCause), or for a mail file of
+-// an entry marked unprocessed an error of the system on its open, stat or
+-// read (unreadableCause).
++// a regular file (store.ErrNotRegular) or an error of the system on its
++// open, fstat or read (store.ErrUnreadable, from store.ReadFileLimited),
++// in warnCause; for a mail file of an entry marked unprocessed also any
++// other *fs.PathError (unreadableCause).
+ const causeUnreadable = "Datei nicht lesbar"
+ 
++// causeLockFile is the fixed cause for a lock file that cannot be used
++// (store.ErrLockFile): no regular file, or an error of the system on its
++// create, chmod, open or fstat. It names the lock file, so that a warning
++// about the file to be read or written under the lock does not point at
++// that file (backlog 113, task 44 A). folders.gml that cannot be signed
++// again for this reason has a warning of its own, which names the lock
++// file mailboxes/<id>/lock (inbox, task 44 A2).
++const causeLockFile = "Sperrdatei nicht verwendbar"
++
+ // warnCause returns a fixed description of err for a warning. A warning
+ // names IDs, numbers and this cause only, never the text of an error: it
+ // may name files of the data directory or carry text of other parties
+@@ -86,16 +96,34 @@ func warnCause(err error) string {
+ 		errors.Is(err, envelope.ErrEmptyBlock), errors.Is(err, envelope.ErrElementType), errors.Is(err, envelope.ErrElement),
+ 		errors.Is(err, envelope.ErrTrailer), errors.Is(err, envelope.ErrTrailerSize):
+ 		return "Format ungültig"
+-	case errors.Is(err, store.ErrNotRegular):
+-		// A directory, a FIFO, a device or a socket in place of a file
+-		// that is read (store.OpenRegular, store.OpenRegularIn) or of
+-		// a lock file (store: lock ... is not a regular file, from
+-		// openExistingLock: the lock of a mailbox, for example while a
+-		// file is signed again). The cause names no file, so for a
+-		// lock file it fits only loosely. Checked after every other
+-		// cause, so that it only names what was "Prüfung
+-		// fehlgeschlagen" before (task 28, Nr. 104) and a cause of the
+-		// step, such as errResign, wins (TestWarnCause).
++	case errors.Is(err, store.ErrLockFile):
++		// A lock file that cannot be used (store: openExistingLock and
++		// openLockFile): a FIFO or a device with a driver in its place
++		// (then store.ErrNotRegular as well, so this case comes before
++		// that one), a directory or a socket (EISDIR, ENXIO on the
++		// open), permissions; the lock of a mailbox
++		// (mailboxes/<id>/lock), for example while a file is signed
++		// again. An error of the lock of the log (log/lock) never comes
++		// here: translog wraps it with %v under translog.ErrConsistency
++		// ("log lock: ..."), so the mark is lost, and the case of ErrLog
++		// and translog.ErrConsistency above names it.
++		// Before task 44 that was "Datei nicht lesbar" for a lock file
++		// that is no regular file, which pointed at the file to be read
++		// under the lock, and "Prüfung fehlgeschlagen" for any other.
++		return causeLockFile
++	case errors.Is(err, store.ErrNotRegular), errors.Is(err, store.ErrUnreadable):
++		// store.ErrNotRegular: a directory, a FIFO or a device with a
++		// driver in place of a file that is read, opened and found so
++		// by fstat (store.OpenRegular, store.OpenRegularIn).
++		// store.ErrUnreadable: an error of the system on the open,
++		// fstat or read of a file read by store.ReadFileLimited
++		// (epoch.rec, folders.gml, index segments, ...): permissions,
++		// an I/O error, ENXIO for a socket or a device without a
++		// driver in its place, ELOOP (task 44, Nr. 113; before, that
++		// was "Prüfung fehlgeschlagen"). These two cases, after every
++		// other cause, only name what was "Prüfung fehlgeschlagen"
++		// before (task 28, Nr. 104), and a cause of the step, such as
++		// errResign, wins (TestWarnCause, TestWarnCauseSystem).
+ 		return causeUnreadable
+ 	default:
+ 		return "Prüfung fehlgeschlagen"
+diff --git a/internal/client/warncause44a_linux_test.go b/internal/client/warncause44a_linux_test.go
+new file mode 100644
+index 0000000..a878857
+--- /dev/null
++++ b/internal/client/warncause44a_linux_test.go
+@@ -0,0 +1,91 @@
++//go:build linux
++
++package client_test
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"syscall"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/client"
++	"github.com/tim-riep/go-mail/internal/store"
++)
++
++// TestWarnCauseSystem (backlog 113, task 44 A): errors of the system as
++// the store returns them. One on the open or read of a file that
++// store.ReadFileLimited reads (store.ErrUnreadable: a socket, ENXIO, and
++// /proc/self/mem, EIO on the read) has the cause "Datei nicht lesbar";
++// the same error without the sentinel had "Prüfung fehlgeschlagen" and
++// still has it. An error of a lock file (store.ErrLockFile: a FIFO, also
++// store.ErrNotRegular, a socket, a directory) has the cause
++// "Sperrdatei nicht verwendbar", which names the lock file; a lock file
++// that is no regular file had "Datei nicht lesbar". Both cases come
++// after every other cause: errResign and store.ErrChain around them win.
++func TestWarnCauseSystem(t *testing.T) {
++	dir := t.TempDir()
++	sock := filepath.Join(dir, "sock")
++	if err := syscall.Mknod(sock, syscall.S_IFSOCK|0o600, 0); err != nil {
++		t.Fatal(err)
++	}
++	fifo := filepath.Join(dir, "fifo")
++	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	sub := filepath.Join(dir, "dir")
++	if err := os.Mkdir(sub, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	read := func(p string) error {
++		_, err := store.ReadFileLimited(p, store.MaxRecordFile)
++		if !errors.Is(err, store.ErrUnreadable) {
++			t.Fatalf("%s: %v", p, err)
++		}
++		return err
++	}
++	lock := func(p string) error {
++		unlock, err := store.LockPath(p)
++		if err == nil {
++			unlock()
++		}
++		if !errors.Is(err, store.ErrLockFile) {
++			t.Fatalf("lock %s: %v", p, err)
++		}
++		return err
++	}
++	const (
++		unreadable = "Datei nicht lesbar"
++		lockFile   = "Sperrdatei nicht verwendbar"
++		failed     = "Prüfung fehlgeschlagen"
++	)
++	resign := client.WarnCause(client.ErrResign)
++	chain := client.WarnCause(store.ErrChain)
++	for _, c := range []struct {
++		name string
++		err  error
++		want string
++	}{
++		{"socket", read(sock), unreadable},
++		{"read", read("/proc/self/mem"), unreadable},
++		{"socket without the sentinel", errors.Unwrap(read(sock)), failed},
++		{"read without the sentinel", errors.Unwrap(read("/proc/self/mem")), failed},
++		{"lock fifo", lock(fifo), lockFile},
++		{"lock socket", lock(sock), lockFile},
++		{"lock dir", lock(sub), lockFile},
++		{"lock fifo without the sentinel", errors.Unwrap(lock(fifo)), unreadable},
++		{"lock socket without the sentinel", errors.Unwrap(lock(sock)), failed},
++		{"resign socket", fmt.Errorf("%w: %w", client.ErrResign, read(sock)), resign},
++		{"resign lock", fmt.Errorf("%w: %w", client.ErrResign, lock(fifo)), resign},
++		{"chain socket", fmt.Errorf("%w: epoch 1: %w", store.ErrChain, read(sock)), chain},
++		{"chain lock", fmt.Errorf("%w: epoch 1: %w", store.ErrChain, lock(fifo)), chain},
++	} {
++		if got := client.WarnCause(c.err); got != c.want {
++			t.Errorf("%s (%v): %q, want %q", c.name, c.err, got, c.want)
++		}
++	}
++	if resign == failed || chain == failed || resign == unreadable || chain == unreadable {
++		t.Fatalf("causes %q %q", resign, chain)
++	}
++}
+diff --git a/internal/store/fs.go b/internal/store/fs.go
+index 73e038c..b66e11d 100644
+--- a/internal/store/fs.go
++++ b/internal/store/fs.go
+@@ -27,8 +27,48 @@ var (
+ 	// ErrNotRegular reports a file that must be a regular file and is
+ 	// not (a FIFO, a device, a directory); OpenRegular, ReadFileLimited.
+ 	ErrNotRegular = errors.New("not a regular file")
++	// ErrUnreadable reports an error of the system on the open, fstat
++	// or read of a file that ReadFileLimited reads (an *fs.PathError:
++	// permissions, an I/O error, ENXIO for a socket or a device without
++	// a driver, ELOOP, ENOTDIR, ...), as against a file that is missing
++	// (ErrNotFound), is no regular file (ErrNotRegular) or is too large
++	// (ErrTooLarge). Only errors.Is finds it: the error keeps its text
++	// and the error of the system in it (see classified).
++	ErrUnreadable = errors.New("store: file cannot be read")
++	// ErrLockFile reports a lock file that cannot be used: an error of
++	// the system on its create, chmod, open or fstat, or a lock file
++	// that is no regular file (then ErrNotRegular as well); as against a
++	// lock held by another process (ErrLocked). Only errors.Is finds it,
++	// as for ErrUnreadable.
++	ErrLockFile = errors.New("store: lock file cannot be used")
+ )
+ 
++// classified is err marked as one of kind (ErrUnreadable, ErrLockFile)
++// for errors.Is (backlog 113, task 44 A): the text is that of err, and
++// Unwrap gives err itself, so errors.Is and errors.As find in it what
++// they found in err before, and errors.Is finds kind as well. Nothing
++// but the cause of a warning (client warnCause) looks for kind.
++type classified struct {
++	kind error
++	err  error
++}
++
++func (e *classified) Error() string        { return e.err.Error() }
++func (e *classified) Unwrap() error        { return e.err }
++func (e *classified) Is(target error) bool { return target == e.kind }
++
++// unreadable marks err as ErrUnreadable if it holds an *fs.PathError, an
++// error of the system on the open, fstat or read of the file; every
++// other error (nil, ErrNotFound, ErrNotRegular, ErrTooLarge) is returned
++// as it is.
++func unreadable(err error) error {
++	var pe *fs.PathError
++	if errors.As(err, &pe) {
++		return &classified{kind: ErrUnreadable, err: err}
++	}
++	return err
++}
++
+ // tmpPrefix marks temporary files. They are never valid data files; a
+ // crash may leave them behind and RemoveTemp deletes them.
+ const tmpPrefix = ".tmp-"
+@@ -344,6 +384,12 @@ func RemoveDurable(path string) error {
+ // it. A terminal device does not become the controlling terminal
+ // (O_NOCTTY of OpenRegular, task 20i point 4).
+ //
++// An error of the system on the open, fstat or read (an *fs.PathError)
++// is marked as ErrUnreadable, with its text unchanged (backlog 113,
++// task 44 A); a missing file stays ErrNotFound, a file that is no
++// regular one ErrNotRegular, one too large ErrTooLarge, none of them
++// ErrUnreadable.
++//
+ // The buffer is allocated once with the size from Stat plus one byte
+ // (backlog 105), at most max+1 bytes, so a file that keeps its size is
+ // read without growing the buffer: about once its size is allocated,
+@@ -358,7 +404,7 @@ func RemoveDurable(path string) error {
+ func ReadFileLimited(path string, max int64) ([]byte, error) {
+ 	f, fi, err := OpenRegular(path)
+ 	if err != nil {
+-		return nil, err
++		return nil, unreadable(err)
+ 	}
+ 	defer f.Close()
+ 	if fi.Size() > max {
+@@ -370,7 +416,7 @@ func ReadFileLimited(path string, max int64) ([]byte, error) {
+ 	// Read at most max+1 bytes: the file may grow after Stat.
+ 	data, err := readAtMost(f, fi.Size(), max+1)
+ 	if err != nil {
+-		return nil, err
++		return nil, unreadable(err)
+ 	}
+ 	if int64(len(data)) > max {
+ 		return nil, fmt.Errorf("%w: %s grew beyond %d bytes", ErrTooLarge, filepath.Base(path), max)
+diff --git a/internal/store/lock_unix.go b/internal/store/lock_unix.go
+index 461a121..63ca545 100644
+--- a/internal/store/lock_unix.go
++++ b/internal/store/lock_unix.go
+@@ -73,22 +73,35 @@ func unreserve(path string) {
+ 
+ // openLockFile opens path for reading and writing, creating it with mode
+ // FilePerm if it does not exist. An existing path is opened with
+-// openExistingLock.
++// openExistingLock. Every error is marked as ErrLockFile, with its text
++// unchanged (lockFileErr).
+ func openLockFile(path string) (*os.File, error) {
+ 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+ 	if err == nil {
+ 		if err := f.Chmod(FilePerm); err != nil {
+ 			f.Close()
+-			return nil, err
++			return nil, lockFileErr(err)
+ 		}
+ 		return f, nil
+ 	}
+ 	if !errors.Is(err, fs.ErrExist) {
+-		return nil, err
++		return nil, lockFileErr(err)
+ 	}
+ 	return openExistingLock(path)
+ }
+ 
++// lockFileErr marks err, an error of the lock file itself, as
++// ErrLockFile (backlog 113, task 44 A): the cause of a warning then
++// names the lock file, not the file that was to be read or written
++// under the lock. The text of err and everything errors.Is and
++// errors.As find in it stay (classified). Only errors of the lock file
++// itself are marked (openLockFile, openExistingLock): an error of fcntl
++// on the lock file once it is open (lockPath: "store: lock <name>: ...",
++// for example ENOLCK where the file system has no lock service) is not
++// ErrLockFile, and neither is ErrLocked (the lock is held, without
++// waiting) nor an error of filepath.Abs (task 44 A2, MR4).
++func lockFileErr(err error) error { return &classified{kind: ErrLockFile, err: err} }
++
+ // openExistingLock opens the existing lock file path for reading and
+ // writing (task 20l point 3, F3 of the attack review of task 20i): with
+ // O_NOCTTY, so a terminal device in place of a lock file, or named by a
+@@ -97,20 +110,21 @@ func openLockFile(path string) (*os.File, error) {
+ // does not wait for a peer; the record locks do not depend on it. After
+ // the open fstat must show a regular file; anything else is refused
+ // (ErrNotRegular) before it is locked. A missing path is the error of
+-// the open (fs.ErrNotExist).
++// the open (fs.ErrNotExist). Every error is marked as ErrLockFile as
++// well, with its text unchanged (lockFileErr).
+ func openExistingLock(path string) (*os.File, error) {
+ 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
+ 	if err != nil {
+-		return nil, err
++		return nil, lockFileErr(err)
+ 	}
+ 	fi, err := f.Stat()
+ 	if err != nil {
+ 		f.Close()
+-		return nil, err
++		return nil, lockFileErr(err)
+ 	}
+ 	if !fi.Mode().IsRegular() {
+ 		f.Close()
+-		return nil, fmt.Errorf("store: lock %s is %w", filepath.Base(path), ErrNotRegular)
++		return nil, lockFileErr(fmt.Errorf("store: lock %s is %w", filepath.Base(path), ErrNotRegular))
+ 	}
+ 	return f, nil
+ }
+@@ -183,7 +197,7 @@ func tryLockFile(path string) (func(), error) { return lockPath(path, true, fals
+ // without waiting and releases it at once. It returns nil if the lock was
+ // free, ErrLocked if someone holds a lock on the file, fs.ErrNotExist if
+ // there is no such file and ErrNotRegular if it is no regular file
+-// (openExistingLock).
++// (openExistingLock; every error of that is ErrLockFile as well).
+ func probeLock(path string) error {
+ 	path, err := filepath.Abs(path)
+ 	if err != nil {
+diff --git a/internal/store/unreadable44a_linux_test.go b/internal/store/unreadable44a_linux_test.go
+new file mode 100644
+index 0000000..13cad93
+--- /dev/null
++++ b/internal/store/unreadable44a_linux_test.go
+@@ -0,0 +1,240 @@
++//go:build linux
++
++package store
++
++import (
++	"errors"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"syscall"
++	"testing"
++)
++
++// sameErrors fails unless got, an error marked by classified, keeps
++// everything of the error inner it marks: the text, every target of
++// targets for errors.Is, and the *fs.PathError for errors.As (task 44 A:
++// only the cause of a warning may change, never what a caller decides).
++func sameErrors(t *testing.T, name string, got, inner error, targets []error) {
++	t.Helper()
++	if got.Error() != inner.Error() {
++		t.Errorf("%s: text %q, want %q", name, got.Error(), inner.Error())
++	}
++	for _, target := range targets {
++		if errors.Is(got, target) != errors.Is(inner, target) {
++			t.Errorf("%s: errors.Is(%v) %v, inner %v", name, target, errors.Is(got, target), errors.Is(inner, target))
++		}
++	}
++	var pg, pi *fs.PathError
++	if errors.As(got, &pg) != errors.As(inner, &pi) || pg != pi {
++		t.Errorf("%s: errors.As(*fs.PathError) %v, inner %v", name, pg, pi)
++	}
++}
++
++// systemTargets are the errors that callers or tests look for in an
++// error of the system on a file.
++var systemTargets = []error{
++	fs.ErrNotExist, fs.ErrPermission, fs.ErrExist, syscall.ENXIO, syscall.ELOOP,
++	syscall.ENOTDIR, syscall.EISDIR, syscall.EIO, syscall.EACCES,
++	ErrNotFound, ErrNotRegular, ErrTooLarge, ErrLocked, ErrExists,
++}
++
++// TestReadFileLimitedUnreadable (backlog 113, task 44 A): an error of
++// the system on the open (ENXIO of a socket, ELOOP, ENOTDIR, and EACCES
++// where the process gets it) or on the read (EIO of /proc/self/mem) of
++// a file read by ReadFileLimited is ErrUnreadable, with the text and
++// every other target of errors.Is and errors.As of the error of the
++// system (sameErrors), and never ErrLockFile. A missing file, one that
++// is no regular file and one too large keep their sentinel and are not
++// ErrUnreadable.
++func TestReadFileLimitedUnreadable(t *testing.T) {
++	dir := t.TempDir()
++	sock := filepath.Join(dir, "sock")
++	if err := syscall.Mknod(sock, syscall.S_IFSOCK|0o600, 0); err != nil {
++		t.Fatal(err)
++	}
++	loop := filepath.Join(dir, "loop")
++	if err := os.Symlink("loop", loop); err != nil {
++		t.Fatal(err)
++	}
++	file := filepath.Join(dir, "file")
++	if err := os.WriteFile(file, []byte("0123456789"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	cases := []struct {
++		name, path string
++		errno      syscall.Errno
++		op         string
++	}{
++		{"socket", sock, syscall.ENXIO, "open"},
++		{"loop", loop, syscall.ELOOP, "open"},
++		{"notdir", filepath.Join(file, "x"), syscall.ENOTDIR, "open"},
++		// A regular file of size 0 by fstat whose read at offset 0
++		// fails with EIO: the error of the read, not of the open.
++		{"read", "/proc/self/mem", syscall.EIO, "read"},
++	}
++	denied := filepath.Join(dir, "denied")
++	if err := os.WriteFile(denied, []byte("x"), 0); err != nil {
++		t.Fatal(err)
++	}
++	if fh, err := os.Open(denied); errors.Is(err, syscall.EACCES) {
++		cases = append(cases, struct {
++			name, path string
++			errno      syscall.Errno
++			op         string
++		}{"eacces", denied, syscall.EACCES, "open"})
++	} else {
++		if err == nil {
++			fh.Close()
++		}
++		t.Logf("EACCES not checked: a file with mode 000 gives %v here (CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, as root)", err)
++	}
++	for _, c := range cases {
++		_, err := ReadFileLimited(c.path, MaxRecordFile)
++		var pe *fs.PathError
++		if !errors.Is(err, ErrUnreadable) || !errors.Is(err, c.errno) || !errors.As(err, &pe) || pe.Op != c.op || pe.Path != c.path {
++			t.Fatalf("%s: %v", c.name, err)
++		}
++		if errors.Is(err, ErrLockFile) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotRegular) || errors.Is(err, ErrTooLarge) {
++			t.Fatalf("%s: %v names another cause", c.name, err)
++		}
++		inner := errors.Unwrap(err)
++		if _, ok := inner.(*fs.PathError); !ok || errors.Is(inner, ErrUnreadable) {
++			t.Fatalf("%s: inner error %T %v", c.name, inner, inner)
++		}
++		sameErrors(t, c.name, err, inner, systemTargets)
++	}
++	// The text is that of the error of the system, as before task 44.
++	if _, err := ReadFileLimited(sock, MaxRecordFile); err.Error() != "open "+sock+": no such device or address" {
++		t.Fatalf("text of the socket: %q", err)
++	}
++	fifo := filepath.Join(dir, "fifo")
++	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	for _, c := range []struct {
++		name, path string
++		max        int64
++		want       error
++	}{
++		{"missing", filepath.Join(dir, "missing"), MaxRecordFile, ErrNotFound},
++		{"fifo", fifo, MaxRecordFile, ErrNotRegular},
++		{"dir", dir, MaxRecordFile, ErrNotRegular},
++		{"large", file, 4, ErrTooLarge},
++	} {
++		_, err := ReadFileLimited(c.path, c.max)
++		var pe *fs.PathError
++		if !errors.Is(err, c.want) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrLockFile) || errors.As(err, &pe) {
++			t.Fatalf("%s: %v", c.name, err)
++		}
++	}
++	if data, err := ReadFileLimited(file, MaxRecordFile); err != nil || string(data) != "0123456789" {
++		t.Fatalf("regular file: %q %v", data, err)
++	}
++}
++
++// TestUnreadableOnlyPathError: unreadable marks an error that holds an
++// *fs.PathError, also wrapped, and returns every other error, nil
++// included, as it is (the same value).
++func TestUnreadableOnlyPathError(t *testing.T) {
++	pe := &fs.PathError{Op: "open", Path: "x", Err: syscall.EIO}
++	for _, err := range []error{pe, errors.Join(errors.New("y"), pe)} {
++		got := unreadable(err)
++		if !errors.Is(got, ErrUnreadable) || errors.Unwrap(got) != err || got.Error() != err.Error() {
++			t.Fatalf("%v: %v", err, got)
++		}
++	}
++	for _, err := range []error{nil, ErrNotFound, ErrNotRegular, ErrTooLarge, syscall.EIO, errors.New("z")} {
++		if got := unreadable(err); got != err {
++			t.Fatalf("%v: %v", err, got)
++		}
++	}
++}
++
++// TestLockFileErr (backlog 113, task 44 A): an error of the lock file
++// itself is ErrLockFile for lockFile, tryLockFile, LockPath and
++// probeLock: a FIFO (also ErrNotRegular, with the text of before), a
++// socket (ENXIO on the open), a directory (EISDIR on the open) and a
++// path whose directory is missing (ENOENT on the create; probeLock:
++// fs.ErrNotExist, on which CheckPeerLock reports ErrPeerLock), each
++// with the text and every other target of errors.Is and errors.As of
++// the error itself (sameErrors) and never ErrUnreadable. A lock held by
++// this process is ErrLocked, not ErrLockFile; a regular lock file locks.
++func TestLockFileErr(t *testing.T) {
++	dir := t.TempDir()
++	fifo := filepath.Join(dir, "fifo")
++	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	sock := filepath.Join(dir, "sock")
++	if err := syscall.Mknod(sock, syscall.S_IFSOCK|0o600, 0); err != nil {
++		t.Fatal(err)
++	}
++	sub := filepath.Join(dir, "dir")
++	if err := os.Mkdir(sub, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	missing := filepath.Join(dir, "missing", "lock")
++	calls := []struct {
++		name string
++		lock func(string) error
++	}{
++		{"lockFile", func(p string) error { return released(lockFile(p)) }},
++		{"tryLockFile", func(p string) error { return released(tryLockFile(p)) }},
++		{"LockPath", func(p string) error { return released(LockPath(p)) }},
++		{"probeLock", probeLock},
++	}
++	for _, c := range []struct {
++		name, path string
++		want       error
++		text       string
++	}{
++		{"fifo", fifo, ErrNotRegular, "store: lock fifo is not a regular file"},
++		{"socket", sock, syscall.ENXIO, "open " + sock + ": no such device or address"},
++		{"dir", sub, syscall.EISDIR, "open " + sub + ": is a directory"},
++		{"missing", missing, fs.ErrNotExist, "open " + missing + ": no such file or directory"},
++	} {
++		for _, call := range calls {
++			name := c.name + " " + call.name
++			err := call.lock(c.path)
++			if !errors.Is(err, ErrLockFile) || !errors.Is(err, c.want) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrLocked) || err.Error() != c.text {
++				t.Fatalf("%s: %v", name, err)
++			}
++			inner := errors.Unwrap(err)
++			if inner == nil || errors.Is(inner, ErrLockFile) {
++				t.Fatalf("%s: inner error %v", name, inner)
++			}
++			sameErrors(t, name, err, inner, systemTargets)
++		}
++	}
++	p := filepath.Join(dir, "lock")
++	unlock, err := tryLockFile(p)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := released(tryLockFile(p)); err != ErrLocked {
++		t.Fatalf("held lock: %v", err)
++	}
++	if err := probeLock(p); err != ErrLocked {
++		t.Fatalf("probe of the held lock: %v", err)
++	}
++	unlock()
++	if err := probeLock(p); err != nil {
++		t.Fatalf("probe of the released lock: %v", err)
++	}
++	s, err := Init(filepath.Join(dir, "data"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := s.CheckPeerLock(RoleServer); !errors.Is(err, ErrPeerLock) || errors.Is(err, ErrLockFile) {
++		t.Fatalf("CheckPeerLock without a lock file: %v", err)
++	}
++}
++
++// released releases a lock taken and returns the error of taking it.
++func released(unlock func(), err error) error {
++	if err == nil {
++		unlock()
++	}
++	return err
++}
+-- 
+2.43.0
+

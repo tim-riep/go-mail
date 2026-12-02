@@ -818,3 +818,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 00:46 UTC: 44B2 Nachprüfung abnahmefähig (niedrig: „kann nie eingetragen werden“ im user.rec-Fall zu stark, vorbestehender Satzanfang). Merge von 44B mit 44A nach gemeinsamen Client-Schritten.
 - 00:47 UTC: 44A von beiden Prüfern abnahmefähig, kein Haltepunkt; Nacharbeit 44A2 (eigener Warnsatz für die Sperrdatei statt „folders.gml ist ungültig“, Kommentare) gestartet.
 - 00:50 UTC: **43A zusammengeführt** als 622f44f. Auftrag 43 vollständig.
+- 01:08 UTC: 44A2 fertig (d579c0f auf 1d01c60; eigener Warnsatz „folders.gml … war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperrdatei mailboxes/<id>/lock ist nicht verwendbar.“, Kommentare); Patch `docs/tasks/patches/44a2-d579c0f.patch`. Nachprüfung läuft. Gemeinsame Quelle `src-n44` (c599235 + 44A + 44B, ohne Konflikt); vet (Modul) und Store/Client-Schritte laufen vorab. `fr-n42`: 67 ok.
