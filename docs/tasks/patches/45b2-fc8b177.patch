@@ -1,0 +1,271 @@
+From fc8b177a29e4ec0c688d28ca02c620210d6bc6be Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 02:15:08 +0000
+Subject: [PATCH] client, store: guard for the seeds of TestSeedTypo, test
+ texts
+
+43A H1: checkSeeds counts each seed its parallel subtests checked, by
+the place of the element read in checks, and a cleanup of the parent
+test requires every seed checked exactly once (only blocks whose
+subtest started where -run names subtests or -skip is set). A part
+shared by the subtests, a dropped seed or a block without a subtest
+fails there.
+
+43C L1: the comments at leaveOutStartCheck43c and
+TestNoEmptyReadChildEnv no longer say that another spelling of the
+flag costs time only: the child then runs the check at the start, and
+inFsizeChild fails the case.
+
+44B: TestLogUnloggableEpochOneTexts pins the warning for epoch 1 in
+full, with the bracket on a mailbox created as usual.
+TestLogUnloggableHeadTextsAfterOne runs for epoch 2 of a mailbox with
+only epoch 1 as well and looks for "epoch 1" only before the error of
+the chain at the end, which names epoch 1 for n == 2.
+
+45B2: for n > 2 TestLogUnloggableHeadTextsAfterOne looks for "epoch
+1" in the whole error again (only for n == 2 in the text before the
+error of the chain), and the guard of checkSeeds says how often the
+first seed was checked, not "by N subtests".
+
+Task: docs/tasks/45-nach-m1-nacht5g.md (Paket 45B)
+Task: docs/tasks/45-nach-m1-nacht5g.md (Nacharbeit 45B2)
+---
+ internal/client/epochone44b_test.go | 71 +++++++++++++++++++++++------
+ internal/client/typo30a_test.go     | 54 +++++++++++++++++++++-
+ internal/store/fs28d_test.go        | 10 ++--
+ 3 files changed, 116 insertions(+), 19 deletions(-)
+
+diff --git a/internal/client/epochone44b_test.go b/internal/client/epochone44b_test.go
+index cd1b478..e99c876 100644
+--- a/internal/client/epochone44b_test.go
++++ b/internal/client/epochone44b_test.go
+@@ -35,11 +35,13 @@ const (
+ // access. A change (share), a reader that returns the error of the chain
+ // (SetFlags) and a reader that does not (List) each warn that epoch 1 is
+ // not loggable, that no member can repair it (share, revoke and sync do
+-// not help), that the cause is usually a write to the data directory and
++// not help), that the cause is usually a write to the data directory (a
++// mailbox created as usual logs epoch 1 before its files get there) and
+ // rarely a lost log entry or user.rec, and what the operator checks,
+-// naming the mailbox directory; none names the remedy of the other
+-// epochs. The reader's error says the same and still is store.ErrChain
+-// and the error of an unloggable head. The results are those of today.
++// naming the mailbox directory; the warning is pinned in full (task
++// 45B). None names the remedy of the other epochs. The reader's error
++// says the same and still is store.ErrChain and the error of an
++// unloggable head. The results are those of today.
+ func TestLogUnloggableEpochOneTexts(t *testing.T) {
+ 	f := newFixture(t)
+ 	id := plantUnloggableEpochOne(t, f)
+@@ -49,11 +51,12 @@ func TestLogUnloggableEpochOneTexts(t *testing.T) {
+ 		t.Helper()
+ 		warnings := f.env.Warnings.Take()
+ 		warningWith(t, warnings,
+-			fmt.Sprintf("WARNUNG: Epoche 1 von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden)", id),
+-			"keine Vorgängerin", "hilft weder share noch revoke noch sync: das Postfach ist so nicht reparierbar.",
+-			"Ursache ist in aller Regel ein Schreibzugriff ins Datenverzeichnis",
+-			"seltener ein verlorener Logeintrag oder eine fehlende oder ungültige user.rec des Signierers.",
+-			fmt.Sprintf("Zu prüfen (Betreiber): wer in mailboxes/%s/ geschrieben hat und ob die user.rec des Signierers fehlt oder ungültig ist.", id))
++			fmt.Sprintf("WARNUNG: Epoche 1 von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); ", id)+
++				"da sie keine Vorgängerin hat, deren Mitglieder sie ersetzen könnten, hilft weder share noch revoke noch sync: das Postfach ist so nicht reparierbar. "+
++				"Ursache ist in aller Regel ein Schreibzugriff ins Datenverzeichnis "+
++				"(ein regulär angelegtes Postfach trägt Epoche 1 ins Log ein, bevor seine Dateien dorthin kommen), "+
++				"seltener ein verlorener Logeintrag oder eine fehlende oder ungültige user.rec des Signierers. "+
++				fmt.Sprintf("Zu prüfen (Betreiber): wer in mailboxes/%s/ geschrieben hat und ob die user.rec des Signierers fehlt oder ungültig ist.", id))
+ 		warningWith(t, warnings, fmt.Sprintf("WARNUNG: Epochenkette von %s bricht bei Epoche 1 ab:", id))
+ 		noWarningWith(t, warnings, "behebt das")
+ 		if t.Failed() {
+@@ -98,8 +101,37 @@ func TestLogUnloggableEpochOneTexts(t *testing.T) {
+ // n > 1 the texts stay those with the remedy of a member (healHead); the
+ // texts of epoch 1 do not appear. The planted epoch has a wrong
+ // prev_hash (ErrOrder for good), as in TestLogUnloggableHeadNonMember.
++// It is epoch 2 of a mailbox with only epoch 1 and the epoch after the
++// head of the mailbox of the fixture (task 45B): for n == 2 the error of
++// the chain at the end of the reader's error names epoch 1 ("epoch 2
++// does not name epoch 1"), so there "epoch 1" is looked for only in the
++// text before it; for n > 2 the whole error must not name epoch 1
++// (task 45B2).
+ func TestLogUnloggableHeadTextsAfterOne(t *testing.T) {
++	t.Run("epoch 2", func(t *testing.T) { unloggableHeadTextsAfterOne(t, true) })
++	t.Run("after the head", func(t *testing.T) { unloggableHeadTextsAfterOne(t, false) })
++}
++
++// unloggableHeadTextsAfterOne is TestLogUnloggableHeadTextsAfterOne
++// for epoch 2 of a mailbox with only epoch 1 (second) or for the epoch
++// after the head of the mailbox of the fixture. CreateMailbox adds a
++// supply of epochs after epoch 1; a mailbox finished at the next start
++// (resumeMailboxes) has none, so its head is epoch 1.
++func unloggableHeadTextsAfterOne(t *testing.T, second bool) {
+ 	f := newFixture(t)
++	if second {
++		client.SetCrashHook(t, func(p string) bool { return p == "mailbox-logged" })
++		if _, err := f.u.Client.CreateMailbox("B"); !errors.Is(err, client.ErrCrashed) {
++			t.Fatal(err)
++		}
++		client.SetCrashHook(t, nil)
++		copies := newMailboxCopies(t, f.u.Dir)
++		if len(copies) != 1 {
++			t.Fatalf("copies %v", copies)
++		}
++		f.mbx = copies[0]
++		f.env.Reopen(f.u)
++	}
+ 	f.env.Clock.Advance(time.Minute)
+ 	ks := f.env.Keystore(f.u)
+ 	defer ks.Zero()
+@@ -110,8 +142,8 @@ func TestLogUnloggableHeadTextsAfterOne(t *testing.T) {
+ 		t.Fatalf("planted epoch: %v", err)
+ 	}
+ 	n := headOf(t, f.env, f.mbx) + 1
+-	if n < 2 {
+-		t.Fatalf("head %d", n)
++	if n < 2 || second != (n == 2) {
++		t.Fatalf("head %d", n-1)
+ 	}
+ 	if err := store.MkdirAll(f.env.Store.EpochDir(f.mbx, n)); err != nil {
+ 		t.Fatal(err)
+@@ -132,11 +164,22 @@ func TestLogUnloggableHeadTextsAfterOne(t *testing.T) {
+ 	var mail store.ID
+ 	rand.Read(mail[:])
+ 	_, err = c.SetFlags(f.mbx, mail, []string{"seen"}, nil)
+-	if !errors.Is(err, store.ErrChain) || !errors.Is(err, client.ErrUnloggableHead) ||
+-		!strings.Contains(err.Error(), fmt.Sprintf("epoch %d: client: the head epoch can never be logged; %s: ", n, remedyError)) {
++	if err == nil {
++		t.Fatal("flag: no error")
++	}
++	// The error of the chain that ends the reader's error (from
++	// checkEpoch) names epoch n-1; for n == 2 "epoch 1" is looked for
++	// only in the text up to it, for n > 2 in the whole error.
++	head := fmt.Sprintf("epoch %d: client: the head epoch can never be logged; %s: ", n, remedyError)
++	before, _, ok := strings.Cut(err.Error(), head)
++	if !errors.Is(err, store.ErrChain) || !errors.Is(err, client.ErrUnloggableHead) || !ok {
+ 		t.Fatalf("flag: %v", err)
+ 	}
+-	if errors.Is(err, client.ErrUnloggableEpochOne) || epochOneWord.MatchString(err.Error()) ||
++	text := err.Error()
++	if n == 2 {
++		text = before + head
++	}
++	if errors.Is(err, client.ErrUnloggableEpochOne) || epochOneWord.MatchString(text) ||
+ 		strings.Contains(err.Error(), "first epoch") || strings.Contains(err.Error(), "predecessor") {
+ 		t.Fatalf("flag: the text of epoch 1 in %v", err)
+ 	}
+diff --git a/internal/client/typo30a_test.go b/internal/client/typo30a_test.go
+index e2c97ef..5be5a79 100644
+--- a/internal/client/typo30a_test.go
++++ b/internal/client/typo30a_test.go
+@@ -4,9 +4,12 @@ import (
+ 	"crypto/sha256"
+ 	"encoding/binary"
+ 	"errors"
++	"flag"
+ 	"fmt"
+ 	"slices"
+ 	"sort"
++	"strings"
++	"sync/atomic"
+ 	"testing"
+ 
+ 	"github.com/tim-riep/go-mail/internal/keys"
+@@ -141,13 +144,57 @@ type seedCheck struct {
+ // looks up each word in constant time over the whole list, slow under the
+ // race detector); the seeds are chosen before, in t, and do not vary
+ // between runs.
++//
++// A cleanup of t checks that each seed of checks was checked exactly
++// once, by the subtest of its own block (task 45B): a subtest counts the
++// seeds it checked by their place in checks, found from the element it
++// read, not from its block, so subtests that share one block (a part
++// declared outside the loop) fail here. A block whose subtest did not
++// start counts only where -test.run names subtests or -test.skip is set,
++// which may leave the subtest out; otherwise every block must start.
++// After a failed subtest, which stops its block, the cleanup says
++// nothing more.
+ func checkSeeds(t *testing.T, name string, checks []seedCheck) {
+ 	const block = 32
++	at := make(map[*seedCheck]int, len(checks))
++	for i := range checks {
++		at[&checks[i]] = i
++	}
++	checked := make([]atomic.Int32, len(checks))
++	started := make([]atomic.Bool, (len(checks)+block-1)/block)
++	var failed atomic.Bool
++	t.Cleanup(func() {
++		if failed.Load() {
++			return
++		}
++		run, skip := flag.Lookup("test.run").Value.String(), flag.Lookup("test.skip").Value.String()
++		filtered := strings.Contains(run, "/") || skip != ""
++		bad, first := 0, -1
++		for i := range checked {
++			if checked[i].Load() != 1 && (started[i/block].Load() || !filtered) {
++				bad++
++				if first < 0 {
++					first = i
++				}
++			}
++		}
++		if bad > 0 {
++			t.Errorf("%s: %d of %d seeds not checked exactly once; %s (block %d) checked %d times",
++				name, bad, len(checks), checks[first].name, first/block+1, checked[first].Load())
++		}
++	})
+ 	for lo := 0; lo < len(checks); lo += block {
+ 		part := checks[lo:min(lo+block, len(checks))]
+ 		t.Run(fmt.Sprintf("%s %d", name, lo/block+1), func(t *testing.T) {
+ 			t.Parallel()
+-			for _, c := range part {
++			started[lo/block].Store(true)
++			defer func() {
++				if t.Failed() {
++					failed.Store(true)
++				}
++			}()
++			for k := range part {
++				c := &part[k]
+ 				if _, err := keys.SeedFromWords(c.other); (err == nil) != c.keeps {
+ 					t.Fatalf("%s, %q in place of %q: %v, want the checksum kept %v", c.name, c.other[4], c.words[4], err, c.keeps)
+ 				}
+@@ -156,6 +203,11 @@ func checkSeeds(t *testing.T, name string, checks []seedCheck) {
+ 				if _, err := keys.SeedFromWords(typo); !errors.Is(err, keys.ErrChecksum) {
+ 					t.Fatalf("%s, %q in place of %q: %v", c.name, typo[4], c.words[4], err)
+ 				}
++				i, ok := at[c]
++				if !ok {
++					t.Fatalf("%s: not an element of the checks", c.name)
++				}
++				checked[i].Add(1)
+ 			}
+ 		})
+ 	}
+diff --git a/internal/store/fs28d_test.go b/internal/store/fs28d_test.go
+index e817f98..81ea725 100644
+--- a/internal/store/fs28d_test.go
++++ b/internal/store/fs28d_test.go
+@@ -155,8 +155,9 @@ var startChecked43c bool
+ // hold the flag of the child with env as its value, as inFsizeChild
+ // passes it (task 43 C point 1; review of task 41 B2, N1 of the second
+ // reviewer). Flags are not parsed yet in init, so the arguments are
+-// read as they are; another spelling of the flag runs the check again,
+-// which costs time only. A variable set from outside alone (go test
++// read as they are; under another spelling of the flag the child runs
++// the check again, and inFsizeChild then fails the case in the child
++// (startChecked43c). A variable set from outside alone (go test
+ // passes no such flag) leaves the check in: the test process must not
+ // take itself for a child here either (task 37 A point 6), and without
+ // the check at the start a test that reads a real file could hang until
+@@ -204,8 +205,9 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
+ // fsizeChildEnv, and the name of the flag it passes, fsizeChildFlag;
+ // those constants are declared in a file for Linux only, so the test
+ // reads them from the source (and on Linux finds the flag registered
+-// under that name). Were they different, the children would only run
+-// the check again. The test process, where this test runs, ran the
++// under that name). Were they different, the children would run the
++// check again, and inFsizeChild would fail each case in the child
++// (startChecked43c). The test process, where this test runs, ran the
+ // check at its start also when the variable is set from outside, and
+ // leaveOutStartCheck43c leaves it out only for the variable together
+ // with the flag of the child holding its value (task 43 C point 1).
+-- 
+2.43.0
+
