@@ -25,6 +25,14 @@ const causeUnreadable = "Datei nicht lesbar"
 // file mailboxes/<id>/lock (inbox, task 44 A2).
 const causeLockFile = "Sperrdatei nicht verwendbar"
 
+// causeLockFailed is the fixed cause for a lock that cannot be taken on a
+// lock file that could be opened (store.ErrLockFailed): an error of fcntl
+// such as ENOLCK, where the file system of the data directory has no
+// lock service (backlog 113, task 45 A, L2 of the review of 44 A; before,
+// that was "Prüfung fehlgeschlagen"). folders.gml that cannot be signed
+// again for this reason has a warning of its own (foldersWarning).
+const causeLockFailed = "Sperre nicht möglich"
+
 // warnCause returns a fixed description of err for a warning. A warning
 // names IDs, numbers and this cause only, never the text of an error: it
 // may name files of the data directory or carry text of other parties
@@ -111,6 +119,14 @@ func warnCause(err error) string {
 		// that is no regular file, which pointed at the file to be read
 		// under the lock, and "Prüfung fehlgeschlagen" for any other.
 		return causeLockFile
+	case errors.Is(err, store.ErrLockFailed):
+		// An error of fcntl on a lock file that could be opened (store:
+		// lockPath), such as ENOLCK; never together with
+		// store.ErrLockFile, which ends lockPath before fcntl. As for
+		// that case only the lock of a mailbox comes here; an error of
+		// log/lock loses the mark in translog (%v). Before task 45 that
+		// was "Prüfung fehlgeschlagen".
+		return causeLockFailed
 	case errors.Is(err, store.ErrNotRegular), errors.Is(err, store.ErrUnreadable):
 		// store.ErrNotRegular: a directory, a FIFO or a device with a
 		// driver in place of a file that is read, opened and found so

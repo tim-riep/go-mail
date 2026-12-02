@@ -413,7 +413,12 @@
 //     refuses a chain whose head is not logged, so no mail is encrypted
 //     for the replaced epoch. Readers report the fixed cause with the
 //     remedy ("Epoche n ist nicht loggbar; ein Mitglied behebt das mit
-//     share/revoke/sync").
+//     share/revoke/sync"). Epoch 1 is the exception: there is no epoch 0
+//     whose members a replacement could take, so no member can replace
+//     it (a change ends before the replacement with "no epochs", S89);
+//     readers report that no member can repair it and that the operator
+//     checks the cause, usually a write to the data directory (client
+//     loadChain, errUnloggableEpochOne; task 44 B).
 //  4. Append returns ErrDuplicate (or CheckEpoch ErrMismatch): another
 //     epoch with this number is logged and is the valid one (K2 rule 4);
 //     the file in store contradicts the log (ErrMismatch for every
@@ -1239,7 +1244,8 @@
 //     with Verifier.CheckOlderHead and only warns when it is an older
 //     view of the same log (ErrOlderHead); an epoch.rec at the head of
 //     mailbox.rec that can never be logged is replaced by a user member
-//     with the same number ("Unlogged epoch.rec" step 3), one that
+//     with the same number ("Unlogged epoch.rec" step 3; not epoch 1,
+//     which has no predecessor, task 44 B), one that
 //     contradicts the log never ("Unlogged epoch.rec" step 4); the
 //     checkpoints are written whenever none was written for the
 //     reference head and the generation ("Client checkpoints"); an own

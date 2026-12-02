@@ -41,13 +41,21 @@ var (
 	// lock held by another process (ErrLocked). Only errors.Is finds it,
 	// as for ErrUnreadable.
 	ErrLockFile = errors.New("store: lock file cannot be used")
+	// ErrLockFailed reports a lock that cannot be taken on a lock file
+	// that could be opened: an error of fcntl other than a lock held
+	// elsewhere (ErrLocked), such as ENOLCK where the file system has no
+	// lock service, or EDEADLK (process locks, while waiting). Only
+	// lockPath marks it (lockFailed), not probeLock; only errors.Is
+	// finds it, as for ErrUnreadable (backlog 113, task 45 A).
+	ErrLockFailed = errors.New("store: lock cannot be taken")
 )
 
-// classified is err marked as one of kind (ErrUnreadable, ErrLockFile)
-// for errors.Is (backlog 113, task 44 A): the text is that of err, and
-// Unwrap gives err itself, so errors.Is and errors.As find in it what
-// they found in err before, and errors.Is finds kind as well. Nothing
-// but the cause of a warning (client warnCause) looks for kind.
+// classified is err marked as one of kind (ErrUnreadable, ErrLockFile,
+// ErrLockFailed) for errors.Is (backlog 113, tasks 44 A and 45 A): the
+// text is that of err, and Unwrap gives err itself, so errors.Is and
+// errors.As find in it what they found in err before, and errors.Is
+// finds kind as well. Nothing but the warnings of the client (warnCause,
+// inbox) look for kind.
 type classified struct {
 	kind error
 	err  error
@@ -388,7 +396,9 @@ func RemoveDurable(path string) error {
 // is marked as ErrUnreadable, with its text unchanged (backlog 113,
 // task 44 A); a missing file stays ErrNotFound, a file that is no
 // regular one ErrNotRegular, one too large ErrTooLarge, none of them
-// ErrUnreadable.
+// ErrUnreadable. Every message of ErrTooLarge names the file (its base
+// name), also the one for a buffer that is full before the limit
+// (readErr, backlog 116, task 45 A).
 //
 // The buffer is allocated once with the size from Stat plus one byte
 // (backlog 105), at most max+1 bytes, so a file that keeps its size is
@@ -416,12 +426,27 @@ func ReadFileLimited(path string, max int64) ([]byte, error) {
 	// Read at most max+1 bytes: the file may grow after Stat.
 	data, err := readAtMost(f, fi.Size(), max+1)
 	if err != nil {
-		return nil, unreadable(err)
+		return nil, readErr(path, err)
 	}
 	if int64(len(data)) > max {
 		return nil, fmt.Errorf("%w: %s grew beyond %d bytes", ErrTooLarge, filepath.Base(path), max)
 	}
 	return data, nil
+}
+
+// readErr is the error of ReadFileLimited for the error err of readAtMost
+// on path. A buffer that is full before the limit (bufferFull) gives the
+// message of readAtMost with the name of the file, as the other messages
+// of ReadFileLimited with ErrTooLarge ("store: file too large: <name>:
+// the buffer is full at N bytes before the limit"; backlog 116, task
+// 45 A): only ErrTooLarge as before, not ErrUnreadable. Every other error
+// is marked by unreadable as before.
+func readErr(path string, err error) error {
+	var full *bufferFull
+	if errors.As(err, &full) {
+		return fmt.Errorf("%w: %s: the buffer is full at %d bytes before the limit", ErrTooLarge, filepath.Base(path), full.n)
+	}
+	return unreadable(err)
 }
 
 // readLimitedHook, if set, is called by ReadFileLimited with the path
@@ -499,7 +524,8 @@ func readAtMost(r io.Reader, size, limit int64) ([]byte, error) {
 // (math.MaxInt, the range of int; tests pass less). If the buffer is
 // full at maxCap bytes before limit, the result is ErrTooLarge with
 // the fixed message "the buffer is full at N bytes before the limit"
-// (not "more than max": the file may end there): Read never gets an
+// (not "more than max": the file may end there; bufferFull, without
+// the path, which ReadFileLimited adds, readErr): Read never gets an
 // empty buffer, which an os.File answers with (0, nil),
 // so the loop would not end. Only 386 with a limit of 2 GiB or more
 // gets there (none of the callers), and only if a buffer of MaxInt
@@ -533,7 +559,7 @@ func readAtMostCap(r io.Reader, size, limit, maxCap int64) ([]byte, error) {
 			}
 			c = min(c, maxCap)
 			if c <= int64(cap(buf)) {
-				return nil, fmt.Errorf("%w: the buffer is full at %d bytes before the limit", ErrTooLarge, cap(buf))
+				return nil, &bufferFull{n: cap(buf)}
 			}
 			nb := make([]byte, len(buf), int(c))
 			copy(nb, buf)
@@ -559,6 +585,19 @@ func readAtMostCap(r io.Reader, size, limit, maxCap int64) ([]byte, error) {
 	}
 	return buf, nil
 }
+
+// bufferFull is the error of readAtMostCap for a buffer that is full at
+// n bytes before the limit: ErrTooLarge (Unwrap) with the fixed message
+// "store: file too large: the buffer is full at <n> bytes before the
+// limit". readAtMost does not know the path; ReadFileLimited gives the
+// message with the name of the file (readErr; backlog 116, task 45 A).
+type bufferFull struct{ n int }
+
+func (e *bufferFull) Error() string {
+	return fmt.Sprintf("%v: the buffer is full at %d bytes before the limit", ErrTooLarge, e.n)
+}
+
+func (e *bufferFull) Unwrap() error { return ErrTooLarge }
 
 // RemoveTemp deletes temporary files left by an interrupted write in dir.
 func RemoveTemp(dir string) error { return RemoveTempReport(dir, nil) }

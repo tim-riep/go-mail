@@ -906,7 +906,10 @@ type chain struct {
 	// unloggableHead reports (adopt only) that the epoch.rec named by
 	// mailbox.rec can never be logged (task 14b point 3): the chain ends
 	// before it, next describes it, and mutate replaces it by a new epoch
-	// with the same number before the change runs (healHead).
+	// with the same number before the change runs (healHead). Not so for
+	// epoch 1: the chain is empty, and mutate ends with "no epochs"
+	// before healHead, so nothing replaces it (errUnloggableEpochOne,
+	// task 44 B).
 	unloggableHead bool
 }
 
@@ -1917,20 +1920,12 @@ func (c *Client) readFolders(ch *chain, n uint32) (*store.FolderList, store.ID, 
 // is not signed; if it names another folder, the server delivers there
 // and the client warns.
 //
-// A lock file that cannot be used (store.ErrLockFile) can only come from
-// resignFolders here: folders.gml is valid and was checked before, signed
-// by a revoked generation, and signing it again failed on the lock of the
-// mailbox, mailboxes/<id>/lock (store.LockMailbox). Its warning says so
-// instead of "ist ungültig" (task 44 A2, L1); the error and the result
-// are the same as for any other error.
+// The warning for an error of c.folders is foldersWarning; the error and
+// the result are the same for every error.
 func (c *Client) inbox(ch *chain) (store.ID, []store.Folder, error) {
 	list, err := c.folders(ch)
 	if err != nil {
-		if errors.Is(err, store.ErrLockFile) {
-			c.warn("WARNUNG: folders.gml von %s war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperrdatei mailboxes/%s/lock ist nicht verwendbar.", ch.mailbox.ID, ch.mailbox.ID)
-		} else {
-			c.warn("WARNUNG: folders.gml von %s ist ungültig: %s.", ch.mailbox.ID, warnCause(err))
-		}
+		c.warn("%s", foldersWarning(ch.mailbox.ID, err))
 		return store.ID{}, nil, err
 	}
 	var inbox store.ID
@@ -1943,6 +1938,25 @@ func (c *Client) inbox(ch *chain) (store.ID, []store.Folder, error) {
 		c.warn("WARNUNG: mailbox.rec von %s nennt einen anderen Posteingang als die signierte folders.gml.", ch.mailbox.ID)
 	}
 	return inbox, list, nil
+}
+
+// foldersWarning is the warning of inbox for the error err of c.folders
+// on mailbox id. A lock file that cannot be used (store.ErrLockFile) or a
+// lock that cannot be taken on it (store.ErrLockFailed: fcntl, such as
+// ENOLCK) can only come from resignFolders here: folders.gml is valid and
+// was checked before, signed by a revoked generation, and signing it
+// again failed on the lock of the mailbox, mailboxes/<id>/lock
+// (store.LockMailbox). Its warning says so instead of "ist ungültig"
+// (task 44 A2, L1; for store.ErrLockFailed task 45 A).
+func foldersWarning(id store.ID, err error) string {
+	switch {
+	case errors.Is(err, store.ErrLockFile):
+		return fmt.Sprintf("WARNUNG: folders.gml von %s war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperrdatei mailboxes/%s/lock ist nicht verwendbar.", id, id)
+	case errors.Is(err, store.ErrLockFailed):
+		return fmt.Sprintf("WARNUNG: folders.gml von %s war von einer widerrufenen Generation signiert und wurde nicht neu signiert: die Sperre auf mailboxes/%s/lock ist nicht möglich.", id, id)
+	default:
+		return fmt.Sprintf("WARNUNG: folders.gml von %s ist ungültig: %s.", id, warnCause(err))
+	}
 }
 
 // openUserMeta opens a meta file signed by a member (name, folders). A

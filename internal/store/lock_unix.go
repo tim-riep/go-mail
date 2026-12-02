@@ -98,9 +98,22 @@ func openLockFile(path string) (*os.File, error) {
 // itself are marked (openLockFile, openExistingLock): an error of fcntl
 // on the lock file once it is open (lockPath: "store: lock <name>: ...",
 // for example ENOLCK where the file system has no lock service) is not
-// ErrLockFile, and neither is ErrLocked (the lock is held, without
-// waiting) nor an error of filepath.Abs (task 44 A2, MR4).
+// ErrLockFile but ErrLockFailed (lockFailed, task 45 A), and neither is
+// ErrLocked (the lock is held, without waiting) nor an error of
+// filepath.Abs (task 44 A2, MR4).
 func lockFileErr(err error) error { return &classified{kind: ErrLockFile, err: err} }
+
+// lockFailed is the error of lockPath for err of fcntl on the open lock
+// file path, other than a lock held elsewhere without waiting
+// (ErrLocked): "store: lock <name>: <err>", as before task 45, marked as
+// ErrLockFailed (backlog 113, task 45 A, L2 of the review of 44 A), so
+// that the cause of a warning says that the lock cannot be taken instead
+// of "Prüfung fehlgeschlagen". The text and everything errors.Is and
+// errors.As find in it stay (classified). The same error of probeLock
+// (CheckPeerLock) is not marked: no warning names it.
+func lockFailed(path string, err error) error {
+	return &classified{kind: ErrLockFailed, err: fmt.Errorf("store: lock %s: %w", filepath.Base(path), err)}
+}
 
 // openExistingLock opens the existing lock file path for reading and
 // writing (task 20l point 3, F3 of the attack review of task 20i): with
@@ -175,7 +188,7 @@ func lockPath(path string, exclusive, wait bool) (func(), error) {
 		if !wait && conflict(err) {
 			return nil, ErrLocked
 		}
-		return nil, fmt.Errorf("store: lock %s: %w", filepath.Base(path), err)
+		return nil, lockFailed(path, err)
 	}
 	var once sync.Once
 	return func() {
