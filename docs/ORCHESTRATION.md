@@ -859,3 +859,42 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 06:24 UTC: Check-in: **Container erneut neu gestartet** (uptime 0 min, vierter Neustart der Nacht; die Sitzung läuft offenbar je Check-in in einem frischen Container weiter; Scratchpad und Zweig erhalten), keine Agenten, kein Volllauf aktiv. Nichts zu tun bis zum Anhalten.
 - 07:25 UTC: Check-in: **Container erneut frisch** (up 0 minutes; Zweig und Scratchpad erhalten), keine Agenten, kein Volllauf aktiv. Nichts zu tun bis zum Anhalten.
 - 08:24 UTC: Check-in: **Container erneut frisch** (up 0 minutes; Zweig und Scratchpad erhalten), keine Agenten, kein Volllauf aktiv. Anhalten um 09:00 UTC.
+
+## 17. Stand beim Anhalten (02.12.2026, 10:00 Uhr MEZ, auf Anweisung des Auftraggebers)
+
+Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelöscht. Der Container startete in dieser Nacht mehrmals neu (02.12., 00:11 und 02:10 UTC mitten in der Arbeit, beide Male fortgesetzt; ab 05:24 UTC wachte die Sitzung zu jedem Check-in in einem frischen Container auf, ohne dass etwas lief). Scratchpad, Worktrees und Zweig blieben jedes Mal erhalten; verloren ging nichts. Jeder geprüfte Commit ist zusammengeführt; Patches liegen unter `docs/tasks/patches/`.
+
+**M1 A–F:** unverändert, A, B, C, D und F erfüllt, E bedingt (Zwei-Maschinen-Test über NFSv4 hier nicht möglich; HANDOFF „M1-Kriterien“).
+
+**Seit dem letzten Bericht (25.11., 06:00 MEZ) zusammengeführt** (Einzelheiten Abschnitt 16 und 20-notes ab „Auftrag 39 und Doku“):
+- Doku-Nachzug 38g 6126114 (Nr. 129, AUDIT R35 und 6.2, RUNBOOK 0.2).
+- Auftrag 39: 39B 09e282e (e2e, verschwindendes übersprungenes Verzeichnis), 39A 28ff8c2 (store, SKIP des fsize-Kinds nur mit Beleg), 39C 0007f50 (store, Kommentare `dropTemp`, ext4 festgelegt); Doku 39g a7b432f.
+- Auftrag 40: 40A 8d3446f (store, nur bestätigtes SKIP zählt), 40B 2b674a6 (e2e, `EACCES` eines übersprungenen Links als root, Thread unter anderem Benutzer).
+- Auftrag 41: 41A eedccc7 (ceremony, Testpflege), 41B db1bc82 (store, `readAtMost` vor jedem Test; mit 41B2), 41C 7dcd941 (client, fanotify-Test von 28C); Doku 41g af80eaa.
+- Auftrag 42: 42A c4d6cf7 (ceremony, `TestSwapWords`, `TestShareFromWordsFixed`; Teil, Rest in 43A/43B), 42B ed2000e (e2e, mit 42B2); Doku 42g 0289c79.
+- Auftrag 43: 43C a2baa19, 43B 239a38e (mit 43B2), 43A 622f44f (client, `TestSeedTypo`).
+- Auftrag 44: 44A a52e271 (store, client: Ursache bei Lesefehlern und Sperrdateien genannt; mit 44A2), 44B ecf7170 (client, eigene Texte für eine nicht loggbare Epoche 1; mit 44B2); Doku 44g c7876f9.
+- Auftrag 45: 45A 82f28ca (Datei bei vollem Puffer, Ursache nicht nehmbarer Sperren), 45B f9b36b1 (mit 45B2); Doku 45g 560ea86, 45g2 256dc30.
+- Auftrag 46: 46A 48f3045 (Tests, die Quelltext lesen, übergehen ignorierte Dateien; `go:linkname` festgelegt).
+- Auftrag 47: **`docs/ENTSCHEIDUNGEN-OFFEN.md`** 101899d (mit 47b): Entscheidungsvorlage zu allen offenen Haltepunkten A1–A12, Teile B–D, Antwortbogen.
+- Doku-Nachzüge 48g 2b53547 und 49g 8eaeb8e (Wortlaut, Ergebnis des Volllaufs).
+- Volläufe: `fr-n42` 67/67 (Code 39–42), **`fr-n46full` 67/67 auf 7482ba3** (alle Aufträge 39–46; der Code des Kopfes ist gleich). `fr-n44full` bei 35/67 angehalten und überholt. Phase-0-Vektoren unverändert.
+
+**Offen:**
+- Alles, was an einer Entscheidung des Auftraggebers hängt (unten); darunter 29B (Nr. 111/112/114), neu umzusetzen nach A3.
+- Niedrige Funde und Hinweise für einen späteren Doku-Nachzug: Hinweise H1 und H2 der Prüfung von 48g bzw. 49g (20-notes „Auftrag 48g“, „Auftrag 49g“); M1-Bericht Abschnitt 9 Nr. 5 verweist auf „HANDOFF Punkt 7“, heute Punkt 8 (der Bericht ist ein Stand und bleibt).
+- Liste nach M1: 130 Zeilen; was ohne Entscheidung ginge, ist erledigt oder groß (Funktionen außerhalb M1, Spezifikationsfragen).
+- **Fremdes Verzeichnis `/TestCheckReleaseRelativeTMPDIR4280819366`** im Wurzelverzeichnis des Containers, aus einem Mutantenlauf von 43B2 (relatives TMPDIR). Löschen wurde von einer Sicherheitsprüfung abgelehnt; nicht umgangen. Bitte selbst entfernen oder freigeben. Ebenso liegen im Scratchpad `impl44a/base` und `impl44a/tmp` (Löschen ebenfalls abgelehnt). Seitdem gilt für Mutantenläufe: TMPDIR und Arbeitsverzeichnis im Scratchpad, danach Prüfung mit `find / -xdev -maxdepth 1 -newer <marke>`.
+
+**Entscheidungen des Auftraggebers (offen):** alle in `docs/ENTSCHEIDUNGEN-OFFEN.md`, mit Antwortbogen (Teil D):
+- A1 Nr. 128 `store.WriteAccept` (Empfehlung (b): nur den Typ prüfen); A2 V2 aus 33D (Argon2 in Testbuilds, berührt `internal/keys`); A3 29B H1 (Löschregel des Markers); A4–A10 aus 27g Nr. 7, 40, 88, 92, 98, 99, 100; A11 S89; A12 Nr. 4.
+
+**Entscheidungen des Orchestrators in dieser Nacht (zur Prüfung):**
+- 44A und 45A unter der „Grenze (Haltepunkt)“: nur Text und Einordnung von Meldungen ändern, keine Prüfregel (Hüllentyp `classified`, `Error()` unverändert, `Unwrap()` liefert den alten Fehler, Sentinels `store.ErrUnreadable`, `ErrLockFile`, `ErrLockFailed`).
+- Teilläufe statt Volllauf vor dem Merge, wenn nur Testcode eines Pakets geändert war; danach ein Volllauf über den gesamten Stand (`fr-n46full`).
+- Eigener Fehler: der Auftrag 42A nannte Teile in `internal/client` und `internal/e2e`; das Paket setzte nur den ceremony-Teil um, der Rest kam mit 43A/43B.
+- Die Entscheidungsvorlage (Auftrag 47) aus eigenem Antrieb, damit alle Haltepunkte in einem Durchgang entschieden werden können; sie empfiehlt nur bei A1 einen Weg.
+- Niedrige Funde und Hinweise in den nächsten Doku-Nachzug statt weiterer Runden (Gründe je in 20-notes).
+- Ein Prüfer von 41A rief `go vet` einmal ohne die Umgebungsvariablen auf; `/root/go/pkg/mod` blieb unverändert (Vorfall in 20-notes).
+
+**Wie es weitergeht:** (1) Antworten auf `docs/ENTSCHEIDUNGEN-OFFEN.md` (Teil D). (2) Danach je nach Antwort: 29B neu umsetzen (A3), Nr. 128 (A1), V2 (A2), die Punkte aus 27g; je Volllauf, Merge, Doku. (3) Kleiner Doku-Nachzug mit den offenen Hinweisen. (4) Das fremde Verzeichnis im Wurzelverzeichnis entfernen.

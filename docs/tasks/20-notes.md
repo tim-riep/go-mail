@@ -837,3 +837,7 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 
 - **Prüfer** (`scratchpad/rev49g/notes.md`): abnahmefähig, nur Hinweise. Fakten des Volllaufs am Zustandsordner belegt (67 `.ok`, 0 `.fail`, `rev` 7482ba3, 03:30:05–04:40:56 UTC, Quelle byte-gleich); 256dc30 = 45g2, 2b53547 = 48g; RUNBOOK 8.10 gegen Schritt 2 und `store.UserFile` richtig; M1-Bericht unverändert gelassen ist vom Auftrag gedeckt (dort keine Berichtigungen nach M1). Hinweise: Kopf lang statt „kurz“; M1-Bericht Abschnitt 9 Nr. 5 verweist weiter auf „HANDOFF Punkt 7“ (heute Punkt 8; der Bericht ist ein Stand, hier festgehalten).
 - **Orchestrator:** zusammengeführt als 8eaeb8e.
+
+### Anhalten 02.12.2026, 10:00 MEZ
+
+- Keine Agenten, kein Volllauf aktiv; alle geprüften Commits zusammengeführt (zuletzt 49g als 8eaeb8e). Stand in ORCHESTRATION Abschnitt 17. Worktrees `wt48g`, `wt49g` und frühere bleiben unverändert im Scratchpad.
