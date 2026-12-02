@@ -834,3 +834,4 @@ Keine Antwort auf die offenen Entscheidungen (Nr. 128, V2 aus 33D, 29B H1, 27g);
 - 02:31 UTC: 45B2 fertig (fc8b177 auf 27cc64f; Prüfung für n > 2 wieder über den ganzen Fehler, Mutant mt scheitert; Meldungstext). Patch `docs/tasks/patches/45b2-fc8b177.patch`. Nachprüfung läuft. Gemeinsame Quelle `src-n45` (1f28577-Stand + 45A + 45B2, ohne Konflikt); vet (Modul) und Schritte store, translog, client laufen vorab.
 - 02:33 UTC: 45B2 Nachprüfung abnahmefähig ohne Fund. Merge von 45A/45B nach `fr-n45`.
 - 02:34 UTC: Doku-Nachzug 45g (`docs/tasks/45g-docs.md`) gestartet, parallel zu `fr-n45`.
+- 02:49 UTC: 45g fertig (87d27aa auf 812667e; zehn Platzhalter für Merge-Hashes und Lauf); Patch `docs/tasks/patches/45g-87d27aa.patch`. Ein Prüfer läuft (mit dem wörtlichen Vorschlag L1 aus der Prüfung von 44g zum Vergleich). `fr-n45`: store, translog, client race grün; client racetag und 386 laufen. `fr-n44full`: 21 ok, Client-Schritt läuft.
