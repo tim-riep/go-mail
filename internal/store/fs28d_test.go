@@ -155,8 +155,9 @@ var startChecked43c bool
 // hold the flag of the child with env as its value, as inFsizeChild
 // passes it (task 43 C point 1; review of task 41 B2, N1 of the second
 // reviewer). Flags are not parsed yet in init, so the arguments are
-// read as they are; another spelling of the flag runs the check again,
-// which costs time only. A variable set from outside alone (go test
+// read as they are; under another spelling of the flag the child runs
+// the check again, and inFsizeChild then fails the case in the child
+// (startChecked43c). A variable set from outside alone (go test
 // passes no such flag) leaves the check in: the test process must not
 // take itself for a child here either (task 37 A point 6), and without
 // the check at the start a test that reads a real file could hang until
@@ -204,8 +205,9 @@ func TestReadAtMostNoEmptyRead(t *testing.T) {
 // fsizeChildEnv, and the name of the flag it passes, fsizeChildFlag;
 // those constants are declared in a file for Linux only, so the test
 // reads them from the source (and on Linux finds the flag registered
-// under that name). Were they different, the children would only run
-// the check again. The test process, where this test runs, ran the
+// under that name). Were they different, the children would run the
+// check again, and inFsizeChild would fail each case in the child
+// (startChecked43c). The test process, where this test runs, ran the
 // check at its start also when the variable is set from outside, and
 // leaveOutStartCheck43c leaves it out only for the variable together
 // with the flag of the child holding its value (task 43 C point 1).

@@ -4,9 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tim-riep/go-mail/internal/keys"
@@ -141,13 +144,57 @@ type seedCheck struct {
 // looks up each word in constant time over the whole list, slow under the
 // race detector); the seeds are chosen before, in t, and do not vary
 // between runs.
+//
+// A cleanup of t checks that each seed of checks was checked exactly
+// once, by the subtest of its own block (task 45B): a subtest counts the
+// seeds it checked by their place in checks, found from the element it
+// read, not from its block, so subtests that share one block (a part
+// declared outside the loop) fail here. A block whose subtest did not
+// start counts only where -test.run names subtests or -test.skip is set,
+// which may leave the subtest out; otherwise every block must start.
+// After a failed subtest, which stops its block, the cleanup says
+// nothing more.
 func checkSeeds(t *testing.T, name string, checks []seedCheck) {
 	const block = 32
+	at := make(map[*seedCheck]int, len(checks))
+	for i := range checks {
+		at[&checks[i]] = i
+	}
+	checked := make([]atomic.Int32, len(checks))
+	started := make([]atomic.Bool, (len(checks)+block-1)/block)
+	var failed atomic.Bool
+	t.Cleanup(func() {
+		if failed.Load() {
+			return
+		}
+		run, skip := flag.Lookup("test.run").Value.String(), flag.Lookup("test.skip").Value.String()
+		filtered := strings.Contains(run, "/") || skip != ""
+		bad, first := 0, -1
+		for i := range checked {
+			if checked[i].Load() != 1 && (started[i/block].Load() || !filtered) {
+				bad++
+				if first < 0 {
+					first = i
+				}
+			}
+		}
+		if bad > 0 {
+			t.Errorf("%s: %d of %d seeds not checked exactly once; %s (block %d) checked %d times",
+				name, bad, len(checks), checks[first].name, first/block+1, checked[first].Load())
+		}
+	})
 	for lo := 0; lo < len(checks); lo += block {
 		part := checks[lo:min(lo+block, len(checks))]
 		t.Run(fmt.Sprintf("%s %d", name, lo/block+1), func(t *testing.T) {
 			t.Parallel()
-			for _, c := range part {
+			started[lo/block].Store(true)
+			defer func() {
+				if t.Failed() {
+					failed.Store(true)
+				}
+			}()
+			for k := range part {
+				c := &part[k]
 				if _, err := keys.SeedFromWords(c.other); (err == nil) != c.keeps {
 					t.Fatalf("%s, %q in place of %q: %v, want the checksum kept %v", c.name, c.other[4], c.words[4], err, c.keeps)
 				}
@@ -156,6 +203,11 @@ func checkSeeds(t *testing.T, name string, checks []seedCheck) {
 				if _, err := keys.SeedFromWords(typo); !errors.Is(err, keys.ErrChecksum) {
 					t.Fatalf("%s, %q in place of %q: %v", c.name, typo[4], c.words[4], err)
 				}
+				i, ok := at[c]
+				if !ok {
+					t.Fatalf("%s: not an element of the checks", c.name)
+				}
+				checked[i].Add(1)
 			}
 		})
 	}

@@ -35,11 +35,13 @@ const (
 // access. A change (share), a reader that returns the error of the chain
 // (SetFlags) and a reader that does not (List) each warn that epoch 1 is
 // not loggable, that no member can repair it (share, revoke and sync do
-// not help), that the cause is usually a write to the data directory and
+// not help), that the cause is usually a write to the data directory (a
+// mailbox created as usual logs epoch 1 before its files get there) and
 // rarely a lost log entry or user.rec, and what the operator checks,
-// naming the mailbox directory; none names the remedy of the other
-// epochs. The reader's error says the same and still is store.ErrChain
-// and the error of an unloggable head. The results are those of today.
+// naming the mailbox directory; the warning is pinned in full (task
+// 45B). None names the remedy of the other epochs. The reader's error
+// says the same and still is store.ErrChain and the error of an
+// unloggable head. The results are those of today.
 func TestLogUnloggableEpochOneTexts(t *testing.T) {
 	f := newFixture(t)
 	id := plantUnloggableEpochOne(t, f)
@@ -49,11 +51,12 @@ func TestLogUnloggableEpochOneTexts(t *testing.T) {
 		t.Helper()
 		warnings := f.env.Warnings.Take()
 		warningWith(t, warnings,
-			fmt.Sprintf("WARNUNG: Epoche 1 von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden)", id),
-			"keine Vorgängerin", "hilft weder share noch revoke noch sync: das Postfach ist so nicht reparierbar.",
-			"Ursache ist in aller Regel ein Schreibzugriff ins Datenverzeichnis",
-			"seltener ein verlorener Logeintrag oder eine fehlende oder ungültige user.rec des Signierers.",
-			fmt.Sprintf("Zu prüfen (Betreiber): wer in mailboxes/%s/ geschrieben hat und ob die user.rec des Signierers fehlt oder ungültig ist.", id))
+			fmt.Sprintf("WARNUNG: Epoche 1 von %s ist nicht loggbar (sie verletzt eine Regel des Transparenzlogs und kann nie eingetragen werden); ", id)+
+				"da sie keine Vorgängerin hat, deren Mitglieder sie ersetzen könnten, hilft weder share noch revoke noch sync: das Postfach ist so nicht reparierbar. "+
+				"Ursache ist in aller Regel ein Schreibzugriff ins Datenverzeichnis "+
+				"(ein regulär angelegtes Postfach trägt Epoche 1 ins Log ein, bevor seine Dateien dorthin kommen), "+
+				"seltener ein verlorener Logeintrag oder eine fehlende oder ungültige user.rec des Signierers. "+
+				fmt.Sprintf("Zu prüfen (Betreiber): wer in mailboxes/%s/ geschrieben hat und ob die user.rec des Signierers fehlt oder ungültig ist.", id))
 		warningWith(t, warnings, fmt.Sprintf("WARNUNG: Epochenkette von %s bricht bei Epoche 1 ab:", id))
 		noWarningWith(t, warnings, "behebt das")
 		if t.Failed() {
@@ -98,8 +101,37 @@ func TestLogUnloggableEpochOneTexts(t *testing.T) {
 // n > 1 the texts stay those with the remedy of a member (healHead); the
 // texts of epoch 1 do not appear. The planted epoch has a wrong
 // prev_hash (ErrOrder for good), as in TestLogUnloggableHeadNonMember.
+// It is epoch 2 of a mailbox with only epoch 1 and the epoch after the
+// head of the mailbox of the fixture (task 45B): for n == 2 the error of
+// the chain at the end of the reader's error names epoch 1 ("epoch 2
+// does not name epoch 1"), so there "epoch 1" is looked for only in the
+// text before it; for n > 2 the whole error must not name epoch 1
+// (task 45B2).
 func TestLogUnloggableHeadTextsAfterOne(t *testing.T) {
+	t.Run("epoch 2", func(t *testing.T) { unloggableHeadTextsAfterOne(t, true) })
+	t.Run("after the head", func(t *testing.T) { unloggableHeadTextsAfterOne(t, false) })
+}
+
+// unloggableHeadTextsAfterOne is TestLogUnloggableHeadTextsAfterOne
+// for epoch 2 of a mailbox with only epoch 1 (second) or for the epoch
+// after the head of the mailbox of the fixture. CreateMailbox adds a
+// supply of epochs after epoch 1; a mailbox finished at the next start
+// (resumeMailboxes) has none, so its head is epoch 1.
+func unloggableHeadTextsAfterOne(t *testing.T, second bool) {
 	f := newFixture(t)
+	if second {
+		client.SetCrashHook(t, func(p string) bool { return p == "mailbox-logged" })
+		if _, err := f.u.Client.CreateMailbox("B"); !errors.Is(err, client.ErrCrashed) {
+			t.Fatal(err)
+		}
+		client.SetCrashHook(t, nil)
+		copies := newMailboxCopies(t, f.u.Dir)
+		if len(copies) != 1 {
+			t.Fatalf("copies %v", copies)
+		}
+		f.mbx = copies[0]
+		f.env.Reopen(f.u)
+	}
 	f.env.Clock.Advance(time.Minute)
 	ks := f.env.Keystore(f.u)
 	defer ks.Zero()
@@ -110,8 +142,8 @@ func TestLogUnloggableHeadTextsAfterOne(t *testing.T) {
 		t.Fatalf("planted epoch: %v", err)
 	}
 	n := headOf(t, f.env, f.mbx) + 1
-	if n < 2 {
-		t.Fatalf("head %d", n)
+	if n < 2 || second != (n == 2) {
+		t.Fatalf("head %d", n-1)
 	}
 	if err := store.MkdirAll(f.env.Store.EpochDir(f.mbx, n)); err != nil {
 		t.Fatal(err)
@@ -132,11 +164,22 @@ func TestLogUnloggableHeadTextsAfterOne(t *testing.T) {
 	var mail store.ID
 	rand.Read(mail[:])
 	_, err = c.SetFlags(f.mbx, mail, []string{"seen"}, nil)
-	if !errors.Is(err, store.ErrChain) || !errors.Is(err, client.ErrUnloggableHead) ||
-		!strings.Contains(err.Error(), fmt.Sprintf("epoch %d: client: the head epoch can never be logged; %s: ", n, remedyError)) {
+	if err == nil {
+		t.Fatal("flag: no error")
+	}
+	// The error of the chain that ends the reader's error (from
+	// checkEpoch) names epoch n-1; for n == 2 "epoch 1" is looked for
+	// only in the text up to it, for n > 2 in the whole error.
+	head := fmt.Sprintf("epoch %d: client: the head epoch can never be logged; %s: ", n, remedyError)
+	before, _, ok := strings.Cut(err.Error(), head)
+	if !errors.Is(err, store.ErrChain) || !errors.Is(err, client.ErrUnloggableHead) || !ok {
 		t.Fatalf("flag: %v", err)
 	}
-	if errors.Is(err, client.ErrUnloggableEpochOne) || epochOneWord.MatchString(err.Error()) ||
+	text := err.Error()
+	if n == 2 {
+		text = before + head
+	}
+	if errors.Is(err, client.ErrUnloggableEpochOne) || epochOneWord.MatchString(text) ||
 		strings.Contains(err.Error(), "first epoch") || strings.Contains(err.Error(), "predecessor") {
 		t.Fatalf("flag: the text of epoch 1 in %v", err)
 	}
