@@ -898,3 +898,13 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
 - Ein Prüfer von 41A rief `go vet` einmal ohne die Umgebungsvariablen auf; `/root/go/pkg/mod` blieb unverändert (Vorfall in 20-notes).
 
 **Wie es weitergeht:** (1) Antworten auf `docs/ENTSCHEIDUNGEN-OFFEN.md` (Teil D). (2) Danach je nach Antwort: 29B neu umsetzen (A3), Nr. 128 (A1), V2 (A2), die Punkte aus 27g; je Volllauf, Merge, Doku. (3) Kleiner Doku-Nachzug mit den offenen Hinweisen. (4) Das fremde Verzeichnis im Wurzelverzeichnis entfernen.
+
+## 18. Fortsetzung bis 09.12.2026, 10:00 Uhr MEZ (Anweisung 08.12.: „weiter bis morgen 10 Uhr. Suche weiter verbesserungen“ und „unbedingt auch auf quanten secure crypto umstellen“)
+
+- 20:21 UTC: Stopp-Auslöser für 09.12., 09:00 UTC und stündlicher Check-in (Minute 47) angelegt. Container frisch (uptime 0 min); Zweig und Scratchpad erhalten. Das fremde Verzeichnis `/TestCheckReleaseRelativeTMPDIR4280819366` liegt weiter im Wurzelverzeichnis (nicht gelöscht, siehe Abschnitt 17).
+- Bestand der Werkzeuge: Go 1.26.10 hat `crypto/hpke` mit `MLKEM768X25519` (KEM-ID 0x647a) und `crypto/mlkem`; ML-DSA nur intern. Go 1.27.5 (linux/amd64 auf dem Proxy) hat `crypto/mldsa` (FIPS 204; `NewPrivateKey(params, seed)` mit 32-Byte-Seed, `SignDeterministic`, `Options` mit Kontext). `golang.org/x/crypto` v0.60.0 hat kein eigenes ML-DSA.
+- **Entscheidungen des Auftraggebers (08.12., per Rückfrage):**
+  - **Umfang:** „Beides, Go 1.27“: zuerst die Verschlüsselung hybrid ML-KEM-768 + X25519 (Suite 2 nach 3.5), danach Signaturen hybrid Ed25519 + ML-DSA-65 mit `crypto/mldsa`; dafür Wechsel der Werkzeugkette von Go 1.26.10 auf Go 1.27.x. Keine Fremdbibliothek.
+  - **Freigabe:** „Ja, additiv“: `internal/keys`, `internal/envelope`, `internal/rec` (bei Bedarf `internal/shamir`) dürfen geändert und Formate erweitert werden; die Phase-0-Vektoren (Suite 1) bleiben byte-gleich, die neue Suite bekommt neue Vektoren, bestehende Daten bleiben lesbar.
+- Auftrag 50 (Bestandsaufnahme und Entwurf `docs/PQ-ENTWURF.md`, kein Code) angelegt (6649c89) und gestartet.
+- Probelauf: der unveränderte Stand 6649c89 als Volllauf unter Go 1.27.5 (`fr-g127`, eigener Cache `gocache127`), um Brüche durch den Wechsel der Werkzeugkette früh zu sehen. Die Werkzeugkette go1.27.5 wurde dafür in den Modul-Cache geladen.
