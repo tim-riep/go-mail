@@ -21,9 +21,11 @@ Eine Lauftabelle lässt sich aus den Rohdaten ohne neue Messung wieder erzeugen:
 **Befehl.** Beide Läufe, aus der Wurzel des Repositorys:
 
 ```sh
-export GOTOOLCHAIN=go1.26.10 GOMAIL_BENCH_MIN_FREE=0.1
+export GOTOOLCHAIN=go1.27.5 GOMAIL_BENCH_MIN_FREE=0.1
 scripts/bench.sh -count 5 -maxload 0.5 -o tabelle.md -raw raw.txt
 ```
+
+Gemessen wurde mit `GOTOOLCHAIN=go1.26.10` (Kopfzeilen `env:` und `goversion:` der Rohdaten). Seit Auftrag 53 verlangt `go.mod` Go 1.27, unter go1.26.10 bricht jeder `go`-Befehl ab; der Befehl nennt deshalb go1.27.5, und eine Messung damit ist eine Messung mit einer anderen Werkzeugkette.
 
 `bench.sh` startet fünf Gruppen nacheinander, jede in einem eigenen `go test`-Prozess:
 
@@ -44,6 +46,8 @@ mit `<Gruppe>` = `^BenchmarkReceive$`, `^BenchmarkSync$`, `^BenchmarkIndex$` (je
 | Datenverzeichnis der Messung | `/tmp` (`TMPDIR` nicht gesetzt, kein `-dir`), ext4 auf `/dev/vda` (virtio), Optionen `relatime,discard,resv_strict,resuid=65534` |
 | Platz | 252 GiB, davon 10,8 % belegt (27,3 GiB, `Free` 58 891 500 von 66 053 021 Blöcken) und 11,1 GiB für Benutzer verfügbar (`Available` 2 917 378 Blöcke, 4,4 %); der übrige freie Platz (213,5 GiB) ist Reserve des Dateisystems (`resv_strict`). Am 3. November: 14,5 % belegt, 1,91 GiB für Benutzer verfügbar (`Available` 499 747 Blöcke, 0,76 %) |
 | Go | `go1.26.10 linux/amd64`, `GOAMD64=v1` |
+
+Alle Werte dieses Dokuments sind unter go1.26.10 gemessen (Stand vor Auftrag 53).
 
 **Code-Stand.** Gemessen wurde im Worktree dieses Auftrags auf der Zusammenführung des Arbeitsbranchs (44cff6a, Stand nach D93 und Auftrag 21) mit dem Messcode aus Auftrag 17 (`internal/bench`, `scripts/bench.sh`). Die Lauftabellen und `umgebung.txt` nennen dafür den Worktree-Commit 14bf604 ohne lokale Änderungen. Diese Kennung gibt es nach dem Zusammenfassen der Commits nicht mehr; nachprüfbar ist der Stand über die Bäume des Commits, der dieses Dokument einführt. Dieser Commit heißt unten `<commit>`; man findet ihn mit
 

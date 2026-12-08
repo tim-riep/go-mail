@@ -2,7 +2,7 @@
 
 Diese Vorgaben gelten wörtlich für jedes Arbeitspaket (Abschnitt 5 des Orchestrierungsauftrags):
 
-* Go 1.27 (seit Auftrag 53; vorher 1.26), nur Standardbibliothek plus `golang.org/x/crypto`, `golang.org/x/mod`, `golang.org/x/text` in fest vorgegebenen Versionen
+* Go 1.27, nur Standardbibliothek plus `golang.org/x/crypto`, `golang.org/x/mod`, `golang.org/x/text` in fest vorgegebenen Versionen
 * keine eigenen kryptografischen Primitive, Zufall nur aus `crypto/rand`
 * kein `panic` bei fremden Eingaben, Längen vor jeder Speicherreservierung prüfen, fail closed, Fehler über `errors.Is`
 * kein Klartext von Mails, Headern, Betreffs oder Suchbegriffen auf der Platte, in Logs oder in Fehlermeldungen

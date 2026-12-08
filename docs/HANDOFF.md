@@ -231,7 +231,7 @@ scripts/           bench.sh (Messungen), two-host-test.sh (Test nach 9.1)
 
 PLAN 9.3 nennt ein Paket `search`. Die Suche liegt in `internal/client` (`Search` in `search.go`, `Index` in `index.go`), weil sie die Schlüssel und Prüfregeln des Clients braucht; die Begriffsregeln liegen in `internal/terms`.
 
-Abhängigkeiten im Produktivcode: `envelope -> keys -> rec`; `shamir -> keys`; `words -> keys`; `store -> envelope, keys, rec`; `translog -> keys, rec, store`; `witness -> translog, store, keys, rec`; `loghttp -> translog, witness`; `terms -> store`; `ingest -> smtpd, store, envelope, keys, terms, translog`; `client -> store, envelope, keys, rec, shamir, terms, translog, words`; `ceremony -> keys, shamir, store, translog, witness, words`. `smtpd` hängt von keinem Paket des Projekts ab. Nur Standardbibliothek und `golang.org/x/crypto` v0.58.0, `golang.org/x/mod` v0.42.0 (`sumdb/tlog`, `sumdb/note`), `golang.org/x/text` v0.43.0 (`go.mod`); `x/sys` nur indirekt. Go 1.26, getestet mit 1.26.10 (`GOTOOLCHAIN=go1.26.10`).
+Abhängigkeiten im Produktivcode: `envelope -> keys -> rec`; `shamir -> keys`; `words -> keys`; `store -> envelope, keys, rec`; `translog -> keys, rec, store`; `witness -> translog, store, keys, rec`; `loghttp -> translog, witness`; `terms -> store`; `ingest -> smtpd, store, envelope, keys, terms, translog`; `client -> store, envelope, keys, rec, shamir, terms, translog, words`; `ceremony -> keys, shamir, store, translog, witness, words`. `smtpd` hängt von keinem Paket des Projekts ab. Nur Standardbibliothek und `golang.org/x/crypto` v0.58.0, `golang.org/x/mod` v0.42.0 (`sumdb/tlog`, `sumdb/note`), `golang.org/x/text` v0.43.0 (`go.mod`); `x/sys` nur indirekt. Go 1.27 (`go.mod`: `go 1.27.0`, `toolchain go1.27.5`), getestet mit 1.27.5 (`GOTOOLCHAIN=go1.27.5`); vor Auftrag 53 Go 1.26, getestet mit 1.26.10 (DECISIONS D02 mit Nachtrag 53).
 
 ## Bauen und testen
 
@@ -253,7 +253,7 @@ go vet ./...
 go vet -tags gomail_dev,gomail_test ./...
 GOOS=openbsd go vet ./...                                           # ebenso freebsd, netbsd, dragonfly, darwin
 go test ./...                                                       # Lauf 1: Produktionsbuild
-go test -tags gomail_dev ./cmd/gomailctl                            # Lauf 2: TestKeygenPipeProduction
+go test -tags gomail_dev -run '^TestKeygenPipeProduction$' ./cmd/gomailctl  # Lauf 2: TestKeygenPipeProduction
 go test -race -p 2 -tags gomail_dev,gomail_test -timeout 60m ./...  # Lauf 3
 GOARCH=386 go test -p 2 -tags gomail_dev,gomail_test -timeout 60m ./...
 go test -run '^$' -fuzz '^FuzzX$' -fuzztime 10m ./internal/<paket>  # je Fuzz-Ziel
@@ -261,7 +261,7 @@ scripts/two-host-test.sh --local …                                 # Test nach
 scripts/bench.sh                                                    # Messungen (D77)
 ```
 
-`-race` gibt es auf 386 nicht. Der Standard von `go test -timeout` ist 10 Minuten; `internal/client` braucht länger, daher jeder Lauf über das ganze Modul oder über `internal/client` mit `-timeout 60m`. Unter fremder Last ist auch das knapp: `internal/client` brauchte unter `-race` mit Tags bei geteilten CPUs bis 3401 s, also etwa 57 Minuten (Lauf des Implementierers von 20e, `docs/tasks/20-notes.md` „Aus 20e“); im Volllauf auf cb2344c (20b, Worktree-Commit, Zuordnung oben) scheiterten beide `client`-Schritte an einer Grenze von 40 Minuten unter Last 10 und bestanden mit 60 Minuten (ORCHESTRATION Abschnitt 6). Abschlussläufe deshalb möglichst ohne parallele Last. Der Abschluss-Volllauf auf 9ad24a5 lief neben anderen Läufen mit `nice -n 19` und bestand mit `-timeout 60m` (2178 s für `internal/client` mit Tags, Abschnitt „Laufzeiten“).
+Lauf 2 nur mit `-run`: Ohne `gomail_test` überspringen sich die übrigen Tests von `cmd/gomailctl` nicht (`testenv` braucht nur `gomail_dev`), der Client nimmt den Entwicklungs-Pin aber nur in einem Build mit `gomail_test` an (`cmd/gomailctl/devpin_tagged.go`, `client.ErrDevIdentity`). Über das ganze Paket scheitern deshalb die Tests, die den Pin brauchen (auf e23a4dc und auf 8faee64 dieselben 17 Tests mit `client.ErrDevIdentity`; Auftrag 53 und seine Prüfung); die Ursache liegt in den Tags, nicht im Code. `-race` gibt es auf 386 nicht. Der Standard von `go test -timeout` ist 10 Minuten; `internal/client` braucht länger, daher jeder Lauf über das ganze Modul oder über `internal/client` mit `-timeout 60m`. Unter fremder Last ist auch das knapp: `internal/client` brauchte unter `-race` mit Tags bei geteilten CPUs bis 3401 s, also etwa 57 Minuten (Lauf des Implementierers von 20e, `docs/tasks/20-notes.md` „Aus 20e“); im Volllauf auf cb2344c (20b, Worktree-Commit, Zuordnung oben) scheiterten beide `client`-Schritte an einer Grenze von 40 Minuten unter Last 10 und bestanden mit 60 Minuten (ORCHESTRATION Abschnitt 6). Abschlussläufe deshalb möglichst ohne parallele Last. Der Abschluss-Volllauf auf 9ad24a5 lief neben anderen Läufen mit `nice -n 19` und bestand mit `-timeout 60m` (2178 s für `internal/client` mit Tags, Abschnitt „Laufzeiten“).
 
 ### Laufzeiten (Richtwerte, 4 Kerne)
 
@@ -326,7 +326,7 @@ var ErrBadType, ErrTruncated, ErrFieldOrder, ErrUnknownField, ErrBadLength, ErrT
 - `rec.Kind` ist die Feldart und hat nichts mit `envelope.Kind` (Dateiart) zu tun.
 
 ### Grenzen
-- Keine Normalisierungsfunktion, nur die Prüfung über `golang.org/x/text/unicode/norm` (Unicode 15.0.0 in v0.43.0). Die UTF-8-Prüfung bleibt getrennt, weil `x/text` ungültige Bytes als normalisiert meldet. Beim Anheben von `x/text` die Unicode-Version beachten: Strings, die unter einer neueren Version anders normalisieren, würden von älteren Clients abgelehnt.
+- Keine Normalisierungsfunktion, nur die Prüfung über `golang.org/x/text/unicode/norm`. Die Unicode-Version hängt an der Werkzeugkette, nicht an der `go`-Zeile: `x/text` v0.43.0 wählt seine Tabellen per Build-Tag, Unicode 15.0.0 unter Go vor 1.27 (`tables15.0.0.go`, `//go:build !go1.27`), 17.0.0 ab Go 1.27 (`tables17.0.0.go`, `//go:build go1.27`). Mit Go 1.27.5 gilt also Unicode 17.0.0, dieselbe Version wie `unicode.Version`. Die UTF-8-Prüfung bleibt getrennt, weil `x/text` ungültige Bytes als normalisiert meldet. Beim Anheben von `x/text` und bei jedem Wechsel der Werkzeugkette die Unicode-Version ausdrücklich prüfen (`norm.Version` und `unicode.Version` vorher und nachher; `TestUnicodeVersion` meldet nur eine Abweichung der beiden voneinander, keinen Wechsel): Ein Build mit neuerer Unicode-Version lehnt Strings ab, die ein Build mit älterer als NFC angenommen und geschrieben hat, wenn sie Zeichen enthalten, die erst in der neueren Version kanonisch zusammensetzbar sind (zerlegte Form); umgekehrt nicht, weil die ältere Version solche Zeichen als nicht zugewiesen und damit normalisiert behandelt. Der Wechsel von 15.0.0 auf 17.0.0 mit Go 1.27 ist hingenommen (DECISIONS D95).
 - Kein streamendes Dekodieren; Eingaben sind Byte-Slices bis `MaxRecordSize`.
 
 ## keys
