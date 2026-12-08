@@ -1,0 +1,542 @@
+From 795ec1b05e184a4446da5ed985cc1b2cb190facc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 22:55:01 +0000
+Subject: [PATCH] store, smtpd, gomail-server: JSONError for every error,
+ sharper shutdown tests
+
+Follow-up to the reviews of 52b and 54.
+
+store.JSONError looks at the error of json.Unmarshal only by its type,
+with a nil check per case, and calls no method of an error it does not
+know: under Go 1.27 errors.As called the Unwrap of a typed nil
+*json.UnmarshalTypeError and panicked (review 54-1 N1). A wrapped error
+is "JSON not decodable"; json.Unmarshal does not wrap its own. "JSON
+ends early" only at the real end of the input, not when the last octet
+is the wrong one (review 54-1 N2); the text of encoding/json is compared
+internally and never passed on.
+
+Tests: the delivery of a session aborting at shutdown sees the server
+lock still held (review 52b-1 N1); TestClientNotReading writes its
+commands before the server accepts the connection, so no read timeout
+can end the session in place of the write deadline (review 52b-2 2b-1);
+TestPartLenCapped drops octets kept before the line became too long
+(2b-2); a log listener closed from outside ends the SMTP sessions
+before serve returns (2b-4, with the test hook logListenHook, nil in
+production); the comment of TestRefusalHelperBeforeClose says what it
+covers (2b-3).
+
+Task: docs/tasks/55-nachschliff-smtpd-json.md
+---
+ cmd/gomail-server/main.go             |  8 +++
+ cmd/gomail-server/shutdown52_test.go  | 12 +++-
+ cmd/gomail-server/shutdown52b_test.go | 19 ++++--
+ cmd/gomail-server/shutdown55_test.go  | 56 ++++++++++++++++++
+ internal/smtpd/fixes52_test.go        | 84 ++++++++++++++++++---------
+ internal/smtpd/fixes52b_test.go       | 43 +++++++++-----
+ internal/store/jsonerr.go             | 38 +++++++++---
+ internal/store/jsonerr54_test.go      | 55 +++++++++++++-----
+ 8 files changed, 242 insertions(+), 73 deletions(-)
+ create mode 100644 cmd/gomail-server/shutdown55_test.go
+
+diff --git a/cmd/gomail-server/main.go b/cmd/gomail-server/main.go
+index 833d4da..34a08d3 100644
+--- a/cmd/gomail-server/main.go
++++ b/cmd/gomail-server/main.go
+@@ -571,6 +571,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready)
+ 		ln.Close()
+ 		return fail(stderr, err)
+ 	}
++	if logListenHook != nil {
++		logListenHook(lln)
++	}
+ 	logAddr := lln.Addr().String()
+ 	logger.Info("log listening", "addr", logAddr)
+ 	hs := loghttp.NewHTTPServer(side)
+@@ -625,6 +628,11 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready)
+ // that ends slowly).
+ var serveHook func(ln net.Listener, b smtpd.Backend) smtpd.Backend
+ 
++// logListenHook, if set, sees the listener of the log side of serve; nil
++// in production, set only by tests of this package (task 55: a log
++// listener closed from outside).
++var logListenHook func(lln net.Listener)
++
+ // openLogSide checks platform/ against the pin read by readPin
+ // (checkPlatformPin), opens the operator log of the pin (identity list
+ // ids, revocation list rev) and the log
+diff --git a/cmd/gomail-server/shutdown52_test.go b/cmd/gomail-server/shutdown52_test.go
+index 1ebe122..86ae073 100644
+--- a/cmd/gomail-server/shutdown52_test.go
++++ b/cmd/gomail-server/shutdown52_test.go
+@@ -20,11 +20,14 @@ import (
+ //
+ // The session is in DATA, and its delivery takes a second to abort (task
+ // 52b, review 52-1 R3): serve must have waited for that, not only for
+-// the connections to be closed.
++// the connections to be closed. The server lock is still held when the
++// abort ends (task 55, review 52b-1 N1).
+ func TestServeStopsSessionsFirst(t *testing.T) {
+ 	s := newLogSetup(t)
+-	aborted := make(chan struct{})
+-	setServeHook(t, func(net.Listener, smtpd.Backend) smtpd.Backend { return slowAbortBackend{aborted: aborted} })
++	aborted, locked := make(chan struct{}), make(chan error, 1)
++	setServeHook(t, func(net.Listener, smtpd.Backend) smtpd.Backend {
++		return slowAbortBackend{aborted: aborted, st: s.st, locked: locked}
++	})
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	defer cancel()
+ 	addrs := make(chan string, 1)
+@@ -78,6 +81,9 @@ func TestServeStopsSessionsFirst(t *testing.T) {
+ 	default:
+ 		t.Fatal("serve returned before the session had aborted its delivery")
+ 	}
++	if err := <-locked; err != nil {
++		t.Fatalf("server lock released while the session was still aborting its delivery: %v", err)
++	}
+ 	c.SetReadDeadline(time.Now().Add(time.Second))
+ 	if line, err := r.ReadString('\n'); err == nil || isTimeout(err) {
+ 		t.Fatalf("session still open after serve returned: %q, %v", line, err)
+diff --git a/cmd/gomail-server/shutdown52b_test.go b/cmd/gomail-server/shutdown52b_test.go
+index 4d5aec1..b32317e 100644
+--- a/cmd/gomail-server/shutdown52b_test.go
++++ b/cmd/gomail-server/shutdown52b_test.go
+@@ -22,27 +22,36 @@ func setServeHook(t *testing.T, h func(net.Listener, smtpd.Backend) smtpd.Backen
+ }
+ 
+ // slowAbortBackend takes every mail and recipient (whatever the free
+-// space of the host) and opens deliveries that take a second to abort;
+-// aborted is closed when an Abort has returned.
++// space of the host) and opens deliveries that take a second to abort.
++// At the end of an Abort, locked receives whether the server lock of st
++// is still held (nil: held), then aborted is closed.
+ type slowAbortBackend struct {
+ 	aborted chan struct{}
++	st      *store.Store
++	locked  chan error // buffered
+ }
+ 
+ func (slowAbortBackend) Accepting() error       { return nil }
+ func (slowAbortBackend) Recipient(string) error { return nil }
+ 
+ func (b slowAbortBackend) Begin(smtpd.Session, string, []string) (smtpd.Delivery, error) {
+-	return slowAbort{aborted: b.aborted}, nil
++	return slowAbort{b}, nil
+ }
+ 
+-type slowAbort struct{ aborted chan struct{} }
++type slowAbort struct{ b slowAbortBackend }
+ 
+ func (slowAbort) Write(p []byte) (int, error) { return len(p), nil }
+ func (slowAbort) Commit() error               { return errors.New("not in this test") }
+ 
+ func (d slowAbort) Abort() {
+ 	time.Sleep(time.Second)
+-	close(d.aborted)
++	// The deliveries end before the server lock is released (9.1,
++	// task 55, review 52b-1 N1).
++	select {
++	case d.b.locked <- d.b.st.CheckPeerLock(store.RoleServer):
++	default:
++	}
++	close(d.b.aborted)
+ }
+ 
+ // startServe runs serve for s until cancel is called and returns the
+diff --git a/cmd/gomail-server/shutdown55_test.go b/cmd/gomail-server/shutdown55_test.go
+new file mode 100644
+index 0000000..d773f9c
+--- /dev/null
++++ b/cmd/gomail-server/shutdown55_test.go
+@@ -0,0 +1,56 @@
++package main
++
++import (
++	"bufio"
++	"errors"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/tim-riep/go-mail/internal/smtpd"
++	"github.com/tim-riep/go-mail/internal/store"
++)
++
++// TestServeLogListenerGone (task 55, review 52b-2 2b-4): when the log
++// side stops serving because its listener is gone (closed by someone
++// else), serve closes the SMTP server before it returns: the open
++// session ends and the server lock is free.
++func TestServeLogListenerGone(t *testing.T) {
++	s := newLogSetup(t)
++	lns, llns := make(chan net.Listener, 1), make(chan net.Listener, 1)
++	setServeHook(t, func(ln net.Listener, b smtpd.Backend) smtpd.Backend { lns <- ln; return b })
++	logListenHook = func(lln net.Listener) { llns <- lln }
++	t.Cleanup(func() { logListenHook = nil })
++	var serr lockedBuffer
++	addr, _, _, done := startServe(t, s, &serr)
++	c, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	r := bufio.NewReader(c)
++	c.SetDeadline(time.Now().Add(10 * time.Second))
++	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
++		t.Fatalf("greeting %q, %v", line, err)
++	}
++	(<-llns).Close()
++	select {
++	case code := <-done:
++		if code != 1 {
++			t.Fatalf("serve: %d %s", code, serr.String())
++		}
++	case <-time.After(30 * time.Second):
++		// Without srv.Close serve waits for the SMTP server for
++		// ever; closing its listener lets the test end.
++		(<-lns).Close()
++		t.Fatal("serve did not stop")
++	}
++	c.SetReadDeadline(time.Now().Add(time.Second))
++	if line, err := r.ReadString('\n'); err == nil || isTimeout(err) {
++		t.Fatalf("session still open after serve returned: %q, %v", line, err)
++	}
++	if err := s.st.CheckPeerLock(store.RoleServer); !errors.Is(err, store.ErrPeerLock) {
++		t.Fatalf("server lock after serve returned: %v", err)
++	}
++}
+diff --git a/internal/smtpd/fixes52_test.go b/internal/smtpd/fixes52_test.go
+index 212c734..c92d009 100644
+--- a/internal/smtpd/fixes52_test.go
++++ b/internal/smtpd/fixes52_test.go
+@@ -336,56 +336,86 @@ func TestReplyWriteDeadlines(t *testing.T) {
+ // smallSendListener gives each accepted connection the smallest send
+ // buffer the kernel allows, so that a session whose replies are not read
+ // is stuck in a write after a few kilobytes, however loaded the host.
+-type smallSendListener struct{ net.Listener }
++// Accept waits until gate is closed; each accepted connection is sent
++// on conns (buffered), its Close closes closed.
++type smallSendListener struct {
++	net.Listener
++	gate  chan struct{}
++	conns chan *closeConn
++}
+ 
+ func (l smallSendListener) Accept() (net.Conn, error) {
++	<-l.gate
+ 	c, err := l.Listener.Accept()
+-	if err == nil {
+-		c.(*net.TCPConn).SetWriteBuffer(1)
++	if err != nil {
++		return nil, err
++	}
++	c.(*net.TCPConn).SetWriteBuffer(1)
++	cc := &closeConn{Conn: c, closed: make(chan struct{})}
++	select {
++	case l.conns <- cc:
++	default:
+ 	}
+-	return c, err
++	return cc, nil
++}
++
++type closeConn struct {
++	net.Conn
++	once   sync.Once
++	closed chan struct{}
++}
++
++func (c *closeConn) Close() error {
++	c.once.Do(func() { close(c.closed) })
++	return c.Conn.Close()
+ }
+ 
+ // TestClientNotReading (task 51 F2): a client that sends commands and
+ // never reads the replies loses its session once a reply cannot be
+ // written within the command timeout; Close is not needed.
+ //
+-// The client's first write (60 KB of NOOP) lands in the server's receive
+-// buffer at once, and the replies to a fraction of it fill the small
+-// buffers on the way back: the session is stuck in a write without the
+-// client having to run again, so a read timeout (client descheduled
+-// under load) cannot end it in its place (task 52b, review 52-2 N2).
++// The client writes 30 KB of NOOP before the server accepts the
++// connection: they wait in the server's receive buffer when the session
++// starts, and the replies to a fraction of them fill the small buffers
++// on the way back. The session is stuck in a write without the client
++// having to run again, and it never waits for a command, so a read
++// timeout (client descheduled under load) cannot end it in place of the
++// write deadline (task 52b, review 52-2 N2; task 55, review 52b-2 2b-1).
+ // Without the write deadline it would stay stuck until Close.
+ func TestClientNotReading(t *testing.T) {
+ 	ln, err := net.Listen("tcp", "127.0.0.1:0")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
++	l := smallSendListener{Listener: ln, gate: make(chan struct{}), conns: make(chan *closeConn, 1)}
+ 	s := NewServer(Config{CommandTimeout: time.Second}, newFake("info@x.example"))
+-	go s.Serve(smallSendListener{ln})
++	go s.Serve(l)
+ 	t.Cleanup(func() { s.Close() })
++	accept := sync.OnceFunc(func() { close(l.gate) })
++	t.Cleanup(accept)
+ 	c, err := net.Dial("tcp", ln.Addr().String())
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	defer c.Close()
+ 	c.(*net.TCPConn).SetReadBuffer(1)
+-	// The greeting: the session runs (s.total counts it). No reply is
+-	// read after it.
+-	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+-	if line, err := bufio.NewReader(c).ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
+-		t.Fatalf("greeting %q, %v", line, err)
+-	}
+-	go func() {
+-		chunk := []byte(strings.Repeat("NOOP\r\n", 10000))
+-		c.SetWriteDeadline(time.Now().Add(20 * time.Second))
+-		for {
+-			if _, err := c.Write(chunk); err != nil {
+-				return
+-			}
++	c.SetWriteDeadline(time.Now().Add(10 * time.Second))
++	if _, err := c.Write([]byte(strings.Repeat("NOOP\r\n", 5000))); err != nil {
++		t.Fatal(err)
++	}
++	accept()
++	select {
++	case sc := <-l.conns:
++		select {
++		case <-sc.closed:
++		case <-time.After(15 * time.Second):
++			t.Fatal("a session whose client does not read is still held")
+ 		}
+-	}()
+-	deadline := time.Now().Add(15 * time.Second)
++	case <-time.After(10 * time.Second):
++		t.Fatal("not accepted")
++	}
++	// The session has let go of its place.
++	deadline := time.Now().Add(5 * time.Second)
+ 	for {
+ 		s.mu.Lock()
+ 		n := s.total
+@@ -394,9 +424,9 @@ func TestClientNotReading(t *testing.T) {
+ 			break
+ 		}
+ 		if time.Now().After(deadline) {
+-			t.Fatal("a session whose client does not read is still held")
++			t.Fatalf("%d sessions after the connection was closed", n)
+ 		}
+-		time.Sleep(20 * time.Millisecond)
++		time.Sleep(5 * time.Millisecond)
+ 	}
+ }
+ 
+diff --git a/internal/smtpd/fixes52b_test.go b/internal/smtpd/fixes52b_test.go
+index 71f2ade..199eada 100644
+--- a/internal/smtpd/fixes52b_test.go
++++ b/internal/smtpd/fixes52b_test.go
+@@ -161,18 +161,30 @@ func TestAcceptBackoffReset(t *testing.T) {
+ // line kept across read errors stays at MaxLineLen+1 however long the
+ // line gets, so that it cannot wrap (int is 32 bits on 386) and let the
+ // line grow again; the octets are not kept.
++//
++// The second script keeps 500 octets of the line first: when the line
++// becomes too long they are dropped as well (task 55, review 52b-2 2b-2).
+ func TestPartLenCapped(t *testing.T) {
+-	c := &scriptConn{in: []byte(strings.Repeat("x", 5*MaxLineLen)), splits: []int{2 * MaxLineLen, 5 * MaxLineLen},
+-		now: time.Unix(1_800_000_000, 0), jump: time.Second}
+-	cfg := Config{Hostname: "script", Now: c.Now}.withDefaults()
+-	s := newSession(cfg, newFake(), nil, c, "192.0.2.1")
+-	for _, want := range []int{2 * MaxLineLen, 3 * MaxLineLen} {
+-		_, n, err := s.readLine()
+-		if !isTimeout(err) || n != want {
+-			t.Fatalf("readLine: %d octets, %v; want %d and a timeout", n, err, want)
+-		}
+-		if s.partLen != MaxLineLen+1 || s.part != nil {
+-			t.Fatalf("after %d octets: partLen %d, %d octets kept", n, s.partLen, len(s.part))
++	type step struct{ n, partLen, kept int }
++	for _, tc := range []struct {
++		splits []int
++		steps  []step
++	}{
++		{[]int{2 * MaxLineLen, 5 * MaxLineLen}, []step{{2 * MaxLineLen, MaxLineLen + 1, 0}, {3 * MaxLineLen, MaxLineLen + 1, 0}}},
++		{[]int{500, 1100, 5 * MaxLineLen}, []step{{500, 500, 500}, {600, MaxLineLen + 1, 0}, {5*MaxLineLen - 1100, MaxLineLen + 1, 0}}},
++	} {
++		c := &scriptConn{in: []byte(strings.Repeat("x", 5*MaxLineLen)), splits: tc.splits,
++			now: time.Unix(1_800_000_000, 0), jump: time.Second}
++		cfg := Config{Hostname: "script", Now: c.Now}.withDefaults()
++		s := newSession(cfg, newFake(), nil, c, "192.0.2.1")
++		for _, want := range tc.steps {
++			_, n, err := s.readLine()
++			if !isTimeout(err) || n != want.n {
++				t.Fatalf("%v: readLine: %d octets, %v; want %d and a timeout", tc.splits, n, err, want.n)
++			}
++			if s.partLen != want.partLen || len(s.part) != want.kept || (want.kept == 0) != (s.part == nil) {
++				t.Fatalf("%v: after %d octets: partLen %d, %d octets kept; want %d, %d", tc.splits, n, s.partLen, len(s.part), want.partLen, want.kept)
++			}
+ 		}
+ 	}
+ }
+@@ -224,9 +236,12 @@ func (c *flagConn) SetWriteDeadline(time.Time) error { return nil }
+ // TestRefusalHelperBeforeClose (task 52b, review 52-2 N4): the helper
+ // answering a connection above the limit is added to the wait group
+ // before handle leaves the lock, so Close waits for it even when Close
+-// comes between the decision and the helper's start (here: while handle
+-// logs the refusal). Close must not return before the helper has closed
+-// the connection.
++// comes between the decision and the helper's start. The test reaches
++// one point of that window: Close while handle logs the refusal; Close
++// must not return before the helper has closed the connection. Between
++// the Unlock and the log line no call goes through an interface, so a
++// test cannot stop handle there: an Add placed right after the Unlock
++// would pass (task 55, review 52b-2 2b-3; excluded by reading only).
+ func TestRefusalHelperBeforeClose(t *testing.T) {
+ 	h := &gateHandler{msg: "smtp connection refused", reached: make(chan struct{}), release: make(chan struct{}),
+ 		wait: 300 * time.Millisecond}
+diff --git a/internal/store/jsonerr.go b/internal/store/jsonerr.go
+index e881b36..d64efbf 100644
+--- a/internal/store/jsonerr.go
++++ b/internal/store/jsonerr.go
+@@ -2,7 +2,6 @@ package store
+ 
+ import (
+ 	"encoding/json"
+-	"errors"
+ 	"strconv"
+ )
+ 
+@@ -14,16 +13,37 @@ import (
+ // bytes. Keys and values of stored files can be addresses
+ // (addresses.json); Field, Value, map keys and input bytes are never
+ // part of the description.
++//
++// JSONError is safe for every error value (task 55): it looks at err
++// only by its type, with a nil check for each case, and calls no method
++// of an error it does not know. errors.As would call Unwrap and As
++// along the chain, and a typed nil can panic there: since Go 1.27
++// (*json.UnmarshalTypeError).Unwrap reads its receiver. json.Unmarshal
++// returns its errors unwrapped; a wrapped error, a typed nil and any
++// other error are "JSON not decodable".
+ func JSONError(data []byte, err error) string {
+-	var se *json.SyntaxError
+-	var te *json.UnmarshalTypeError
+-	switch {
+-	case errors.As(err, &se) && se != nil && se.Offset >= int64(len(data)):
+-		return "JSON ends early"
+-	case errors.As(err, &se) && se != nil:
+-		return "JSON syntax error at byte offset " + strconv.FormatInt(se.Offset, 10)
+-	case errors.As(err, &te):
++	switch e := err.(type) {
++	case *json.SyntaxError:
++		if e == nil {
++			break
++		}
++		// Only the end of the input ends early, not a wrong last
++		// octet (an offset counts the octet in error, so it is
++		// len(data) as well). The text of encoding/json is compared
++		// here and never passed on.
++		if e.Offset >= int64(len(data)) && e.Error() == unexpectedEnd {
++			return "JSON ends early"
++		}
++		return "JSON syntax error at byte offset " + strconv.FormatInt(e.Offset, 10)
++	case *json.UnmarshalTypeError:
++		if e == nil {
++			break
++		}
+ 		return "JSON value of the wrong type"
+ 	}
+ 	return "JSON not decodable"
+ }
++
++// unexpectedEnd is the text of the syntax error of encoding/json at the
++// end of the input (the same in Go 1.26 and Go 1.27).
++const unexpectedEnd = "unexpected end of JSON input"
+diff --git a/internal/store/jsonerr54_test.go b/internal/store/jsonerr54_test.go
+index 4ad4a40..ead8e25 100644
+--- a/internal/store/jsonerr54_test.go
++++ b/internal/store/jsonerr54_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io/fs"
+ 	"os"
+ 	"regexp"
+ 	"strings"
+@@ -29,6 +30,9 @@ var jsonErrCases = []struct {
+ 	{"trailing", `{"addresses":{"a@b.example":"x"}} secret.person@example.net`, "^JSON syntax error at byte offset 35$"},
+ 	{"end in key", `{"addresses":{"secret.person@example.net"`, "^JSON ends early$"},
+ 	{"end after value", `{"addresses":{"secret.person@example.net":"x"}`, "^JSON ends early$"},
++	// The last octet is wrong, the input does not end early (task 55,
++	// review 54-1 N2).
++	{"brace too many", `{"addresses":{"secret.person@example.net":"x"}}}`, "^JSON syntax error at byte offset 48$"},
+ }
+ 
+ // noContent fails unless msg holds no part of the damaged files.
+@@ -67,26 +71,47 @@ func TestLoadAddressesErrorNoContent(t *testing.T) {
+ }
+ 
+ func TestJSONError(t *testing.T) {
+-	data := []byte(`{"a":`)
+-	var v map[string]string
+-	err := json.Unmarshal([]byte(`{"a":1}`), &v)
++	unmarshal := func(data string) error {
++		var v map[string]string
++		return json.Unmarshal([]byte(data), &v)
++	}
++	syntax, end, extra, wrongType := unmarshal(`{"a":x}`), unmarshal(`{"a":`), unmarshal(`{"a":"x"}}`), unmarshal(`{"a":1}`)
++	cut := unmarshal(`{"a":"\u12`)
+ 	for _, tc := range []struct {
++		data string
+ 		err  error
+ 		want string
+ 	}{
+-		{&json.SyntaxError{Offset: 3}, "JSON syntax error at byte offset 3"},
+-		{&json.SyntaxError{Offset: 5}, "JSON ends early"},
+-		{&json.SyntaxError{Offset: 6}, "JSON ends early"},
+-		{fmt.Errorf("x: %w", &json.SyntaxError{Offset: 2}), "JSON syntax error at byte offset 2"},
+-		{err, "JSON value of the wrong type"},
+-		{&json.UnmarshalTypeError{Value: "secret", Field: "secret"}, "JSON value of the wrong type"},
+-		// A typed nil (v2_scanner.go transformSyntacticError can return
+-		// one) is no panic.
+-		{(*json.SyntaxError)(nil), "JSON not decodable"},
+-		{errors.New("secret"), "JSON not decodable"},
++		{`{"a":x}`, syntax, "JSON syntax error at byte offset 6"},
++		{`{"a":`, end, "JSON ends early"},
++		// The wrong octet is the last one (task 55, review 54-1 N2).
++		{`{"a":"x"}}`, extra, "JSON syntax error at byte offset 10"},
++		// The end in an escape: Go 1.27 reports the offset of the
++		// string, not the end of the input.
++		{`{"a":"\u12`, cut, "JSON syntax error at byte offset 6"},
++		{`{"a":`, &json.SyntaxError{Offset: 3}, "JSON syntax error at byte offset 3"},
++		{`{"a":`, &json.SyntaxError{Offset: 5}, "JSON syntax error at byte offset 5"},
++		{`{"a":1}`, wrongType, "JSON value of the wrong type"},
++		{`{"a":1}`, &json.UnmarshalTypeError{Value: "secret", Field: "secret"}, "JSON value of the wrong type"},
++		{`{"a":1}`, &json.UnmarshalTypeError{Value: "secret", Err: syntax}, "JSON value of the wrong type"},
++		// json.Unmarshal does not wrap its errors: a wrapped one is
++		// not looked into.
++		{`{"a":x}`, fmt.Errorf("x: %w", syntax), "JSON not decodable"},
++		{`{"a":1}`, fmt.Errorf("x: %w", wrongType), "JSON not decodable"},
++		// A typed nil is no panic, wrapped or not (task 55, review
++		// 54-1 N1: since Go 1.27 errors.As calls the Unwrap of
++		// *json.UnmarshalTypeError, which reads its receiver).
++		{`{"a":`, (*json.SyntaxError)(nil), "JSON not decodable"},
++		{`{"a":`, (*json.UnmarshalTypeError)(nil), "JSON not decodable"},
++		{`{"a":`, fmt.Errorf("w: %w", (*json.SyntaxError)(nil)), "JSON not decodable"},
++		{`{"a":`, fmt.Errorf("w: %w", (*json.UnmarshalTypeError)(nil)), "JSON not decodable"},
++		{`{"a":`, errors.Join((*json.UnmarshalTypeError)(nil), (*json.SyntaxError)(nil)), "JSON not decodable"},
++		{`{"a":`, fmt.Errorf("w: %w", (*fs.PathError)(nil)), "JSON not decodable"},
++		{`{"a":`, nil, "JSON not decodable"},
++		{`{"a":`, errors.New("secret"), "JSON not decodable"},
+ 	} {
+-		if got := JSONError(data, tc.err); got != tc.want {
+-			t.Fatalf("%#v: %q, want %q", tc.err, got, tc.want)
++		if got := JSONError([]byte(tc.data), tc.err); got != tc.want {
++			t.Fatalf("%q, %T: %q, want %q", tc.data, tc.err, got, tc.want)
+ 		}
+ 	}
+ }
+-- 
+2.43.0
+
