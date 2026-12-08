@@ -6,6 +6,8 @@ Keiner der Punkte ist ein Sicherheitsproblem, das den Bau hätte anhalten müsse
 
 Stand Phase 0.1 (Version 1.1 in `docs/PLAN.md`, Abschnitt 13): Erledigt sind S01, S02, S04, S06 (Lesepfad ab Phase 1), S07, S08, S09 und S12, jeweils unten mit Commit oder Verweis markiert.
 
+Stand Version 1.5 (`docs/PLAN.md`, Abschnitt 17): S12 ist auch im Restpunkt erledigt.
+
 Stand Phase 1 (Version 1.2, Abschnitt 14): S03, S05, S10 und S14 sind erledigt (Schritt 0, Commit d8d7afa). S11 und S13 tragen unten einen Vorschlag und warten auf die Entscheidung des Auftraggebers; bis dahin ist jeweils die strengste Lesart umgesetzt (DECISIONS D60). Neu aus Phase 1 sind S15 bis S23.
 
 ## Stand M1
@@ -124,6 +126,7 @@ Stand Phase 1 (Version 1.2, Abschnitt 14): S03, S05, S10 und S14 sind erledigt (
 - Problem: Die Kapselung dieses KEM ist 1.120 Byte groß statt 32. Der Höchstwert von 16 KiB für den Empfängerteil reicht für 32 Einträge (etwa 40 KiB) dann nicht mehr; außerdem müssen Schemas je Suite verschiedene feste Längen haben.
 - Phase 0: Schema und Grenzen gelten für Suite 1.
 - Vorschlag: Beim Einführen von Suite 2 die Höchstwerte in 3.1 und die Feldgrößen je Suite festlegen.
+- Nachtrag Version 1.5 (Auftrag 56 mit Nacharbeit 56b): Der Restpunkt „Feldgrößen je Suite beim Einführen von Suite 2 festlegen“ ist erledigt. PLAN 3.1 nennt die Längen je Suite (`enc` 32 Byte bei Suite 1, 1.120 Byte bei Suite 2; `wrapped_key` 48 Byte bei beiden; vier Einträge der Suite 2 belegen 5.002 Byte), die Grenze von 16 KiB und höchstens 4 Einträge bleiben. Der Trailer ist je Suite begrenzt (1 KiB bzw. 4 KiB, 3.1, 3.8). Ein Schema für beide Suiten mit Höchstlänge und genauer Länge je Suite nach dem Dekodieren (3.8); die Kodierung der Suite 1 bleibt byte-gleich. Umsetzung in P2 (`docs/PQ-ENTWURF.md`, Abschnitt 4).
 
 ## S13 Widerrufsprüfung braucht das Log
 - Stelle: 2.2 Generationen Punkt 4, 2.3 Widerrufe.
