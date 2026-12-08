@@ -1,0 +1,180 @@
+From e23a4dc23c493755412131a5c80bdc74a7d175fc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 21:18:47 +0000
+Subject: [PATCH] build: switch toolchain to go1.27.5
+
+go.mod now declares go 1.27.0 with toolchain go1.27.5: 1.27 is the
+language and minimum version that crypto/mldsa needs, the toolchain
+line makes GOTOOLCHAIN=auto pick the tested patch release. Dependencies
+and go.sum are unchanged (go mod tidy, go mod verify).
+
+With the higher go line two GODEBUG defaults change: tracebacklabels=1
+(no goroutine labels are set in this module) and
+x509sslcertoverrideplatform=1 (only windows, darwin and ios, when
+SSL_CERT_FILE or SSL_CERT_DIR is set; reached through the https client
+of the witness). Neither is reset with //go:debug.
+
+scripts/bench.sh defaults to go1.27.5; the comments that state the
+behaviour of a Go release (mlock_other.go, release28b_test.go,
+release40_linux_test.go, bench.sh) were checked against go1.27.5 and
+say so. Task rules, RUNBOOK 0.2 and HANDOFF name Go 1.27.5.
+
+Task: docs/tasks/53-toolchain-go127.md
+---
+ docs/HANDOFF.md                      |  2 +-
+ docs/RUNBOOK.md                      |  2 +-
+ docs/tasks/00-vorgaben.md            |  4 ++--
+ go.mod                               |  4 +++-
+ internal/e2e/release28b_test.go      | 13 +++++++------
+ internal/e2e/release40_linux_test.go |  2 +-
+ internal/ingest/mlock_other.go       |  3 ++-
+ scripts/bench.sh                     |  6 +++---
+ 8 files changed, 20 insertions(+), 16 deletions(-)
+
+diff --git a/docs/HANDOFF.md b/docs/HANDOFF.md
+index 127f6e0..fdd1b2b 100644
+--- a/docs/HANDOFF.md
++++ b/docs/HANDOFF.md
+@@ -247,7 +247,7 @@ Abhängigkeiten im Produktivcode: `envelope -> keys -> rec`; `shamir -> keys`; `
+ ### Befehle
+ 
+ ```
+-export GOTOOLCHAIN=go1.26.10
++export GOTOOLCHAIN=go1.27.5
+ gofmt -l .
+ go vet ./...
+ go vet -tags gomail_dev,gomail_test ./...
+diff --git a/docs/RUNBOOK.md b/docs/RUNBOOK.md
+index 84e6636..1beb890 100644
+--- a/docs/RUNBOOK.md
++++ b/docs/RUNBOOK.md
+@@ -24,7 +24,7 @@ Im PoC arbeiten Client und Server auf demselben Datenverzeichnis; für die Abnah
+ 
+ ### 0.2 Programme bauen
+ 
+-Go 1.26 (getestet mit 1.26.10); ist lokal eine ältere Version installiert, lädt `export GOTOOLCHAIN=go1.26.10` die richtige.
++Go 1.27 (getestet mit 1.27.5; `go.mod` verlangt mindestens 1.27.0 und nennt `toolchain go1.27.5`); ist lokal eine ältere Version installiert, lädt `export GOTOOLCHAIN=go1.27.5` die richtige.
+ 
+ ```
+ go build -o <bin>/ ./cmd/...
+diff --git a/docs/tasks/00-vorgaben.md b/docs/tasks/00-vorgaben.md
+index 387013f..53d9f85 100644
+--- a/docs/tasks/00-vorgaben.md
++++ b/docs/tasks/00-vorgaben.md
+@@ -2,7 +2,7 @@
+ 
+ Diese Vorgaben gelten wörtlich für jedes Arbeitspaket (Abschnitt 5 des Orchestrierungsauftrags):
+ 
+-* Go 1.26, nur Standardbibliothek plus `golang.org/x/crypto`, `golang.org/x/mod`, `golang.org/x/text` in fest vorgegebenen Versionen
++* Go 1.27 (seit Auftrag 53; vorher 1.26), nur Standardbibliothek plus `golang.org/x/crypto`, `golang.org/x/mod`, `golang.org/x/text` in fest vorgegebenen Versionen
+ * keine eigenen kryptografischen Primitive, Zufall nur aus `crypto/rand`
+ * kein `panic` bei fremden Eingaben, Längen vor jeder Speicherreservierung prüfen, fail closed, Fehler über `errors.Is`
+ * kein Klartext von Mails, Headern, Betreffs oder Suchbegriffen auf der Platte, in Logs oder in Fehlermeldungen
+@@ -14,7 +14,7 @@ Diese Vorgaben gelten wörtlich für jedes Arbeitspaket (Abschnitt 5 des Orchest
+ 
+ ## Arbeitsweise
+ 
+-* Werkzeugkette: `export GOTOOLCHAIN=go1.26.10` vor jedem `go`-Befehl (installiert ist 1.24). `x/sys` darf nicht direkt importiert werden (nur indirekt über `x/crypto`); Systemaufrufe über `syscall`.
++* Werkzeugkette: `export GOTOOLCHAIN=go1.27.5` vor jedem `go`-Befehl (installiert ist 1.24; `go.mod` verlangt `go 1.27.0` mit `toolchain go1.27.5`). `x/sys` darf nicht direkt importiert werden (nur indirekt über `x/crypto`); Systemaufrufe über `syscall`.
+ * Du arbeitest in einem eigenen Git-Worktree auf einem eigenen Branch. Du änderst nur die Dateien, die dein Auftrag unter „darf ändern“ nennt. Alles andere ist schreibgeschützt; fehlt dir etwas dort, schreibst du es in den Bericht.
+ * Vor dem Commit: `gofmt -l .` leer, `go vet ./...`, `go test -race ./...`, `GOARCH=386 go test ./...` fehlerfrei auf dem ganzen Modul, nicht nur auf deinem Paket.
+ * Commits auf deinem Branch, Nachricht auf Englisch im Stil des Repositorys (`store: ...`), Verweis auf die Auftragsdatei (`Task: docs/tasks/<nr>-<name>.md`). Keine Modellnamen in Commits, Code oder Dokumenten. Nichts pushen.
+diff --git a/go.mod b/go.mod
+index c84b67c..3c36c88 100644
+--- a/go.mod
++++ b/go.mod
+@@ -1,6 +1,8 @@
+ module github.com/tim-riep/go-mail
+ 
+-go 1.26.0
++go 1.27.0
++
++toolchain go1.27.5
+ 
+ require (
+ 	golang.org/x/crypto v0.58.0
+diff --git a/internal/e2e/release28b_test.go b/internal/e2e/release28b_test.go
+index 59d6764..5cc91c8 100644
+--- a/internal/e2e/release28b_test.go
++++ b/internal/e2e/release28b_test.go
+@@ -963,12 +963,13 @@ func TestReleaseEnvReadsWalk(t *testing.T) {
+ // path is a socket for Lstat, and it stays there when the listener is
+ // closed (TestReleaseMakeSocket). On an error no entry that makeSocket
+ // made is left at path, or the test fails: net.Listen may fail after
+-// bind made the entry (go1.26.10, net/sock_posix.go listenStream: listen,
+-// or the setup after it, fails and the entry stays; hint of the review
+-// of 32A), and makeSocket removes it then. An entry at path before the
+-// call is not touched, whether bind fails on it or socket or setsockopt
+-// fail before bind (EMFILE; N1 of the review of 43B); nor is one that
+-// was not there before but makes bind fail.
++// bind made the entry (go1.26.10 and go1.27.5, net/sock_posix.go
++// listenStream: listen, or the setup after it, fails and the entry
++// stays; hint of the review of 32A), and makeSocket removes it then.
++// An entry at path before the call is not touched, whether bind fails
++// on it or socket or setsockopt fail before bind (EMFILE; N1 of the
++// review of 43B); nor is one that was not there before but makes bind
++// fail.
+ func makeSocket(t *testing.T, path string) error {
+ 	if !filepath.IsAbs(path) {
+ 		t.Fatalf("makeSocket(%s): want an absolute path, the working directory changes", path)
+diff --git a/internal/e2e/release40_linux_test.go b/internal/e2e/release40_linux_test.go
+index e24cd32..912538c 100644
+--- a/internal/e2e/release40_linux_test.go
++++ b/internal/e2e/release40_linux_test.go
+@@ -53,7 +53,7 @@ var errUserSwitch = errors.New("cannot run one thread under another user")
+ // not the goroutine of the test).
+ //
+ // Why no other test, server or program is affected (each point checked
+-// against go1.26.10 and Linux):
++// against go1.26.10 and Linux, and again against go1.27.5 in task 53):
+ //
+ //   - On Linux the credentials belong to each thread (task); a raw
+ //     setresuid changes those of the calling thread only. That is why
+diff --git a/internal/ingest/mlock_other.go b/internal/ingest/mlock_other.go
+index 6a2ad44..f4b6cf5 100644
+--- a/internal/ingest/mlock_other.go
++++ b/internal/ingest/mlock_other.go
+@@ -8,7 +8,8 @@ import "errors"
+ // others): the ephemeral key cannot be locked against swapping, so the
+ // queue never spills to work/ (queue.go, 5.3; fail closed). Task 15c
+ // finding 5: package syscall of Go 1.26 has Mlock only on Linux and
+-// darwin, not on FreeBSD (only the number SYS_MLOCK); a raw system call
++// darwin, not on FreeBSD (only the number SYS_MLOCK), and so has that
++// of Go 1.27 (checked against go1.27.5, task 53); a raw system call
+ // through it is not built here (strictest reading: no unchecked
+ // pointer passing for a platform without a test run), and
+ // golang.org/x/sys must not be imported.
+diff --git a/scripts/bench.sh b/scripts/bench.sh
+index 2ca8c05..c019a5c 100755
+--- a/scripts/bench.sh
++++ b/scripts/bench.sh
+@@ -100,7 +100,7 @@
+ # taken from the directory bench.sh is called from, not from the root of
+ # the repository; a CDPATH of the environment does not count.
+ #
+-# Environment: GOTOOLCHAIN (default go1.26.10), GOMAIL_BENCH_MIN_FREE
++# Environment: GOTOOLCHAIN (default go1.27.5), GOMAIL_BENCH_MIN_FREE
+ # (MinFree in percent, default 1; for a file system with less free space
+ # than that), GOMAIL_BENCH_SYNC_MAILS
+ # (default 10000), GOMAIL_BENCH_MEM_MAILS (default 1000),
+@@ -117,7 +117,7 @@ set -euo pipefail
+ # repository below go elsewhere and print the directory on stdout.
+ unset CDPATH
+ 
+-export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.26.10}"
++export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.27.5}"
+ 
+ # abspath NAME PATH sets the variable NAME to PATH made absolute
+ # against the directory bench.sh was called from; the script changes to
+@@ -807,7 +807,7 @@ render() {
+ 	# every message names, does not count them.
+ 	/^group-benchtime: / { bt = $2; nbt++; next }
+ 	{ ln = NR - nbt }
+-	# go test (go1.26) reports a failed benchmark, also a sub-benchmark,
++	# go test (go1.26, go1.27) reports a failed benchmark, also a sub-benchmark,
+ 	# with "--- FAIL: name" at the start of the line (the log lines below
+ 	# it are indented by 4 blanks), a skipped one with "--- SKIP: name"
+ 	# only with -v, which bench.sh does not pass: without it a skip leaves
+-- 
+2.43.0
+
