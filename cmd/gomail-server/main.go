@@ -571,6 +571,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 		ln.Close()
 		return fail(stderr, err)
 	}
+	if logListenHook != nil {
+		logListenHook(lln)
+	}
 	logAddr := lln.Addr().String()
 	logger.Info("log listening", "addr", logAddr)
 	hs := loghttp.NewHTTPServer(side)
@@ -624,6 +627,11 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 // this package (task 52b: a listener closed from outside, a delivery
 // that ends slowly).
 var serveHook func(ln net.Listener, b smtpd.Backend) smtpd.Backend
+
+// logListenHook, if set, sees the listener of the log side of serve; nil
+// in production, set only by tests of this package (task 55: a log
+// listener closed from outside).
+var logListenHook func(lln net.Listener)
 
 // openLogSide checks platform/ against the pin read by readPin
 // (checkPlatformPin), opens the operator log of the pin (identity list

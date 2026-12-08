@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"regexp"
 	"strings"
@@ -29,6 +30,9 @@ var jsonErrCases = []struct {
 	{"trailing", `{"addresses":{"a@b.example":"x"}} secret.person@example.net`, "^JSON syntax error at byte offset 35$"},
 	{"end in key", `{"addresses":{"secret.person@example.net"`, "^JSON ends early$"},
 	{"end after value", `{"addresses":{"secret.person@example.net":"x"}`, "^JSON ends early$"},
+	// The last octet is wrong, the input does not end early (task 55,
+	// review 54-1 N2).
+	{"brace too many", `{"addresses":{"secret.person@example.net":"x"}}}`, "^JSON syntax error at byte offset 48$"},
 }
 
 // noContent fails unless msg holds no part of the damaged files.
@@ -67,26 +71,47 @@ func TestLoadAddressesErrorNoContent(t *testing.T) {
 }
 
 func TestJSONError(t *testing.T) {
-	data := []byte(`{"a":`)
-	var v map[string]string
-	err := json.Unmarshal([]byte(`{"a":1}`), &v)
+	unmarshal := func(data string) error {
+		var v map[string]string
+		return json.Unmarshal([]byte(data), &v)
+	}
+	syntax, end, extra, wrongType := unmarshal(`{"a":x}`), unmarshal(`{"a":`), unmarshal(`{"a":"x"}}`), unmarshal(`{"a":1}`)
+	cut := unmarshal(`{"a":"\u12`)
 	for _, tc := range []struct {
+		data string
 		err  error
 		want string
 	}{
-		{&json.SyntaxError{Offset: 3}, "JSON syntax error at byte offset 3"},
-		{&json.SyntaxError{Offset: 5}, "JSON ends early"},
-		{&json.SyntaxError{Offset: 6}, "JSON ends early"},
-		{fmt.Errorf("x: %w", &json.SyntaxError{Offset: 2}), "JSON syntax error at byte offset 2"},
-		{err, "JSON value of the wrong type"},
-		{&json.UnmarshalTypeError{Value: "secret", Field: "secret"}, "JSON value of the wrong type"},
-		// A typed nil (v2_scanner.go transformSyntacticError can return
-		// one) is no panic.
-		{(*json.SyntaxError)(nil), "JSON not decodable"},
-		{errors.New("secret"), "JSON not decodable"},
+		{`{"a":x}`, syntax, "JSON syntax error at byte offset 6"},
+		{`{"a":`, end, "JSON ends early"},
+		// The wrong octet is the last one (task 55, review 54-1 N2).
+		{`{"a":"x"}}`, extra, "JSON syntax error at byte offset 10"},
+		// The end in an escape: Go 1.27 reports the offset of the
+		// string, not the end of the input.
+		{`{"a":"\u12`, cut, "JSON syntax error at byte offset 6"},
+		{`{"a":`, &json.SyntaxError{Offset: 3}, "JSON syntax error at byte offset 3"},
+		{`{"a":`, &json.SyntaxError{Offset: 5}, "JSON syntax error at byte offset 5"},
+		{`{"a":1}`, wrongType, "JSON value of the wrong type"},
+		{`{"a":1}`, &json.UnmarshalTypeError{Value: "secret", Field: "secret"}, "JSON value of the wrong type"},
+		{`{"a":1}`, &json.UnmarshalTypeError{Value: "secret", Err: syntax}, "JSON value of the wrong type"},
+		// json.Unmarshal does not wrap its errors: a wrapped one is
+		// not looked into.
+		{`{"a":x}`, fmt.Errorf("x: %w", syntax), "JSON not decodable"},
+		{`{"a":1}`, fmt.Errorf("x: %w", wrongType), "JSON not decodable"},
+		// A typed nil is no panic, wrapped or not (task 55, review
+		// 54-1 N1: since Go 1.27 errors.As calls the Unwrap of
+		// *json.UnmarshalTypeError, which reads its receiver).
+		{`{"a":`, (*json.SyntaxError)(nil), "JSON not decodable"},
+		{`{"a":`, (*json.UnmarshalTypeError)(nil), "JSON not decodable"},
+		{`{"a":`, fmt.Errorf("w: %w", (*json.SyntaxError)(nil)), "JSON not decodable"},
+		{`{"a":`, fmt.Errorf("w: %w", (*json.UnmarshalTypeError)(nil)), "JSON not decodable"},
+		{`{"a":`, errors.Join((*json.UnmarshalTypeError)(nil), (*json.SyntaxError)(nil)), "JSON not decodable"},
+		{`{"a":`, fmt.Errorf("w: %w", (*fs.PathError)(nil)), "JSON not decodable"},
+		{`{"a":`, nil, "JSON not decodable"},
+		{`{"a":`, errors.New("secret"), "JSON not decodable"},
 	} {
-		if got := JSONError(data, tc.err); got != tc.want {
-			t.Fatalf("%#v: %q, want %q", tc.err, got, tc.want)
+		if got := JSONError([]byte(tc.data), tc.err); got != tc.want {
+			t.Fatalf("%q, %T: %q, want %q", tc.data, tc.err, got, tc.want)
 		}
 	}
 }

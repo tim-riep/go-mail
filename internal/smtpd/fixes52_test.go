@@ -336,56 +336,86 @@ func TestReplyWriteDeadlines(t *testing.T) {
 // smallSendListener gives each accepted connection the smallest send
 // buffer the kernel allows, so that a session whose replies are not read
 // is stuck in a write after a few kilobytes, however loaded the host.
-type smallSendListener struct{ net.Listener }
+// Accept waits until gate is closed; each accepted connection is sent
+// on conns (buffered), its Close closes closed.
+type smallSendListener struct {
+	net.Listener
+	gate  chan struct{}
+	conns chan *closeConn
+}
 
 func (l smallSendListener) Accept() (net.Conn, error) {
+	<-l.gate
 	c, err := l.Listener.Accept()
-	if err == nil {
-		c.(*net.TCPConn).SetWriteBuffer(1)
+	if err != nil {
+		return nil, err
 	}
-	return c, err
+	c.(*net.TCPConn).SetWriteBuffer(1)
+	cc := &closeConn{Conn: c, closed: make(chan struct{})}
+	select {
+	case l.conns <- cc:
+	default:
+	}
+	return cc, nil
+}
+
+type closeConn struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *closeConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 // TestClientNotReading (task 51 F2): a client that sends commands and
 // never reads the replies loses its session once a reply cannot be
 // written within the command timeout; Close is not needed.
 //
-// The client's first write (60 KB of NOOP) lands in the server's receive
-// buffer at once, and the replies to a fraction of it fill the small
-// buffers on the way back: the session is stuck in a write without the
-// client having to run again, so a read timeout (client descheduled
-// under load) cannot end it in its place (task 52b, review 52-2 N2).
+// The client writes 30 KB of NOOP before the server accepts the
+// connection: they wait in the server's receive buffer when the session
+// starts, and the replies to a fraction of them fill the small buffers
+// on the way back. The session is stuck in a write without the client
+// having to run again, and it never waits for a command, so a read
+// timeout (client descheduled under load) cannot end it in place of the
+// write deadline (task 52b, review 52-2 N2; task 55, review 52b-2 2b-1).
 // Without the write deadline it would stay stuck until Close.
 func TestClientNotReading(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	l := smallSendListener{Listener: ln, gate: make(chan struct{}), conns: make(chan *closeConn, 1)}
 	s := NewServer(Config{CommandTimeout: time.Second}, newFake("info@x.example"))
-	go s.Serve(smallSendListener{ln})
+	go s.Serve(l)
 	t.Cleanup(func() { s.Close() })
+	accept := sync.OnceFunc(func() { close(l.gate) })
+	t.Cleanup(accept)
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 	c.(*net.TCPConn).SetReadBuffer(1)
-	// The greeting: the session runs (s.total counts it). No reply is
-	// read after it.
-	c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if line, err := bufio.NewReader(c).ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
-		t.Fatalf("greeting %q, %v", line, err)
+	c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write([]byte(strings.Repeat("NOOP\r\n", 5000))); err != nil {
+		t.Fatal(err)
 	}
-	go func() {
-		chunk := []byte(strings.Repeat("NOOP\r\n", 10000))
-		c.SetWriteDeadline(time.Now().Add(20 * time.Second))
-		for {
-			if _, err := c.Write(chunk); err != nil {
-				return
-			}
+	accept()
+	select {
+	case sc := <-l.conns:
+		select {
+		case <-sc.closed:
+		case <-time.After(15 * time.Second):
+			t.Fatal("a session whose client does not read is still held")
 		}
-	}()
-	deadline := time.Now().Add(15 * time.Second)
+	case <-time.After(10 * time.Second):
+		t.Fatal("not accepted")
+	}
+	// The session has let go of its place.
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		s.mu.Lock()
 		n := s.total
@@ -394,9 +424,9 @@ func TestClientNotReading(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("a session whose client does not read is still held")
+			t.Fatalf("%d sessions after the connection was closed", n)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

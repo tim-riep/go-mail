@@ -20,11 +20,14 @@ import (
 //
 // The session is in DATA, and its delivery takes a second to abort (task
 // 52b, review 52-1 R3): serve must have waited for that, not only for
-// the connections to be closed.
+// the connections to be closed. The server lock is still held when the
+// abort ends (task 55, review 52b-1 N1).
 func TestServeStopsSessionsFirst(t *testing.T) {
 	s := newLogSetup(t)
-	aborted := make(chan struct{})
-	setServeHook(t, func(net.Listener, smtpd.Backend) smtpd.Backend { return slowAbortBackend{aborted: aborted} })
+	aborted, locked := make(chan struct{}), make(chan error, 1)
+	setServeHook(t, func(net.Listener, smtpd.Backend) smtpd.Backend {
+		return slowAbortBackend{aborted: aborted, st: s.st, locked: locked}
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addrs := make(chan string, 1)
@@ -77,6 +80,9 @@ func TestServeStopsSessionsFirst(t *testing.T) {
 	case <-aborted:
 	default:
 		t.Fatal("serve returned before the session had aborted its delivery")
+	}
+	if err := <-locked; err != nil {
+		t.Fatalf("server lock released while the session was still aborting its delivery: %v", err)
 	}
 	c.SetReadDeadline(time.Now().Add(time.Second))
 	if line, err := r.ReadString('\n'); err == nil || isTimeout(err) {

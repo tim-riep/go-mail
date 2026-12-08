@@ -161,18 +161,30 @@ func TestAcceptBackoffReset(t *testing.T) {
 // line kept across read errors stays at MaxLineLen+1 however long the
 // line gets, so that it cannot wrap (int is 32 bits on 386) and let the
 // line grow again; the octets are not kept.
+//
+// The second script keeps 500 octets of the line first: when the line
+// becomes too long they are dropped as well (task 55, review 52b-2 2b-2).
 func TestPartLenCapped(t *testing.T) {
-	c := &scriptConn{in: []byte(strings.Repeat("x", 5*MaxLineLen)), splits: []int{2 * MaxLineLen, 5 * MaxLineLen},
-		now: time.Unix(1_800_000_000, 0), jump: time.Second}
-	cfg := Config{Hostname: "script", Now: c.Now}.withDefaults()
-	s := newSession(cfg, newFake(), nil, c, "192.0.2.1")
-	for _, want := range []int{2 * MaxLineLen, 3 * MaxLineLen} {
-		_, n, err := s.readLine()
-		if !isTimeout(err) || n != want {
-			t.Fatalf("readLine: %d octets, %v; want %d and a timeout", n, err, want)
-		}
-		if s.partLen != MaxLineLen+1 || s.part != nil {
-			t.Fatalf("after %d octets: partLen %d, %d octets kept", n, s.partLen, len(s.part))
+	type step struct{ n, partLen, kept int }
+	for _, tc := range []struct {
+		splits []int
+		steps  []step
+	}{
+		{[]int{2 * MaxLineLen, 5 * MaxLineLen}, []step{{2 * MaxLineLen, MaxLineLen + 1, 0}, {3 * MaxLineLen, MaxLineLen + 1, 0}}},
+		{[]int{500, 1100, 5 * MaxLineLen}, []step{{500, 500, 500}, {600, MaxLineLen + 1, 0}, {5*MaxLineLen - 1100, MaxLineLen + 1, 0}}},
+	} {
+		c := &scriptConn{in: []byte(strings.Repeat("x", 5*MaxLineLen)), splits: tc.splits,
+			now: time.Unix(1_800_000_000, 0), jump: time.Second}
+		cfg := Config{Hostname: "script", Now: c.Now}.withDefaults()
+		s := newSession(cfg, newFake(), nil, c, "192.0.2.1")
+		for _, want := range tc.steps {
+			_, n, err := s.readLine()
+			if !isTimeout(err) || n != want.n {
+				t.Fatalf("%v: readLine: %d octets, %v; want %d and a timeout", tc.splits, n, err, want.n)
+			}
+			if s.partLen != want.partLen || len(s.part) != want.kept || (want.kept == 0) != (s.part == nil) {
+				t.Fatalf("%v: after %d octets: partLen %d, %d octets kept; want %d, %d", tc.splits, n, s.partLen, len(s.part), want.partLen, want.kept)
+			}
 		}
 	}
 }
@@ -224,9 +236,12 @@ func (c *flagConn) SetWriteDeadline(time.Time) error { return nil }
 // TestRefusalHelperBeforeClose (task 52b, review 52-2 N4): the helper
 // answering a connection above the limit is added to the wait group
 // before handle leaves the lock, so Close waits for it even when Close
-// comes between the decision and the helper's start (here: while handle
-// logs the refusal). Close must not return before the helper has closed
-// the connection.
+// comes between the decision and the helper's start. The test reaches
+// one point of that window: Close while handle logs the refusal; Close
+// must not return before the helper has closed the connection. Between
+// the Unlock and the log line no call goes through an interface, so a
+// test cannot stop handle there: an Add placed right after the Unlock
+// would pass (task 55, review 52b-2 2b-3; excluded by reading only).
 func TestRefusalHelperBeforeClose(t *testing.T) {
 	h := &gateHandler{msg: "smtp connection refused", reached: make(chan struct{}), release: make(chan struct{}),
 		wait: 300 * time.Millisecond}

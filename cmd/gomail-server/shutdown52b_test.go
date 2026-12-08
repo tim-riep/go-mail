@@ -22,27 +22,36 @@ func setServeHook(t *testing.T, h func(net.Listener, smtpd.Backend) smtpd.Backen
 }
 
 // slowAbortBackend takes every mail and recipient (whatever the free
-// space of the host) and opens deliveries that take a second to abort;
-// aborted is closed when an Abort has returned.
+// space of the host) and opens deliveries that take a second to abort.
+// At the end of an Abort, locked receives whether the server lock of st
+// is still held (nil: held), then aborted is closed.
 type slowAbortBackend struct {
 	aborted chan struct{}
+	st      *store.Store
+	locked  chan error // buffered
 }
 
 func (slowAbortBackend) Accepting() error       { return nil }
 func (slowAbortBackend) Recipient(string) error { return nil }
 
 func (b slowAbortBackend) Begin(smtpd.Session, string, []string) (smtpd.Delivery, error) {
-	return slowAbort{aborted: b.aborted}, nil
+	return slowAbort{b}, nil
 }
 
-type slowAbort struct{ aborted chan struct{} }
+type slowAbort struct{ b slowAbortBackend }
 
 func (slowAbort) Write(p []byte) (int, error) { return len(p), nil }
 func (slowAbort) Commit() error               { return errors.New("not in this test") }
 
 func (d slowAbort) Abort() {
 	time.Sleep(time.Second)
-	close(d.aborted)
+	// The deliveries end before the server lock is released (9.1,
+	// task 55, review 52b-1 N1).
+	select {
+	case d.b.locked <- d.b.st.CheckPeerLock(store.RoleServer):
+	default:
+	}
+	close(d.b.aborted)
 }
 
 // startServe runs serve for s until cancel is called and returns the
