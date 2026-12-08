@@ -559,7 +559,11 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 	if err != nil {
 		return fail(stderr, err)
 	}
-	srv := smtpd.NewServer(smtpd.Config{Hostname: *hostname, Logger: logger}, in)
+	var backend smtpd.Backend = in
+	if serveHook != nil {
+		backend = serveHook(ln, backend)
+	}
+	srv := smtpd.NewServer(smtpd.Config{Hostname: *hostname, Logger: logger}, backend)
 	logger.Info("smtp listening", "addr", ln.Addr().String())
 	served := make(chan error, 1)
 	lln, err := net.Listen("tcp", *logListen)
@@ -578,7 +582,10 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 	// Wipe of key runs, and before the deferred in.Close releases the
 	// server lock. Shutdown lets running handlers (a POST /cosign waits
 	// up to loghttp.SlotWait for a slot) finish for that long; Close then
-	// ends whatever is left.
+	// closes the listener and the connections that are left. A handler
+	// still running past that deadline is not waited for: it may go on
+	// while in.Close releases the server lock and key is wiped, until
+	// the process ends (what remains of the loghttp note of task 51).
 	defer func() {
 		stopLog()
 		sctx, cancel := context.WithTimeout(context.Background(), loghttp.SlotWait)
@@ -611,6 +618,12 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 		return fail(stderr, err)
 	}
 }
+
+// serveHook, if set, sees the SMTP listener of serve and may wrap the
+// backend of the SMTP sessions; nil in production, set only by tests of
+// this package (task 52b: a listener closed from outside, a delivery
+// that ends slowly).
+var serveHook func(ln net.Listener, b smtpd.Backend) smtpd.Backend
 
 // openLogSide checks platform/ against the pin read by readPin
 // (checkPlatformPin), opens the operator log of the pin (identity list

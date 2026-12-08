@@ -403,8 +403,10 @@ func (s *session) data() error {
 	// once; a panic before Commit (in the backend or here) discards it
 	// too before run contains the panic. A panic inside Commit leaves d
 	// alone: its state is unknown, and the spool transaction is what
-	// Recover needs to roll it back at the next start (5.2).
-	open := true
+	// Recover needs to roll it back at the next start (5.2). As the
+	// server keeps running, that is logged on its own, without addresses
+	// or content: until a restart the delivery may sit half done.
+	open, committing := true, false
 	abort := func() {
 		if open {
 			open = false
@@ -413,6 +415,10 @@ func (s *session) data() error {
 	}
 	defer func() {
 		if r := recover(); r != nil {
+			if committing {
+				s.cfg.Logger.Error("smtp delivery in unknown state, a restart runs its recovery", "session", s.info.ID,
+					"reason", "internal error in commit")
+			}
 			abort()
 			panic(r)
 		}
@@ -522,8 +528,10 @@ func (s *session) data() error {
 		s.log("smtp message rejected", "status", failure.code, "size", size)
 		return s.reply(failure.code, failure.text)
 	}
-	open = false
-	if err := d.Commit(); err != nil {
+	open, committing = false, true
+	err = d.Commit()
+	committing = false
+	if err != nil {
 		if errors.Is(err, ErrDiskFull) {
 			s.log("smtp message rejected", "status", 452, "size", size)
 			return s.reply(452, "4.3.1 Insufficient system storage")

@@ -310,7 +310,8 @@ func TestReplyWriteDeadlines(t *testing.T) {
 	b := newFake("info@x.example")
 	// The command timeout after NOOP.
 	c := runScript(t, b, "EHLO a\r\nHELO a\r\nNOOP\r\n", "")
-	// QUIT, and a timeout in DATA after enough data.
+	// QUIT, and a timeout in DATA with too little data (1 octet, 200
+	// required per window: 421 Data rate too low).
 	c2 := runScript(t, b, "EHLO a\r\nQUIT\r\n")
 	c3 := runScript(t, b, dataPrefix+"x", "")
 	for _, c := range []*scriptConn{c, c2, c3} {
@@ -332,28 +333,59 @@ func TestReplyWriteDeadlines(t *testing.T) {
 	}
 }
 
+// smallSendListener gives each accepted connection the smallest send
+// buffer the kernel allows, so that a session whose replies are not read
+// is stuck in a write after a few kilobytes, however loaded the host.
+type smallSendListener struct{ net.Listener }
+
+func (l smallSendListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		c.(*net.TCPConn).SetWriteBuffer(1)
+	}
+	return c, err
+}
+
 // TestClientNotReading (task 51 F2): a client that sends commands and
 // never reads the replies loses its session once a reply cannot be
 // written within the command timeout; Close is not needed.
+//
+// The client's first write (60 KB of NOOP) lands in the server's receive
+// buffer at once, and the replies to a fraction of it fill the small
+// buffers on the way back: the session is stuck in a write without the
+// client having to run again, so a read timeout (client descheduled
+// under load) cannot end it in its place (task 52b, review 52-2 N2).
+// Without the write deadline it would stay stuck until Close.
 func TestClientNotReading(t *testing.T) {
-	b := newFake("info@x.example")
-	s, addr := startServer(t, Config{CommandTimeout: 200 * time.Millisecond}, b)
-	c, err := net.Dial("tcp", addr)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(Config{CommandTimeout: time.Second}, newFake("info@x.example"))
+	go s.Serve(smallSendListener{ln})
+	t.Cleanup(func() { s.Close() })
+	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	c.(*net.TCPConn).SetReadBuffer(4096)
+	c.(*net.TCPConn).SetReadBuffer(1)
+	// The greeting: the session runs (s.total counts it). No reply is
+	// read after it.
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if line, err := bufio.NewReader(c).ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
+		t.Fatalf("greeting %q, %v", line, err)
+	}
 	go func() {
 		chunk := []byte(strings.Repeat("NOOP\r\n", 10000))
-		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		c.SetWriteDeadline(time.Now().Add(20 * time.Second))
 		for {
 			if _, err := c.Write(chunk); err != nil {
 				return
 			}
 		}
 	}()
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		s.mu.Lock()
 		n := s.total

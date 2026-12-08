@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tim-riep/go-mail/internal/smtpd"
 	"github.com/tim-riep/go-mail/internal/store"
 )
 
@@ -16,8 +17,14 @@ import (
 // the SMTP server, which ends the open sessions, before the deferred
 // in.Close releases the server lock. By the time serve has returned the
 // session is gone and the lock is free.
+//
+// The session is in DATA, and its delivery takes a second to abort (task
+// 52b, review 52-1 R3): serve must have waited for that, not only for
+// the connections to be closed.
 func TestServeStopsSessionsFirst(t *testing.T) {
 	s := newLogSetup(t)
+	aborted := make(chan struct{})
+	setServeHook(t, func(net.Listener, smtpd.Backend) smtpd.Backend { return slowAbortBackend{aborted: aborted} })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addrs := make(chan string, 1)
@@ -42,11 +49,15 @@ func TestServeStopsSessionsFirst(t *testing.T) {
 	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
 		t.Fatalf("greeting %q, %v", line, err)
 	}
-	if _, err := c.Write([]byte("HELO client.example\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "250 ") {
-		t.Fatalf("HELO %q, %v", line, err)
+	for _, cmd := range []struct{ line, code string }{
+		{"HELO client.example", "250 "}, {"MAIL FROM:<a@b.example>", "250 "}, {"RCPT TO:<c@d.example>", "250 "}, {"DATA", "354 "},
+	} {
+		if _, err := c.Write([]byte(cmd.line + "\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, cmd.code) {
+			t.Fatalf("%s: %q, %v", cmd.line, line, err)
+		}
 	}
 	if err := s.st.CheckPeerLock(store.RoleServer); err != nil {
 		t.Fatalf("server lock not held while serving: %v", err)
@@ -60,8 +71,13 @@ func TestServeStopsSessionsFirst(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("serve did not stop")
 	}
-	// The session ended before serve returned: the connection is closed,
-	// with no answer pending (no read timeout).
+	// The session ended before serve returned: its delivery is aborted,
+	// the connection is closed, with no answer pending (no read timeout).
+	select {
+	case <-aborted:
+	default:
+		t.Fatal("serve returned before the session had aborted its delivery")
+	}
 	c.SetReadDeadline(time.Now().Add(time.Second))
 	if line, err := r.ReadString('\n'); err == nil || isTimeout(err) {
 		t.Fatalf("session still open after serve returned: %q, %v", line, err)
