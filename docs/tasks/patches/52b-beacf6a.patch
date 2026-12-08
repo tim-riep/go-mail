@@ -1,0 +1,692 @@
+From beacf6a5599a28525d732b22b9b859174aa6f296 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 22:20:04 +0000
+Subject: [PATCH] smtpd: log a panic in Commit, sharper tests after the reviews
+ of 52
+
+Closes the low findings of the two reviews of task 52.
+
+- R1: a panic inside Commit leaves the delivery in an unknown state
+  until a restart; the session logs that on its own line (ERROR,
+  session ID only, no addresses or content) before run contains the
+  panic. Nothing else changes: the server keeps accepting.
+- R2: test that a message rejected in DATA and then too slow is
+  aborted exactly once.
+- R3/N3/N4: tests for the surviving mutants: backoff reset after a
+  successful accept, the cap of partLen, wg.Add of the refusal helper
+  before the log line, srv.Close in the done branch and hs.Shutdown in
+  gomail-server, and serve waiting for a session that is slow to abort
+  its delivery. gomail-server gets the test hook serveHook (nil in
+  production) to close the SMTP listener from outside and to wrap the
+  backend.
+- N2: TestClientNotReading gives the server connection the smallest
+  send buffer, so the session is stuck in a write without the client
+  running again; it no longer depends on the load of the host.
+- N1, N5: comments corrected (TestReplyWriteDeadlines, the log block
+  of serve: a handler running past the Shutdown deadline is not waited
+  for).
+
+Task: docs/tasks/52b-smtpd-nachschliff.md
+---
+ cmd/gomail-server/main.go             |  17 +-
+ cmd/gomail-server/shutdown52_test.go  |  30 +++-
+ cmd/gomail-server/shutdown52b_test.go | 165 +++++++++++++++++
+ internal/smtpd/fixes52_test.go        |  46 ++++-
+ internal/smtpd/fixes52b_test.go       | 245 ++++++++++++++++++++++++++
+ internal/smtpd/session.go             |  16 +-
+ 6 files changed, 499 insertions(+), 20 deletions(-)
+ create mode 100644 cmd/gomail-server/shutdown52b_test.go
+ create mode 100644 internal/smtpd/fixes52b_test.go
+
+diff --git a/cmd/gomail-server/main.go b/cmd/gomail-server/main.go
+index 1c4ef73..833d4da 100644
+--- a/cmd/gomail-server/main.go
++++ b/cmd/gomail-server/main.go
+@@ -559,7 +559,11 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready)
+ 	if err != nil {
+ 		return fail(stderr, err)
+ 	}
+-	srv := smtpd.NewServer(smtpd.Config{Hostname: *hostname, Logger: logger}, in)
++	var backend smtpd.Backend = in
++	if serveHook != nil {
++		backend = serveHook(ln, backend)
++	}
++	srv := smtpd.NewServer(smtpd.Config{Hostname: *hostname, Logger: logger}, backend)
+ 	logger.Info("smtp listening", "addr", ln.Addr().String())
+ 	served := make(chan error, 1)
+ 	lln, err := net.Listen("tcp", *logListen)
+@@ -578,7 +582,10 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready)
+ 	// Wipe of key runs, and before the deferred in.Close releases the
+ 	// server lock. Shutdown lets running handlers (a POST /cosign waits
+ 	// up to loghttp.SlotWait for a slot) finish for that long; Close then
+-	// ends whatever is left.
++	// closes the listener and the connections that are left. A handler
++	// still running past that deadline is not waited for: it may go on
++	// while in.Close releases the server lock and key is wiped, until
++	// the process ends (what remains of the loghttp note of task 51).
+ 	defer func() {
+ 		stopLog()
+ 		sctx, cancel := context.WithTimeout(context.Background(), loghttp.SlotWait)
+@@ -612,6 +619,12 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready)
+ 	}
+ }
+ 
++// serveHook, if set, sees the SMTP listener of serve and may wrap the
++// backend of the SMTP sessions; nil in production, set only by tests of
++// this package (task 52b: a listener closed from outside, a delivery
++// that ends slowly).
++var serveHook func(ln net.Listener, b smtpd.Backend) smtpd.Backend
++
+ // openLogSide checks platform/ against the pin read by readPin
+ // (checkPlatformPin), opens the operator log of the pin (identity list
+ // ids, revocation list rev) and the log
+diff --git a/cmd/gomail-server/shutdown52_test.go b/cmd/gomail-server/shutdown52_test.go
+index aaa452e..1ebe122 100644
+--- a/cmd/gomail-server/shutdown52_test.go
++++ b/cmd/gomail-server/shutdown52_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/tim-riep/go-mail/internal/smtpd"
+ 	"github.com/tim-riep/go-mail/internal/store"
+ )
+ 
+@@ -16,8 +17,14 @@ import (
+ // the SMTP server, which ends the open sessions, before the deferred
+ // in.Close releases the server lock. By the time serve has returned the
+ // session is gone and the lock is free.
++//
++// The session is in DATA, and its delivery takes a second to abort (task
++// 52b, review 52-1 R3): serve must have waited for that, not only for
++// the connections to be closed.
+ func TestServeStopsSessionsFirst(t *testing.T) {
+ 	s := newLogSetup(t)
++	aborted := make(chan struct{})
++	setServeHook(t, func(net.Listener, smtpd.Backend) smtpd.Backend { return slowAbortBackend{aborted: aborted} })
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	defer cancel()
+ 	addrs := make(chan string, 1)
+@@ -42,11 +49,15 @@ func TestServeStopsSessionsFirst(t *testing.T) {
+ 	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
+ 		t.Fatalf("greeting %q, %v", line, err)
+ 	}
+-	if _, err := c.Write([]byte("HELO client.example\r\n")); err != nil {
+-		t.Fatal(err)
+-	}
+-	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "250 ") {
+-		t.Fatalf("HELO %q, %v", line, err)
++	for _, cmd := range []struct{ line, code string }{
++		{"HELO client.example", "250 "}, {"MAIL FROM:<a@b.example>", "250 "}, {"RCPT TO:<c@d.example>", "250 "}, {"DATA", "354 "},
++	} {
++		if _, err := c.Write([]byte(cmd.line + "\r\n")); err != nil {
++			t.Fatal(err)
++		}
++		if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, cmd.code) {
++			t.Fatalf("%s: %q, %v", cmd.line, line, err)
++		}
+ 	}
+ 	if err := s.st.CheckPeerLock(store.RoleServer); err != nil {
+ 		t.Fatalf("server lock not held while serving: %v", err)
+@@ -60,8 +71,13 @@ func TestServeStopsSessionsFirst(t *testing.T) {
+ 	case <-time.After(30 * time.Second):
+ 		t.Fatal("serve did not stop")
+ 	}
+-	// The session ended before serve returned: the connection is closed,
+-	// with no answer pending (no read timeout).
++	// The session ended before serve returned: its delivery is aborted,
++	// the connection is closed, with no answer pending (no read timeout).
++	select {
++	case <-aborted:
++	default:
++		t.Fatal("serve returned before the session had aborted its delivery")
++	}
+ 	c.SetReadDeadline(time.Now().Add(time.Second))
+ 	if line, err := r.ReadString('\n'); err == nil || isTimeout(err) {
+ 		t.Fatalf("session still open after serve returned: %q, %v", line, err)
+diff --git a/cmd/gomail-server/shutdown52b_test.go b/cmd/gomail-server/shutdown52b_test.go
+new file mode 100644
+index 0000000..4d5aec1
+--- /dev/null
++++ b/cmd/gomail-server/shutdown52b_test.go
+@@ -0,0 +1,165 @@
++package main
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/tim-riep/go-mail/internal/smtpd"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/witness"
++)
++
++// setServeHook sets serveHook for the test.
++func setServeHook(t *testing.T, h func(net.Listener, smtpd.Backend) smtpd.Backend) {
++	t.Helper()
++	serveHook = h
++	t.Cleanup(func() { serveHook = nil })
++}
++
++// slowAbortBackend takes every mail and recipient (whatever the free
++// space of the host) and opens deliveries that take a second to abort;
++// aborted is closed when an Abort has returned.
++type slowAbortBackend struct {
++	aborted chan struct{}
++}
++
++func (slowAbortBackend) Accepting() error       { return nil }
++func (slowAbortBackend) Recipient(string) error { return nil }
++
++func (b slowAbortBackend) Begin(smtpd.Session, string, []string) (smtpd.Delivery, error) {
++	return slowAbort{aborted: b.aborted}, nil
++}
++
++type slowAbort struct{ aborted chan struct{} }
++
++func (slowAbort) Write(p []byte) (int, error) { return len(p), nil }
++func (slowAbort) Commit() error               { return errors.New("not in this test") }
++
++func (d slowAbort) Abort() {
++	time.Sleep(time.Second)
++	close(d.aborted)
++}
++
++// startServe runs serve for s until cancel is called and returns the
++// addresses of SMTP and the log and the channel of its exit status. At
++// the end of the test it cancels and waits for serve.
++func startServe(t *testing.T, s *logSetup, serr *lockedBuffer) (smtp, log string, cancel func(), done chan int) {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	type addrs struct{ smtp, log string }
++	ready := make(chan addrs, 1)
++	done, ended := make(chan int, 1), make(chan struct{})
++	var sout lockedBuffer
++	go func() {
++		defer close(ended)
++		done <- run(ctx, s.serveArgs(), &sout, serr, func(smtp, log string) { ready <- addrs{smtp, log} })
++	}()
++	t.Cleanup(func() { cancel(); <-ended })
++	select {
++	case a := <-ready:
++		return a.smtp, a.log, cancel, done
++	case code := <-done:
++		t.Fatalf("serve ended: %d %s", code, serr.String())
++	}
++	return "", "", nil, nil
++}
++
++// TestServeListenerGone (task 52b, review 52-2 N3): when Serve ends
++// because the SMTP listener is gone (closed by someone else), serve
++// closes the SMTP server too before it returns: the open session ends
++// and the server lock is free.
++func TestServeListenerGone(t *testing.T) {
++	s := newLogSetup(t)
++	lns := make(chan net.Listener, 1)
++	setServeHook(t, func(ln net.Listener, b smtpd.Backend) smtpd.Backend { lns <- ln; return b })
++	var serr lockedBuffer
++	addr, _, _, done := startServe(t, s, &serr)
++	c, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	r := bufio.NewReader(c)
++	c.SetDeadline(time.Now().Add(10 * time.Second))
++	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
++		t.Fatalf("greeting %q, %v", line, err)
++	}
++	(<-lns).Close()
++	select {
++	case code := <-done:
++		if code != 1 {
++			t.Fatalf("serve: %d %s", code, serr.String())
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("serve did not stop")
++	}
++	c.SetReadDeadline(time.Now().Add(time.Second))
++	if line, err := r.ReadString('\n'); err == nil || isTimeout(err) {
++		t.Fatalf("session still open after serve returned: %q, %v", line, err)
++	}
++	if err := s.st.CheckPeerLock(store.RoleServer); !errors.Is(err, store.ErrPeerLock) {
++		t.Fatalf("server lock after serve returned: %v", err)
++	}
++}
++
++// TestServeLogShutdown (task 52b, review 52-2 N3): when serve stops, a
++// request of the log side that is being handled is finished
++// (hs.Shutdown), not cut off.
++func TestServeLogShutdown(t *testing.T) {
++	s := newLogSetup(t)
++	var serr lockedBuffer
++	_, logAddr, cancel, done := startServe(t, s, &serr)
++	c, err := net.Dial("tcp", logAddr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	r := bufio.NewReader(c)
++	c.SetDeadline(time.Now().Add(10 * time.Second))
++	// The handler asks for the body: "100 Continue" shows it runs.
++	if _, err := c.Write([]byte("POST " + witness.PathCosign + " HTTP/1.1\r\nHost: log\r\nContent-Type: " + witness.ContentType + "\r\n" +
++		"Content-Length: 4\r\nExpect: 100-continue\r\n\r\n")); err != nil {
++		t.Fatal(err)
++	}
++	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "HTTP/1.1 100 ") {
++		t.Fatalf("expected 100 Continue: %q, %v", line, err)
++	}
++	if _, err := r.ReadString('\n'); err != nil {
++		t.Fatal(err)
++	}
++	cancel()
++	// "smtp stopped" is logged just before the log side is stopped.
++	deadline := time.Now().Add(30 * time.Second)
++	for !strings.Contains(serr.String(), "smtp stopped") {
++		if time.Now().After(deadline) {
++			t.Fatalf("serve did not stop: %s", serr.String())
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	// Shutdown waits up to loghttp.SlotWait (5 s) for the handler: the
++	// connection stays open meanwhile.
++	c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
++	if b, err := r.ReadByte(); !isTimeout(err) {
++		t.Fatalf("the running request was cut off: %q, %v", b, err)
++	}
++	c.SetDeadline(time.Now().Add(10 * time.Second))
++	if _, err := c.Write([]byte("abcd")); err != nil {
++		t.Fatal(err)
++	}
++	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "HTTP/1.1 ") {
++		t.Fatalf("no answer to the running request: %q, %v", line, err)
++	}
++	select {
++	case code := <-done:
++		if code != 0 {
++			t.Fatalf("serve: %d %s", code, serr.String())
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("serve did not stop")
++	}
++}
+diff --git a/internal/smtpd/fixes52_test.go b/internal/smtpd/fixes52_test.go
+index 6193ff6..212c734 100644
+--- a/internal/smtpd/fixes52_test.go
++++ b/internal/smtpd/fixes52_test.go
+@@ -310,7 +310,8 @@ func TestReplyWriteDeadlines(t *testing.T) {
+ 	b := newFake("info@x.example")
+ 	// The command timeout after NOOP.
+ 	c := runScript(t, b, "EHLO a\r\nHELO a\r\nNOOP\r\n", "")
+-	// QUIT, and a timeout in DATA after enough data.
++	// QUIT, and a timeout in DATA with too little data (1 octet, 200
++	// required per window: 421 Data rate too low).
+ 	c2 := runScript(t, b, "EHLO a\r\nQUIT\r\n")
+ 	c3 := runScript(t, b, dataPrefix+"x", "")
+ 	for _, c := range []*scriptConn{c, c2, c3} {
+@@ -332,28 +333,59 @@ func TestReplyWriteDeadlines(t *testing.T) {
+ 	}
+ }
+ 
++// smallSendListener gives each accepted connection the smallest send
++// buffer the kernel allows, so that a session whose replies are not read
++// is stuck in a write after a few kilobytes, however loaded the host.
++type smallSendListener struct{ net.Listener }
++
++func (l smallSendListener) Accept() (net.Conn, error) {
++	c, err := l.Listener.Accept()
++	if err == nil {
++		c.(*net.TCPConn).SetWriteBuffer(1)
++	}
++	return c, err
++}
++
+ // TestClientNotReading (task 51 F2): a client that sends commands and
+ // never reads the replies loses its session once a reply cannot be
+ // written within the command timeout; Close is not needed.
++//
++// The client's first write (60 KB of NOOP) lands in the server's receive
++// buffer at once, and the replies to a fraction of it fill the small
++// buffers on the way back: the session is stuck in a write without the
++// client having to run again, so a read timeout (client descheduled
++// under load) cannot end it in its place (task 52b, review 52-2 N2).
++// Without the write deadline it would stay stuck until Close.
+ func TestClientNotReading(t *testing.T) {
+-	b := newFake("info@x.example")
+-	s, addr := startServer(t, Config{CommandTimeout: 200 * time.Millisecond}, b)
+-	c, err := net.Dial("tcp", addr)
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := NewServer(Config{CommandTimeout: time.Second}, newFake("info@x.example"))
++	go s.Serve(smallSendListener{ln})
++	t.Cleanup(func() { s.Close() })
++	c, err := net.Dial("tcp", ln.Addr().String())
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	defer c.Close()
+-	c.(*net.TCPConn).SetReadBuffer(4096)
++	c.(*net.TCPConn).SetReadBuffer(1)
++	// The greeting: the session runs (s.total counts it). No reply is
++	// read after it.
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if line, err := bufio.NewReader(c).ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
++		t.Fatalf("greeting %q, %v", line, err)
++	}
+ 	go func() {
+ 		chunk := []byte(strings.Repeat("NOOP\r\n", 10000))
+-		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
++		c.SetWriteDeadline(time.Now().Add(20 * time.Second))
+ 		for {
+ 			if _, err := c.Write(chunk); err != nil {
+ 				return
+ 			}
+ 		}
+ 	}()
+-	deadline := time.Now().Add(8 * time.Second)
++	deadline := time.Now().Add(15 * time.Second)
+ 	for {
+ 		s.mu.Lock()
+ 		n := s.total
+diff --git a/internal/smtpd/fixes52b_test.go b/internal/smtpd/fixes52b_test.go
+new file mode 100644
+index 0000000..71f2ade
+--- /dev/null
++++ b/internal/smtpd/fixes52b_test.go
+@@ -0,0 +1,245 @@
++package smtpd
++
++import (
++	"context"
++	"errors"
++	"log/slog"
++	"net"
++	"os"
++	"regexp"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++)
++
++// TestAbortOnceFailThenTooSlow (task 52b, review 52-1 R2): a message
++// rejected in DATA (554, which aborts the delivery) whose session then
++// ends on a too low rate (the abort path of the timeout) is aborted
++// exactly once.
++func TestAbortOnceFailThenTooSlow(t *testing.T) {
++	b := newFake("info@x.example")
++	// 1200 octets: too long, fail aborts. The next window has 1 octet:
++	// too slow.
++	c := runScript(t, b, dataPrefix+strings.Repeat("x", 1200)+"\r\n", "y", "")
++	if got := strings.Join(c.codes(), " "); got != "220 250 250 250 354 421" {
++		t.Fatalf("replies %s: %q", got, c.out.String())
++	}
++	if b.aborted != 1 {
++		t.Fatalf("aborted %d times, want 1", b.aborted)
++	}
++}
++
++// panicOnHandler is a slog handler that panics at the record with
++// message msg.
++type panicOnHandler struct {
++	slog.Handler
++	msg string
++}
++
++func (h panicOnHandler) Handle(ctx context.Context, r slog.Record) error {
++	if r.Message == h.msg {
++		panic("bug at " + h.msg)
++	}
++	return h.Handler.Handle(ctx, r)
++}
++
++// TestCommitPanicLogged (task 52b, review 52-1 R1): a panic inside Commit
++// leaves the delivery in an unknown state until a restart; that gets a
++// line of its own, without addresses or content. A panic before Commit
++// (the delivery is aborted) or after it returned (the delivery is done)
++// does not.
++func TestCommitPanicLogged(t *testing.T) {
++	const line = "smtp delivery in unknown state, a restart runs its recovery"
++	for _, tc := range []struct {
++		name    string
++		b       Backend
++		panicOn string // a log message that panics
++		logged  bool
++	}{
++		{"in Commit", panicCommitBackend{newFake("info@x.example")}, "", true},
++		{"in Write", panicBackend{newFake("info@x.example")}, "", false},
++		{"after Commit", newFake("info@x.example"), "smtp message accepted", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var logs syncBuffer
++			c := &scriptConn{in: []byte(dataPrefix + "Subject: secret\r\n\r\nbody\r\n.\r\nQUIT\r\n"), now: time.Unix(1_800_000_000, 0)}
++			cfg := Config{Hostname: "script", Now: c.Now,
++				Logger: slog.New(panicOnHandler{slog.NewTextHandler(&logs, nil), tc.panicOn})}.withDefaults()
++			s := newSession(cfg, tc.b, nil, c, "192.0.2.1")
++			s.run()
++			out := logs.String()
++			want := 0
++			if tc.logged {
++				want = 1
++			}
++			if got := strings.Count(out, line); got != want {
++				t.Fatalf("%d lines %q, log:\n%s", got, line, out)
++			}
++			if !strings.Contains(out, `reason="internal error"`) {
++				t.Fatalf("session end not logged:\n%s", out)
++			}
++			if tc.logged && !regexp.MustCompile(`level=ERROR msg="`+line+`" session=`+s.info.ID+` reason="internal error in commit"\n`).MatchString(out) {
++				t.Fatalf("log:\n%s", out)
++			}
++			for _, p := range []string{"a@b", "info@x.example", "secret", "body", "192.0.2.1"} {
++				if strings.Contains(out, p) {
++					t.Fatalf("log names %q:\n%s", p, out)
++				}
++			}
++		})
++	}
++}
++
++// seqListener answers the accepts with errs in order, a nil entry with a
++// connection whose client is already gone; once errs is used up, Accept
++// waits for Close.
++type seqListener struct {
++	mu     sync.Mutex
++	errs   []error
++	closed chan struct{}
++	once   sync.Once
++}
++
++func (l *seqListener) Accept() (net.Conn, error) {
++	l.mu.Lock()
++	if len(l.errs) == 0 {
++		l.mu.Unlock()
++		<-l.closed
++		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: net.ErrClosed}
++	}
++	err := l.errs[0]
++	l.errs = l.errs[1:]
++	l.mu.Unlock()
++	if err != nil {
++		return nil, err
++	}
++	client, server := net.Pipe()
++	client.Close()
++	return server, nil
++}
++
++func (l *seqListener) Close() error {
++	l.once.Do(func() { close(l.closed) })
++	return nil
++}
++
++func (l *seqListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2525} }
++
++// TestAcceptBackoffReset (task 52b, review 52-1 R3 B): a successful accept
++// resets the wait; the next error waits minAcceptDelay again.
++func TestAcceptBackoffReset(t *testing.T) {
++	emfile := &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
++	l := &seqListener{errs: []error{emfile, emfile, nil, emfile}, closed: make(chan struct{})}
++	var logs syncBuffer
++	s := NewServer(Config{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, newFake("info@x.example"))
++	done := make(chan error, 1)
++	go func() { done <- s.Serve(l) }()
++	deadline := time.Now().Add(10 * time.Second)
++	for strings.Count(logs.String(), "smtp accept failed") < 3 {
++		if time.Now().After(deadline) {
++			t.Fatalf("log: %s", logs.String())
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	s.Close()
++	if err := <-done; !errors.Is(err, ErrClosed) {
++		t.Fatalf("Serve after Close: %v", err)
++	}
++	var retries []string
++	for _, m := range regexp.MustCompile(`retry=(\S+)`).FindAllStringSubmatch(logs.String(), -1) {
++		retries = append(retries, m[1])
++	}
++	if got := strings.Join(retries, " "); got != "5ms 10ms 5ms" {
++		t.Fatalf("waits %s, want 5ms 10ms 5ms", got)
++	}
++}
++
++// TestPartLenCapped (task 52b, review 52-1 R3 F): the length of a partial
++// line kept across read errors stays at MaxLineLen+1 however long the
++// line gets, so that it cannot wrap (int is 32 bits on 386) and let the
++// line grow again; the octets are not kept.
++func TestPartLenCapped(t *testing.T) {
++	c := &scriptConn{in: []byte(strings.Repeat("x", 5*MaxLineLen)), splits: []int{2 * MaxLineLen, 5 * MaxLineLen},
++		now: time.Unix(1_800_000_000, 0), jump: time.Second}
++	cfg := Config{Hostname: "script", Now: c.Now}.withDefaults()
++	s := newSession(cfg, newFake(), nil, c, "192.0.2.1")
++	for _, want := range []int{2 * MaxLineLen, 3 * MaxLineLen} {
++		_, n, err := s.readLine()
++		if !isTimeout(err) || n != want {
++			t.Fatalf("readLine: %d octets, %v; want %d and a timeout", n, err, want)
++		}
++		if s.partLen != MaxLineLen+1 || s.part != nil {
++			t.Fatalf("after %d octets: partLen %d, %d octets kept", n, s.partLen, len(s.part))
++		}
++	}
++}
++
++// gateHandler is a slog handler that holds the first record with message
++// msg: it reports it on reached and returns once release is closed or
++// after wait.
++type gateHandler struct {
++	msg     string
++	once    sync.Once
++	reached chan struct{}
++	release chan struct{}
++	wait    time.Duration
++}
++
++func (h *gateHandler) Enabled(context.Context, slog.Level) bool { return true }
++func (h *gateHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
++func (h *gateHandler) WithGroup(string) slog.Handler            { return h }
++
++func (h *gateHandler) Handle(_ context.Context, r slog.Record) error {
++	if r.Message != h.msg {
++		return nil
++	}
++	first := false
++	h.once.Do(func() { first = true; close(h.reached) })
++	if first {
++		select {
++		case <-h.release:
++		case <-time.After(h.wait):
++		}
++	}
++	return nil
++}
++
++// flagConn is a connection that takes every write and records Close.
++type flagConn struct {
++	closed atomic.Bool
++}
++
++func (c *flagConn) Read([]byte) (int, error)         { return 0, net.ErrClosed }
++func (c *flagConn) Write(p []byte) (int, error)      { return len(p), nil }
++func (c *flagConn) Close() error                     { c.closed.Store(true); return nil }
++func (c *flagConn) LocalAddr() net.Addr              { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2525} }
++func (c *flagConn) RemoteAddr() net.Addr             { return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1} }
++func (c *flagConn) SetDeadline(time.Time) error      { return nil }
++func (c *flagConn) SetReadDeadline(time.Time) error  { return nil }
++func (c *flagConn) SetWriteDeadline(time.Time) error { return nil }
++
++// TestRefusalHelperBeforeClose (task 52b, review 52-2 N4): the helper
++// answering a connection above the limit is added to the wait group
++// before handle leaves the lock, so Close waits for it even when Close
++// comes between the decision and the helper's start (here: while handle
++// logs the refusal). Close must not return before the helper has closed
++// the connection.
++func TestRefusalHelperBeforeClose(t *testing.T) {
++	h := &gateHandler{msg: "smtp connection refused", reached: make(chan struct{}), release: make(chan struct{}),
++		wait: 300 * time.Millisecond}
++	defer close(h.release)
++	s := NewServer(Config{MaxConns: 1, Logger: slog.New(h)}, newFake("info@x.example"))
++	s.mu.Lock()
++	s.total = 1 // the limit is reached
++	s.mu.Unlock()
++	c := &flagConn{}
++	go s.handle(c)
++	<-h.reached
++	s.Close()
++	if !c.closed.Load() {
++		t.Fatal("Close returned before the helper for a refused connection ended")
++	}
++}
+diff --git a/internal/smtpd/session.go b/internal/smtpd/session.go
+index c49a4e3..0b19261 100644
+--- a/internal/smtpd/session.go
++++ b/internal/smtpd/session.go
+@@ -403,8 +403,10 @@ func (s *session) data() error {
+ 	// once; a panic before Commit (in the backend or here) discards it
+ 	// too before run contains the panic. A panic inside Commit leaves d
+ 	// alone: its state is unknown, and the spool transaction is what
+-	// Recover needs to roll it back at the next start (5.2).
+-	open := true
++	// Recover needs to roll it back at the next start (5.2). As the
++	// server keeps running, that is logged on its own, without addresses
++	// or content: until a restart the delivery may sit half done.
++	open, committing := true, false
+ 	abort := func() {
+ 		if open {
+ 			open = false
+@@ -413,6 +415,10 @@ func (s *session) data() error {
+ 	}
+ 	defer func() {
+ 		if r := recover(); r != nil {
++			if committing {
++				s.cfg.Logger.Error("smtp delivery in unknown state, a restart runs its recovery", "session", s.info.ID,
++					"reason", "internal error in commit")
++			}
+ 			abort()
+ 			panic(r)
+ 		}
+@@ -522,8 +528,10 @@ func (s *session) data() error {
+ 		s.log("smtp message rejected", "status", failure.code, "size", size)
+ 		return s.reply(failure.code, failure.text)
+ 	}
+-	open = false
+-	if err := d.Commit(); err != nil {
++	open, committing = false, true
++	err = d.Commit()
++	committing = false
++	if err != nil {
+ 		if errors.Is(err, ErrDiskFull) {
+ 			s.log("smtp message rejected", "status", 452, "size", size)
+ 			return s.reply(452, "4.3.1 Insufficient system storage")
+-- 
+2.43.0
+
