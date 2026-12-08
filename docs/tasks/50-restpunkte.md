@@ -1,0 +1,17 @@
+# Restpunkte aus den Prüfungen der Fassung 5 des PQ-Entwurfs (877f7a1)
+
+Beide Prüfer haben Fassung 5 als abnahmefähig bewertet (kein Fund über niedrig). Die folgenden Punkte gehören in die Aufträge der genannten Pakete; jeder Auftrag nimmt seine Punkte auf und nennt im Bericht, wie sie umgesetzt sind. Notizen: `scratchpad/rev50e-1/notes.md`, `scratchpad/rev50e-2/notes.md` (Kopien unten zusammengefasst).
+
+| Paket | Punkt | Quelle |
+|---|---|---|
+| P0 | `envelope.File.VerifySignature` (`open.go:31`) sieht die Suite: in die Liste der alten Funktionen, die hybride Eingaben ausdrücklich ablehnen (Vorgabe 5), Ablehnung von Suite 2 | Rev-50e-1 H2 |
+| P0 | Sperre im Server genau fassen: „jeder Befehl, der einen Pin liest“ (`invite create` liest keinen) | Rev-50e-1 H3 |
+| P0/P6 | Form aus `Config.LogKey` (`note.Verifier`) nicht über Typprüfung erkennen, sondern über ein eigenes Feld | Rev-50e-1 H6 |
+| P2 | `VerifySignature` lehnt Suite 2 ausdrücklich ab | Rev-50e-1 H2 |
+| P3 | `DecodeUser` (`user.go:152`), `Encode` (`:119`), `check` (`:43`, `VerifyGenerationChain`) verzweigen nach Feld 5 auf die hybride Prüfung, sonst lehnt `DecodeUser` jeden hybriden `user.rec` ab | Rev-50e-1 H1 |
+| P3b | Szenarien „Unterschied nur im ML-DSA-Schlüssel“ (`sameWitnessSet`, `sameWitnesses`, `readWitnesses`) nur auf Funktionsebene testbar (Sperre und Konstruktor brechen den Befehl vorher ab) | Rev-50e-1 H5, Rev-50e-2 H3 |
+| P3b | `ingest.New` kann ein hybrides Zertifikat schon ab P3b ablehnen (bis P4 vergleicht `ingest.go:213` nur den Ed25519-Teil) | Rev-50e-2 H4 |
+| P7 | `RotateOptions` hat keinen Pin: bei `ingest-rotate` und `admin-rotate` greift fail closed erst beim Eintragen ins Log; das im Auftrag ausdrücklich sagen | Rev-50e-2 H5 |
+| P7b | **`Open` signiert Checkpoints (`writeCheckpoints`, `client.go:801`) und setzt Postfächer fort (`resumeMailboxes`, `:802`)**: unter hybridem Pin bis P5 beide Aufrufe überspringen oder ablehnen, wenn Postfächer vorhanden sind; Szenario dazu | Rev-50e-1 N1 |
+| P7b | `FlagNames` (`flags.go:45`) erlauben; `Mailboxes()` (`client.go:907`, ohne Fehlerwert) liefert unter hybridem Pin eine leere Liste | Rev-50e-2 N2, Rev-50e-1 H4 |
+| P8 | Tabelle „Vollständige Suche“ in 4.2 um `internal/ceremony/initdev_dev_test.go:44,52,55` (`ReadKey`) und `cmd/gomail-ceremony/dev_dev_test.go:24-26` (`init --dev`) ergänzen (beide grün); `TestKeygenAndServe` reicht `:95-155` | Rev-50e-2 N1, H1, H2 |
