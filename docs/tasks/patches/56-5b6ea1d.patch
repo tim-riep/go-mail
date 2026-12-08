@@ -1,0 +1,497 @@
+From 5b6ea1d4642e5d0cdc885044f35bdffa74ae3b49 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 23:00:58 +0000
+Subject: [PATCH] docs: specification 1.5 (Suite 2, hybrid signatures)
+
+Task: docs/tasks/56-p0-spezifikation-15.md
+---
+ docs/PLAN.md | 234 ++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 204 insertions(+), 30 deletions(-)
+
+diff --git a/docs/PLAN.md b/docs/PLAN.md
+index 6e18f93..777fce5 100644
+--- a/docs/PLAN.md
++++ b/docs/PLAN.md
+@@ -1,6 +1,6 @@
+ # go-mail: Proof of Concept
+ 
+-Version 1.4, Stand: 26.10.2026 (Änderungen in den Abschnitten 13 bis 16)
++Version 1.5, Stand: 08.12.2026 (Änderungen in den Abschnitten 13 bis 17)
+ 
+ go-mail ist der erste Baustein der Go-Business-Cloud. Der PoC nimmt Mails per SMTP an und legt sie als einzelne, immer verschlüsselte Dateien in einem Dateisystem ab. Der Server kann Mails empfangen, ablegen und für die Suche vorbereiten, hält aber zu keinem Zeitpunkt einen Schlüssel, mit dem er gespeicherte Daten lesen könnte.
+ 
+@@ -31,7 +31,7 @@ go-mail ist der erste Baustein der Go-Business-Cloud. Der PoC nimmt Mails per SM
+ - Jede Datei im Datenverzeichnis ist verschlüsselt. Ausnahmen sind ausschließlich öffentliche Schlüssel, Signaturen und die Zuordnung von Adressen zu Postfächern.
+ - Klartext einer Mail existiert nur im Arbeitsspeicher, nur während des Empfangs und auf dem Gerät des Benutzers.
+ - Kein Wurzelschlüssel wird im Betrieb verwendet. Verwendet werden immer nur abgeleitete oder zertifizierte Teilschlüssel.
+-- Keine externen Abhängigkeiten außer `golang.org/x/crypto`, `golang.org/x/mod` und `golang.org/x/text`. Alles andere wird mit der Go-Standardbibliothek umgesetzt. Mindestversion ist **Go 1.26**, weil erst diese HPKE mitbringt. Die drei Module werden vom Go-Team gepflegt und nur dort genutzt, wo die Standardbibliothek nichts Gleichwertiges bietet: Argon2id aus `x/crypto`, das Transparenzlog aus `x/mod/sumdb/tlog` und die Unicode-Normalisierung aus `x/text/unicode/norm`. Ihre Versionen sind in `go.mod` fest vorgegeben.
++- Keine externen Abhängigkeiten außer `golang.org/x/crypto`, `golang.org/x/mod` und `golang.org/x/text`. Alles andere wird mit der Go-Standardbibliothek umgesetzt. Mindestversion ist **Go 1.27**, weil erst diese ML-DSA (`crypto/mldsa`) mitbringt; HPKE mit dem hybriden KEM gibt es seit Go 1.26. Gebaut wird nicht gegen das FIPS-Modul v1.0.0 der Standardbibliothek, das kein ML-DSA enthält. Die drei Module werden vom Go-Team gepflegt und nur dort genutzt, wo die Standardbibliothek nichts Gleichwertiges bietet: Argon2id aus `x/crypto`, das Transparenzlog aus `x/mod/sumdb/tlog` und die Unicode-Normalisierung aus `x/text/unicode/norm`. Ihre Versionen sind in `go.mod` fest vorgegeben.
+ 
+ ---
+ 
+@@ -41,18 +41,18 @@ go-mail ist der erste Baustein der Go-Business-Cloud. Der PoC nimmt Mails per SM
+ 
+ ```
+ Plattform-Root (offline, Shamir 3 von 5)
+-├── platform/identity/<gen>      signiert alle öffentlichen Plattformschlüssel
+-├── platform/admin/<gen>         signiert Adresszuordnungen und Einladungen
+-└── platform/ingest/<gen>        signiert Metadaten beim Empfang
++├── platform/identity/<gen>      Ed25519 + ML-DSA-65, signiert alle öffentlichen Plattformschlüssel
++├── platform/admin/<gen>         Ed25519 + ML-DSA-65, signiert Adresszuordnungen und Einladungen
++└── platform/ingest/<gen>        Ed25519 + ML-DSA-65, signiert Metadaten beim Empfang
+ 
+ Benutzer-Seed (nur auf Papier, nie dauerhaft auf einem Gerät)
+-├── user/root                    zertifiziert die Generationen, nur bei Bedarf aus dem Seed berechnet
+-├── user/identity/<gen>          signiert Flags, Mitgliedschaften, Epochen
+-└── user/unwrap/<gen>            entpackt Postfachschlüssel
++├── user/root                    Ed25519 + ML-DSA-65, zertifiziert die Generationen, nur bei Bedarf aus dem Seed berechnet
++├── user/identity/<gen>          Ed25519 + ML-DSA-65, signiert Flags, Mitgliedschaften, Epochen
++└── user/unwrap/<gen>            X25519 und MLKEM768-X25519, entpackt Postfachschlüssel
+ 
+ Postfach-Epoche (zufällig erzeugt, für jedes Mitglied verpackt)
+-├── content                      X25519, für Mails
+-├── meta                         X25519, für Metadaten und Begriffslisten
++├── content                      Suite 1: X25519, Suite 2: MLKEM768-X25519, für Mails
++├── meta                         Suite 1: X25519, Suite 2: MLKEM768-X25519, für Metadaten und Begriffslisten
+ └── index                        symmetrisch, für Suchmarken
+ 
+ Datei (zufällig erzeugt, pro Datei)
+@@ -61,11 +61,13 @@ Datei (zufällig erzeugt, pro Datei)
+ 
+ Der Baum zeigt die Zuordnung, nicht die Ableitung. Abgeleitet wird nur innerhalb von Plattform-Root und Benutzer-Seed. Epochenschlüssel und Dateischlüssel sind immer zufällig erzeugt und hängen mit den Ebenen darüber nur über Verpackungen zusammen.
+ 
++Der Baum zeigt die Schlüssel einer Plattform mit hybridem Pin (2.3) ab Version 1.5. Auf einer Plattform mit nicht hybridem Pin, wie sie vor Version 1.5 entstanden sind, gibt es nur die Ed25519- und X25519-Schlüssel und nur Epochen der Suite 1 (3.5 Regel 9).
++
+ ### 2.2 Benutzerschlüssel
+ 
+ **Erzeugung vor dem Anlegen.** Bevor ein Benutzer im System existiert, erzeugt er auf seinem Gerät einen Seed mit 256 Bit Zufall aus `crypto/rand`. Der Server sieht ihn nie.
+ 
+-**Seed-Format.** Der Seed wird nach BIP-39 mit der englischen Wortliste als 24 Wörter kodiert, inklusive der 8 Bit Prüfsumme. Die BIP-39-eigene Passphrase-Ableitung (PBKDF2 zum Wallet-Seed) wird **nicht** verwendet. Die 24 Wörter stehen nur für die 32 Byte Entropie. Eine spätere Änderung des Ableitungsverfahrens erhält einen neuen Versions-String (`v2`), der Seed bleibt gültig.
++**Seed-Format.** Der Seed wird nach BIP-39 mit der englischen Wortliste als 24 Wörter kodiert, inklusive der 8 Bit Prüfsumme. Die BIP-39-eigene Passphrase-Ableitung (PBKDF2 zum Wallet-Seed) wird **nicht** verwendet. Die 24 Wörter stehen nur für die 32 Byte Entropie. Eine spätere Änderung des Ableitungsverfahrens erhält einen neuen Versions-String (`v2`), der Seed bleibt gültig. Neue Labels bei unverändertem HKDF sind keine Änderung des Verfahrens; die Labels der Version 1.5 stehen deshalb unter `gomail/v1/`.
+ 
+ **Ableitung.** Einmalig `prk = HKDF-Extract(salt = "gomail/v1/user-seed", ikm = seed)`, danach pro Schlüssel `HKDF-Expand(prk, info, 32)`. Kodierung von `info`:
+ 
+@@ -81,10 +83,15 @@ Das Nullbyte trennt Label und Generation eindeutig. Labels enthalten selbst nie
+ | Root | `gomail/v1/user/root` | nein | Ed25519 | nirgends dauerhaft, nur kurz im Speicher, wenn der Seed eingegeben wird |
+ | Identität | `gomail/v1/user/identity` | ja | Ed25519 | Schlüsselspeicher des Geräts |
+ | Entpacken | `gomail/v1/user/unwrap` | ja | X25519 | Schlüsselspeicher des Geräts |
++| Root ML-DSA | `gomail/v1/user/root-mldsa65` | nein | ML-DSA-65 | nirgends dauerhaft, wie Root |
++| Identität ML-DSA | `gomail/v1/user/identity-mldsa65` | ja | ML-DSA-65 | Schlüsselspeicher des Geräts |
++| Entpacken hybrid | `gomail/v1/user/unwrap-mlkem768x25519` | ja | MLKEM768-X25519 | Schlüsselspeicher des Geräts |
++
++**Umwandlung in Schlüssel.** Für Ed25519 werden die 32 Byte als Seed an `ed25519.NewKeyFromSeed` übergeben, für X25519 an `ecdh.X25519().NewPrivateKey`, das die Bits intern nach RFC 7748 anpasst. Für MLKEM768-X25519 werden die 32 Byte an `hpke.MLKEM768X25519().NewPrivateKey` übergeben (X-Wing-Seed), für ML-DSA-65 an `mldsa.NewPrivateKey(mldsa.MLDSA65(), …)` (Seed ξ nach FIPS 204); `DeriveKeyPair` wird nicht verwendet. Für jede Zeile der Tabelle werden Testvektoren aus festen Seeds festgeschrieben. Dieselben Regeln gelten mit dem Salt `gomail/v1/platform-root` für den Plattform-Root.
+ 
+-**Umwandlung in Schlüssel.** Für Ed25519 werden die 32 Byte als Seed an `ed25519.NewKeyFromSeed` übergeben, für X25519 an `ecdh.X25519().NewPrivateKey`, das die Bits intern nach RFC 7748 anpasst. Für jede Zeile der Tabelle werden Testvektoren aus festen Seeds festgeschrieben. Dieselben Regeln gelten mit dem Salt `gomail/v1/platform-root` für den Plattform-Root.
++Jedes Label gehört zu genau einem Algorithmus. Dieselben 32 Byte werden deshalb nie für zwei Algorithmen verwendet. Labels und Umwandlung sind endgültig, sobald der erste daraus abgeleitete Schlüssel im Log steht.
+ 
+-**Was auf dem Gerät liegt.** Nur Identität und Entpackschlüssel der **aktuellen** Generation, nie der Seed und nie der Root. Geht ein Gerät verloren, hat der Finder höchstens diese Generation und kann keine neue erzeugen.
++**Was auf dem Gerät liegt.** Nur Identität und Entpackschlüssel der **aktuellen** Generation, nie der Seed und nie der Root. Geht ein Gerät verloren, hat der Finder höchstens diese Generation und kann keine neue erzeugen. Bei hybriden Benutzern liegen zusätzlich ML-DSA-Identität und hybrider Entpackschlüssel der aktuellen Generation dort (Schlüsselspeicher Version 2). Beim Öffnen prüft der Client alle Schlüssel des Schlüsselspeichers gegen `user.rec`, bei der Wiederherstellung aus dem Seed alle Schlüssel jeder Generation.
+ 
+ **Generationen.**
+ 
+@@ -100,6 +107,8 @@ Das Nullbyte trennt Label und Generation eindeutig. Labels enthalten selbst nie
+ 
+ Weil alle Generationen aus dem Seed ableitbar sind, gefährdet eine Rotation die Wiederherstellung nicht: Wer den Seed hat, kann jede Generation neu berechnen.
+ 
++**Hybride Benutzer.** Ein Benutzer ist hybrid, wenn sein `user.rec` den öffentlichen ML-DSA-Root trägt. Auf einer Plattform mit hybridem Pin (2.3) sind alle Benutzer hybrid, auf einer anderen keiner; `gomailctl keygen` legt den Benutzer in der Form des Pins an. Der ML-DSA-Root entsteht bei der Registrierung und ändert sich nie; jeder spätere Eintrag des Benutzers im Log muss ihn unverändert tragen. Jede Generation eines hybriden Benutzers trägt beide hybriden Schlüssel (ML-DSA-Identität und hybriden Entpackschlüssel) neben den Schlüsseln aus der Tabelle, auch den X25519-Entpackschlüssel; Generationen anderer Benutzer tragen sie nie. Eine Generation, die von der Form ihres `user.rec` abweicht, macht den ganzen `user.rec` ungültig. Ein hybrider Benutzer hat höchstens 64 Generationen (3.8). Root und Identität eines hybriden Benutzers signieren nach 3.7 hybrid. Einen nicht hybriden Benutzer nimmt das Log einer Plattform mit hybridem Pin nicht auf (3.5 Regel 9); `gomailctl mailbox share` mit ihm scheitert dort wie mit jedem Benutzer, der nicht im Log steht. Benutzer, die vor Version 1.5 registriert wurden, bleiben auf ihrer Plattform gültig, aber nicht hybrid; hybrid wird ein solcher Benutzer nur durch eine Registrierung auf einer Plattform mit hybridem Pin. Einen Befehl zum Aufrüsten gibt es nicht.
++
+ **Lokale Ablage im Client.** Der Schlüsselspeicher liegt unter `~/.config/gomailctl/keystore`:
+ 
+ - verschlüsselt mit AES-256-GCM, Schlüssel per Argon2id aus der Passphrase (Standard 64 MiB, 3 Durchläufe, 4 Threads)
+@@ -108,6 +117,7 @@ Weil alle Generationen aus dem Seed ableitbar sind, gefährdet eine Rotation die
+ - Version und alle KDF-Parameter stehen im Kopf der Datei und sind über die AAD mitauthentifiziert
+ - Dateirechte 0600, Schreiben atomar über temporäre Datei, `fsync` und Umbenennen
+ - private Schlüssel werden nach Gebrauch im Speicher überschrieben, soweit Go das zulässt
++- private Schlüssel aus `crypto/hpke` werden nie über das Ergebnis von `Bytes()` überschrieben, nur über eine Kopie; `Bytes()` des hybriden KEM liefert den internen Seed. Wer einen privaten Schlüssel kodiert, erhält beim zweiten Kodieren dieselben Bytes
+ 
+ Gegen ein kompromittiertes, entsperrtes Gerät schützt das nicht. Wer dort Code ausführen kann, liest alles, worauf der Benutzer Zugriff hat. Hardware-Schlüssel (FIDO2, YubiKey, TPM) und eigene Schlüssel pro Gerät sind nicht Teil des PoC und für später vorgesehen.
+ 
+@@ -138,6 +148,8 @@ Gegen ein kompromittiertes, entsperrtes Gerät schützt das nicht. Wer dort Code
+ }
+ ```
+ 
++Bei einem hybriden Benutzer kommen `"root_mldsa_pub": "<ml-dsa-65, base64>"` und je Generation `"identity_mldsa_pub": "<ml-dsa-65, base64>"` und `"unwrap_hybrid_pub": "<mlkem768x25519, base64>"` hinzu; `sig` ist dann jeweils hybrid nach 3.7. Die Felder stehen in 3.8.
++
+ Eine Registrierung ist nur mit einem Einladungscode möglich, den der Admin vorher erzeugt. Der Admin kann damit keinen Benutzer anlegen, dessen Schlüssel er kennt.
+ 
+ ### 2.3 Plattformschlüssel
+@@ -151,8 +163,11 @@ Eine Registrierung ist nur mit einem Einladungscode möglich, den der Admin vorh
+ | Identität | `gomail/v1/platform/identity` + Generation | Ed25519 | nur in der Zeremonie, öffentlicher Teil im Client hinterlegt |
+ | Admin | `gomail/v1/platform/admin` + Generation | Ed25519 | beim Administrator, getrennt vom Server |
+ | Ingest | `gomail/v1/platform/ingest` + Generation | Ed25519 | privater Teil beim SMTP-Server |
++| Identität ML-DSA | `gomail/v1/platform/identity-mldsa65` + Generation | ML-DSA-65 | wie Identität |
++| Admin ML-DSA | `gomail/v1/platform/admin-mldsa65` + Generation | ML-DSA-65 | wie Admin |
++| Ingest ML-DSA | `gomail/v1/platform/ingest-mldsa65` + Generation | ML-DSA-65 | wie Ingest |
+ 
+-Kodierung der Labels mit Generation wie in 2.2. Admin- und Ingest-Schlüssel werden mit dem Identitätsschlüssel zertifiziert (`platform/admin-<gen>.cert`, `platform/ingest-<gen>.cert`). Clients akzeptieren nur Signaturen, die auf ein solches Zertifikat zurückgehen.
++Kodierung der Labels mit Generation und Umwandlung wie in 2.2. Die ML-DSA-Schlüssel gibt es nur auf einer Plattform mit hybridem Pin; dort hat jede Rolle beide Schlüssel ihrer Generation. Admin- und Ingest-Schlüssel werden mit dem Identitätsschlüssel zertifiziert (`platform/admin-<gen>.cert`, `platform/ingest-<gen>.cert`). Clients akzeptieren nur Signaturen, die auf ein solches Zertifikat zurückgehen.
+ 
+ **Formate.** Zertifikate und Nachfolgen sind Datensätze nach 3.6:
+ 
+@@ -164,6 +179,8 @@ Kodierung der Labels mit Generation wie in 2.2. Admin- und Ingest-Schlüssel wer
+ 
+ Signiert wird jeweils der Datensatz ohne das Signaturfeld, mit der Signaturdomäne nach 3.7. `platform-revoked` ist kein signierter Datensatz und hat keine Signaturdomäne. Admin und Ingest tragen darin dieselben Rollenwerte wie im Zertifikat (1 und 2), die Identität den Wert 0.
+ 
++**Hybride Plattform** (Version 1.5). `platform-cert` und `platform-succ` tragen zusätzlich den öffentlichen ML-DSA-Schlüssel (3.8). Eine Identität mit ML-DSA-Schlüssel signiert hybrid und zertifiziert nur Schlüssel mit ML-DSA-Teil und nur eine Nachfolgerin mit ML-DSA-Teil; eine Identität ohne ML-DSA-Schlüssel zertifiziert nur Schlüssel und Nachfolgerinnen ohne. Ein Pin ist hybrid, wenn seine aktuelle Identität einen ML-DSA-Schlüssel trägt. Ein hybrider Pin nennt zu jeder Identitätsgeneration und zu jedem Zeugen auch den ML-DSA-Schlüssel; ein Pin, der das nur für einen Teil tut, ist ungültig. Die Form einer Plattform ändert sich damit nie; eine hybride Plattform entsteht durch eine neue Zeremonie mit neuem Datenverzeichnis und eigenem Log, empfohlen mit neuem Origin. Ein hybrider Pin über einem bestehenden Datenverzeichnis einer nicht hybriden Plattform wird nicht benutzt: Der Server startet nicht, weil `platform/identity-<gen>.pub` nicht zum Pin passt (4). Auf einer bestehenden Plattform erzeugt die Zeremonie Schlüssel, Zertifikate und Nachfolgen in der Form ihres Pins. Für das Log einer Plattform gilt 3.5 Regel 9.
++
+ **Adresszuordnungen.** Jede Zuordnung einer Adresse zu einem Postfach wird vom Admin-Schlüssel signiert und ins Transparenzlog eingetragen. `addresses.json` ist nur eine Arbeitskopie für den Server. Der Client prüft für jede Mail, dass die Empfängeradresse laut Log zum Zeitpunkt des Empfangs seinem Postfach zugeordnet war. Leitet ein Server eine Adresse still auf ein anderes Postfach um, fällt das spätestens beim Abgleich des Logs auf.
+ 
+ **Widerrufe und Aktualität.** Widerrufe von Generationen, egal ob Plattform oder Benutzer, werden über das Transparenzlog verteilt. Ein Client, der einen Widerruf noch nicht kennt, kann ihn durch lokale Signaturprüfung nicht erkennen. Deshalb gilt eine Aktualitätsgrenze: Ist der zuletzt geprüfte Baumkopf älter als 24 Stunden, verarbeitet der Client keine neuen Signaturen, bis er einen aktuellen Kopf mit Zeugenbestätigung (siehe 2.7) geprüft hat.
+@@ -196,6 +213,8 @@ Für Admin und Ingest wird der Widerruf mit `gomail-ceremony revoke` erstellt: e
+ 4. Probe-Rekonstruktion aus drei zufällig gewählten Anteilen
+ 5. Rechner ausschalten
+ 
++Für eine hybride Plattform leitet die Zeremonie in Schritt 2 zu jedem Schlüssel auch den ML-DSA-Schlüssel ab. Die privaten Schlüsseldateien tragen dann beide Seeds, Zertifikate und Pin sind hybrid. Ob die Plattform hybrid wird, folgt aus den Schlüsseln der Zeugen, die `init` übergeben werden (9.2); gemischte Zeugen sind ein Fehler.
++
+ Für einen neuen Ingest-Schlüssel oder eine Neuverteilung der Anteile kommen drei Anteilsinhaber in einer neuen Zeremonie zusammen.
+ 
+ Änderung nach D93: ebenso für einen neuen Admin-Schlüssel (`admin-rotate`), einen Widerruf (`revoke`) und eine Nachfolge der Identität (`succeed`, auch nach Kompromittierung).
+@@ -204,11 +223,11 @@ Für einen neuen Ingest-Schlüssel oder eine Neuverteilung der Anteile kommen dr
+ 
+ Jedes Postfach besteht aus einer Folge von **Epochen**. Eine Epoche hat drei Schlüssel, die **zufällig** erzeugt werden und nicht abgeleitet sind:
+ 
+-- `content`: X25519-Schlüsselpaar für Mails
+-- `meta`: X25519-Schlüsselpaar für Metadaten und Begriffslisten
++- `content`: Schlüsselpaar für Mails, X25519 bei Suite 1, MLKEM768-X25519 bei Suite 2
++- `meta`: dasselbe für Metadaten und Begriffslisten
+ - `index`: 32 Byte für die Suchmarken
+ 
+-Zufällig statt abgeleitet, damit gelöschte Epochen wirklich unlesbar werden.
++Zufällig statt abgeleitet, damit gelöschte Epochen wirklich unlesbar werden. Bei Suite 2 entstehen `content` und `meta` aus je 32 Byte aus `crypto/rand`, die an `hpke.MLKEM768X25519().NewPrivateKey` übergeben werden.
+ 
+ **Epochenwechsel und Gründe.** Jede `epoch.rec` trägt genau einen Grund:
+ 
+@@ -248,9 +267,9 @@ In allen drei Fällen zeigt der Client eine Warnung und verarbeitet die betroffe
+ 
+ **Vorrat.** Neue Epochen erzeugt immer der Client eines Mitglieds, weil nur Mitglieder die Schlüssel verpacken können. Bei jedem Login legt der Client deshalb Epochen für die nächsten drei Monate an. Fehlt beim Monatswechsel trotzdem eine Epoche, verwendet der Server die zuletzt vorhandene weiter und vermerkt das. Der nächste Client erzeugt dann eine Epoche mit sofortigem Beginn.
+ 
+-**Verpackung für Mitglieder.** `epochs/<n>/members/<user-id>.wrap` enthält alle drei privaten Epochenschlüssel, verpackt für den aktuellen Entpackschlüssel des Mitglieds, signiert mit der Identität des Mitglieds, das die Verpackung erstellt hat.
++**Verpackung für Mitglieder.** `epochs/<n>/members/<user-id>.wrap` enthält alle drei privaten Epochenschlüssel, verpackt für den aktuellen Entpackschlüssel des Mitglieds, signiert mit der Identität des Mitglieds, das die Verpackung erstellt hat. Die Verpackung ist eine Datei in der Suite ihrer Epoche. Bei Suite 1 ist sie für den X25519-Entpackschlüssel verpackt, bei Suite 2 für den hybriden.
+ 
+-**Wiederherstellungsempfänger.** Ist für ein Postfach ein Wiederherstellungsschlüssel festgelegt, bekommt er pro Epoche eine eigene Verpackung `epochs/<n>/members/recovery.wrap` (Empfängertyp 4), genau wie ein Mitglied. Er steht in der Mitgliederliste der `epoch.rec` und wird damit vom Transparenzlog erfasst. In einzelne Mail- oder Metadatendateien wird er nie eingetragen. Wird er nachträglich festgelegt, verpackt ein Mitglied die bestehenden Epochen für ihn, ohne eine einzige Datei anzufassen.
++**Wiederherstellungsempfänger.** Ist für ein Postfach ein Wiederherstellungsschlüssel festgelegt, bekommt er pro Epoche eine eigene Verpackung `epochs/<n>/members/recovery.wrap` (Empfängertyp 4), genau wie ein Mitglied. Er steht in der Mitgliederliste der `epoch.rec` und wird damit vom Transparenzlog erfasst. In einzelne Mail- oder Metadatendateien wird er nie eingetragen. Wird er nachträglich festgelegt, verpackt ein Mitglied die bestehenden Epochen für ihn, ohne eine einzige Datei anzufassen. Sein öffentlicher Datensatz (`recovery-pub`) trägt beide Entpackschlüssel, X25519 und MLKEM768-X25519, abgeleitet wie die eines Benutzers mit Generation 1; ein Datensatz ohne den hybriden wird abgelehnt, auf jeder Plattform. Jeder Wiederherstellungsempfänger ist damit hybrid. Auf einer Plattform mit nicht hybridem Pin bleibt der hybride Schlüssel ungenutzt, weil Epochen der Suite 1 für den X25519-Schlüssel verpacken.
+ 
+ ### 2.5 Geteilte Postfächer
+ 
+@@ -292,6 +311,8 @@ Für eine Löschung im Sinne von go-mail gilt deshalb:
+ 
+ Was ein Mitglied bewusst exportiert oder auf einem nicht mehr verbundenen Gerät behalten hat, bleibt lesbar. Das lässt sich technisch nicht verhindern, nur organisatorisch regeln. Für Geschäftspostfächer gelten die Aufbewahrungsfristen nach HGB und AO von sechs bzw. zehn Jahren. Crypto-Shredding ist dort das Werkzeug für das sichere Löschen nach Ablauf der Frist, nicht davor.
+ 
++**Quantenrechner.** Gegen einen Angreifer mit einem Quantenrechner, der X25519 bricht, wirkt Crypto-Shredding nur bei Epochen der Suite 2. Bei Suite 1 lässt sich der private Epochenschlüssel aus dem öffentlichen in `epoch.rec` berechnen. Daten in Epochen der Suite 1 bleiben gegen diesen Angreifer ungeschützt; sie werden nicht neu verschlüsselt.
++
+ ### 2.7 Konsistenz der Zustände
+ 
+ Signierte Epochenkette und lokale Versionsstände schützen nur einen Client, der seinen bisherigen Zustand kennt. Ein Server könnte einem neuen Gerät oder zwei Mitgliedern unterschiedliche, jeweils gültig signierte Ketten zeigen, etwa einem Mitglied eine Kette, in der ein anderes nie entfernt wurde. Dagegen gibt es drei Maßnahmen.
+@@ -313,6 +334,18 @@ Damit kann der Server Einträge nicht still entfernen oder umschreiben. Er kann
+ - Ein Zeuge signiert für ein Log nie zwei Köpfe gleicher Größe mit verschiedenem Inhalt. Damit kann es pro Zeuge nur eine Sicht geben.
+ - Clients akzeptieren einen Baumkopf nur mit der Signatur von mindestens einem Zeugen, im Betrieb mit echten Mails von mindestens zwei aus drei. Die öffentlichen Schlüssel der Zeugen sind im Client hinterlegt wie die Plattformidentität.
+ 
++**Hybride Zeugen und Köpfe** (Version 1.5). Das Verfahren (Witness Cosigning, Format der Note) bleibt. Für ein Log mit hybridem Pin gilt:
++
++- Baumköpfe und Gegensignaturen sind hybrid signiert (3.7, „Hybride Signatur“). Ein Zeuge mit hybridem Schlüssel im Pin zählt nur mit hybrider Gegensignatur; eine Ed25519-Gegensignatur eines hybriden Zeugen zählt nie.
++- Alle Zeugen eines Logs haben die Form des Pins, auch in `platform/witnesses.rec`; weicht die Form ab, startet der Server nicht. Ein Zeuge gegensigniert nur Logs in der Form seines eigenen Schlüssels: Alle Log-Schlüssel, die er kennt, haben diese Form, sonst startet er nicht.
++- Unter einem hybriden Pin wiederholt sich keiner der beiden Teile eines Zeugenschlüssels zwischen zwei Zeugen. Eine Gegensignatur zählt für das Quorum nur, wenn weder der Ed25519- noch der ML-DSA-Schlüssel ihres Zeugen schon gezählt ist.
++- Die Schlüssel der Zeugen und des Logs tragen in der Note das Algorithmusbyte 0xff, direkt gefolgt von der festen ASCII-Kennung `gomail/v1/note/ed25519-mldsa65` (30 Byte); das ist die Form, die C2SP „signed-note“ für Signaturtypen ohne eigenes Algorithmusbyte vorsieht. Beim Lesen wird die Kennung byte-genau verglichen; danach folgen genau 32 + 1.952 Byte (öffentlich) bzw. 32 + 32 Byte (privat). Zeugen, die nur Ed25519 kennen, können für eine hybride Plattform nicht gegensignieren.
++- Die öffentliche Zeile eines hybriden Zeugen hat die Form `<name>+<hash>+<base64(0xff ‖ Kennung ‖ Ed25519 ‖ ML-DSA-65)>`. Der Schlüssel ist 2.015 Byte lang, die Zeile mit einem Namen von 1 bis 64 Zeichen 2.699 bis 2.762 Zeichen. `<hash>` sind wie bei `note` die ersten vier Byte von SHA-256 über Name, Zeilenumbruch (0x0A) und Schlüssel einschließlich Algorithmusbyte und Kennung; ein hybrider Schlüssel hat deshalb nie denselben Hash wie sein Ed25519-Teil allein. Jede Zeile wird nach dem Dekodieren neu kodiert und mit der Eingabe verglichen, der Hash wird nachgerechnet; eine nicht kanonische Base64-Schreibweise wird abgelehnt. Die Zeile des Log-Schlüssels (Name `gomail-log`) hat dieselbe Form.
++- Die private Zeile `PRIVATE+KEY+<name>+<hash>+<base64>` eines hybriden Zeugen trägt 0xff, die Kennung, den Ed25519-Seed und den ML-DSA-Seed (95 Byte, höchstens 214 Zeichen). Ihr `<hash>` wird über den öffentlichen Schlüssel gebildet, nicht über die Seeds.
++- Eine hybride Signaturzeile enthält die Kennung nicht: Sie trägt den Hash des Schlüssels (4 Byte) und die hybride Signatur (3.373 Byte).
++
++**Fingerabdruck des Pins.** Ein Client, der das Log prüft, hält dafür einen Prüfindex und verwirft ihn, sobald sich der Fingerabdruck seines Pins ändert. Der Fingerabdruck ist SHA-256 über `"gomail/v1/translog-anchor" || 0x00` und je Identität der Liste Generation (uint32 Big Endian) und Ed25519-Schlüssel; trägt der Pin Widerrufe (Feld 7), folgen `0x00 || "gomail/v1/translog-revoked" || 0x00`, ihre Anzahl (uint32) und je Element Rolle (1 Byte), Generation (uint32), `revoked_at_size` und `revoked_at_time` (je 8 Byte), alle Zahlen Big Endian. Bei einem hybriden Pin folgen danach `0x00 || "gomail/v1/translog-anchor-mldsa" || 0x00` und die ML-DSA-Schlüssel der Identitäten in der Reihenfolge der Liste, jeder mit fester Länge 1.952 Byte. Ein nicht hybrider Pin behält damit seinen Fingerabdruck. Zwei Pins, die sich nur in den ML-DSA-Schlüsseln oder in der Form unterscheiden, haben verschiedene Fingerabdrücke. Unter einem nicht hybriden Pin ist jeder hybride Eintrag des Logs ungültig; eine Herabstufung über den Pin bringt also keine gültige Signatur alter Form hervor.
++
+ **Garantien.** Unter der Annahme, dass nicht alle geforderten Zeugen mit dem Server zusammenarbeiten, wird **garantiert erkannt**:
+ 
+ | Manipulation | Erkennung |
+@@ -345,7 +378,7 @@ Im PoC werden umgesetzt: Transparenzlog mit Inklusions- und Konsistenzbeweisen,
+ Alle Teile sind binär und kanonisch kodiert (siehe 3.6). Es gibt kein JSON in `.gml`-Dateien, damit Sender und Empfänger garantiert dieselben Bytes authentifizieren.
+ 
+ ```
+-Präambel         6 Byte    "GOML" || Formatversion (0x01) || Suite (0x01)
++Präambel         6 Byte    "GOML" || Formatversion (0x01) || Suite (0x01 oder 0x02)
+ Länge Kopf       4 Byte    uint32 Big Endian, höchstens 4 KiB
+ Kopf             n Byte    kanonisch kodiert
+ Länge Empfänger  4 Byte    uint32 Big Endian, höchstens 16 KiB
+@@ -378,7 +411,9 @@ Zulässige Reihenfolge: beliebig viele `0x01`, genau ein `0x02`, danach höchste
+ 
+ `file_id` bindet den Inhalt an genau eine Datei. Vertauscht jemand zwei Mails desselben Postfachs, schlägt die Entschlüsselung fehl.
+ 
+-**Empfängerteil:** Liste von 1 bis 4 Einträgen mit `type` (uint8: 1 epoch-content, 2 epoch-meta, 3 user-unwrap, 4 recovery), `id` (16 Byte), `gen` (uint32), `enc` (HPKE-Kapselung) und `wrapped_key`. Die Grenze von 16 KiB reicht damit auch für Suite 2, deren Kapselung allein 1.120 Byte groß ist.
++**Empfängerteil:** Liste von 1 bis 4 Einträgen mit `type` (uint8: 1 epoch-content, 2 epoch-meta, 3 user-unwrap, 4 recovery), `id` (16 Byte), `gen` (uint32), `enc` (HPKE-Kapselung) und `wrapped_key`. Die Längen hängen von der Suite in der Präambel ab: `enc` 32 Byte bei Suite 1, 1.120 Byte bei Suite 2; `wrapped_key` 48 Byte bei beiden. Vier Einträge belegen bei Suite 2 5.002 Byte, die Grenze von 16 KiB bleibt. Ein Empfängerteil der Suite 2 nennt nur hybride Schlüssel.
++
++**Trailer.** Der Trailer ist bei Suite 1 höchstens 1 KiB, bei Suite 2 höchstens 4 KiB groß. Seine Signatur hat die Länge ihrer Suite (3.4); eine andere Länge wird abgelehnt. Die Formatversion bleibt 0x01, weil sich der Aufbau mit Suite 2 nicht ändert.
+ 
+ **Dateien sind unveränderlich.** Der Empfängerteil wird beim Erzeugen festgelegt und danach nie ergänzt. Ein Wiederherstellungsempfänger wird nicht in einzelne Dateien eingetragen, sondern auf Ebene der Epoche wie ein Mitglied behandelt (siehe 2.4). Der Empfängerteil ist geschützt durch:
+ 
+@@ -388,7 +423,7 @@ Zulässige Reihenfolge: beliebig viele `0x01`, genau ein `0x02`, danach höchste
+ 
+ ### 3.2 Verpacken des Dateischlüssels
+ 
+-Für das Verpacken wird keine eigene Konstruktion verwendet, sondern **HPKE nach RFC 9180** im Base-Modus mit der Suite DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 und AES-256-GCM. HPKE ist genau für diesen Zweck spezifiziert und analysiert.
++Für das Verpacken wird keine eigene Konstruktion verwendet, sondern **HPKE nach RFC 9180** im Base-Modus mit der KEM der Suite: DHKEM(X25519, HKDF-SHA256) bei Suite 1, MLKEM768-X25519 (KEM-ID 0x647a, `hpke.MLKEM768X25519`) bei Suite 2; KDF HKDF-SHA256 und AEAD AES-256-GCM bei beiden. HPKE ist genau für diesen Zweck spezifiziert und analysiert. `info` und AAD sind für beide Suiten gleich; die Suite ist über die KEM-ID im Schlüsselplan und über die Präambel in der AAD gebunden.
+ 
+ 1. Zufälligen Dateischlüssel (32 Byte) aus `crypto/rand` erzeugen
+ 2. `info = "gomail/v1/wrap" || 0x00 || type (1 Byte) || id (16 Byte) || gen (uint32 Big Endian)`, eine Verkettung fester Breiten von genau 36 Byte, kein Datensatz nach 3.6
+@@ -404,7 +439,7 @@ Jeder Aufruf von `hpke.NewSender` erzeugt einen neuen flüchtigen Schlüssel und
+ 
+ **Was HPKE nicht leistet.** HPKE schützt weder gegen Wiedereinspielen noch bietet es Vorwärtssicherheit, wenn der Empfängerschlüssel später kompromittiert wird. Im Dateiformat ist beides auch nicht die Aufgabe von HPKE: Gegen Wiedereinspielen schützen Signaturen, Epochenkette und Versionszähler (siehe 2.4 und 7). Vorwärtssicherheit gibt es nur grob über Epochen: Wird ein Epochenschlüssel später kompromittiert, sind genau die Mails dieser Epoche betroffen, nicht ältere oder neuere.
+ 
+-**Ungültige öffentliche Schlüssel.** `crypto/ecdh` liefert bei X25519 einen Fehler, wenn das gemeinsame Geheimnis null ist (Punkte kleiner Ordnung). Dieser Fehler führt immer zum Abbruch und darf nie übergangen werden.
++**Ungültige öffentliche Schlüssel.** `crypto/ecdh` liefert bei X25519 einen Fehler, wenn das gemeinsame Geheimnis null ist (Punkte kleiner Ordnung). Dieser Fehler führt immer zum Abbruch und darf nie übergangen werden. Bei Suite 2 werden öffentliche Schlüssel und Kapselungen falscher Länge, ein ungültiger ML-KEM-Schlüssel und ein X25519-Teil kleiner Ordnung abgelehnt. Jeder Fehler aus `crypto/hpke` führt zum Abbruch.
+ 
+ ### 3.3 Inhalt
+ 
+@@ -434,12 +469,14 @@ Damit lässt sich keine Datei unbemerkt in ein anderes Postfach oder an eine and
+ 
+ ### 3.4 Signatur
+ 
+-Metadaten, Verpackungen und Begriffslisten tragen einen Trailer (Element `0x03`) mit `signer_type` (uint8: 1 Plattform-Ingest, 2 Benutzer), `signer_id` (16 Byte), `signer_gen` (uint32) und `sig` (64 Byte).
++Metadaten, Verpackungen und Begriffslisten tragen einen Trailer (Element `0x03`) mit `signer_type` (uint8: 1 Plattform-Ingest, 2 Benutzer), `signer_id` (16 Byte), `signer_gen` (uint32) und `sig`.
+ 
+ ```
+ sig = Ed25519( "gomail/v1/sig/" || Name der Dateiart || 0x00 || kanonische Struktur )
+ ```
+ 
++`sig` ist bei Suite 1 eine Ed25519-Signatur (64 Byte), bei Suite 2 eine hybride Signatur nach 3.7 (3.373 Byte) über dieselbe Struktur.
++
+ Das ist ein Fall der allgemeinen Regel in 3.7. Der Name der Dateiart ist ASCII (`mail`, `meta`, `pending`, `wrap`, `index`). Die kanonische Struktur enthält immer den SHA-256 über alle Bytes der Datei vor dem Trailer-Element, also Präambel, Kopf, Empfängerteil und alle Block-Elemente einschließlich Typbyte und Länge. Je nach Dateiart kommen weitere Felder hinzu (siehe 7). Signiert wird also stets das Chiffrat, sodass auch der Server Signaturen ohne Schlüssel prüfen kann. Das Präfix mit `kind` verhindert, dass eine Signatur für eine Dateiart als Signatur für eine andere ausgegeben werden kann.
+ 
+ ### 3.5 Algorithmen-Suite
+@@ -447,16 +484,25 @@ Das ist ein Fall der allgemeinen Regel in 3.7. Der Name der Dateiart ist ASCII (
+ | Suite | Schlüsseleinigung | Ableitung | Verschlüsselung | Signatur |
+ |---|---|---|---|---|
+ | 1 | HPKE, DHKEM(X25519, HKDF-SHA256) | HKDF-SHA256 | AES-256-GCM | Ed25519 |
+-| 2 (später) | HPKE mit `MLKEM768X25519` (hybrid) | HKDF-SHA256 | AES-256-GCM | Ed25519 |
++| 2 | HPKE mit `MLKEM768X25519` (hybrid, KEM-ID 0x647a) | HKDF-SHA256 | AES-256-GCM | Ed25519 + ML-DSA-65 (hybrid, 3.7) |
+ 
+-Alle Primitive stehen in der Standardbibliothek bereit (geprüft mit Go 1.26.0): `crypto/hpke` (inklusive des hybriden KEM für Suite 2), `crypto/ecdh`, `crypto/mlkem`, `crypto/hkdf`, `crypto/aes`, `crypto/cipher`, `crypto/hmac`, `crypto/ed25519`. Ausnahmen sind Argon2id aus `golang.org/x/crypto` für den Schlüsselspeicher des Clients und die NFC-Prüfung aus `golang.org/x/text` für die kanonische Kodierung.
++Alle Primitive stehen in der Standardbibliothek bereit (geprüft mit Go 1.27.5): `crypto/hpke` (inklusive des hybriden KEM für Suite 2), `crypto/ecdh`, `crypto/mlkem`, `crypto/mldsa`, `crypto/hkdf`, `crypto/aes`, `crypto/cipher`, `crypto/hmac`, `crypto/ed25519`. Ausnahmen sind Argon2id aus `golang.org/x/crypto` für den Schlüsselspeicher des Clients und die NFC-Prüfung aus `golang.org/x/text` für die kanonische Kodierung.
+ 
+ **Schutz gegen Herabstufung.** Eine Suite ist kein frei wählbarer Wert:
+ 
+-1. Der PoC kennt genau eine Suite, die Nummer 1. Jede andere Nummer wird abgelehnt.
++1. Es gibt die Suiten 1 und 2. Jede andere Nummer wird abgelehnt.
+ 2. Jede Epoche legt in ihrer signierten `epoch.rec` fest, welche Suite für sie gilt. Eine Datei mit einer anderen Suite als der ihrer Epoche wird abgelehnt.
+-3. Eine Epoche darf nur eine gleiche oder neuere Suite haben als ihre Vorgängerin. Ein Wechsel zurück wird abgelehnt.
++3. Eine Epoche darf nur eine gleiche oder neuere Suite haben als ihre Vorgängerin. Ein Wechsel zurück wird abgelehnt. Das gilt auch über verworfene Epochen hinweg: Vorgängerin ist die Epoche mit der nächstniedrigeren Nummer, auch wenn sie verworfen ist oder die neue Epoche sie verwirft.
+ 4. Es gibt keinen Rückfall: Kann ein Client eine Suite nicht, verarbeitet er die Datei nicht, statt eine andere zu versuchen.
++5. Eine Epoche mit Suite 2 nennt als Mitglieder und Vertretungen nur hybride Benutzer (2.2). Wiederherstellungsempfänger sind immer hybrid (2.4).
++6. Eine Epoche, die als Mitglied oder Vertretung einen hybriden Benutzer nennt, hat Suite 2.
++7. Signaturen über `epoch.rec`, `wrap-accept` und `.gml`-Dateien einer Epoche haben die Form ihrer Suite: Ed25519 bei Suite 1, hybrid bei Suite 2. Das folgt aus 5, 6, 8 und 9; eine Ausnahme gibt es nicht.
++8. Jede Signatur hat die Form des Schlüssels: Hat ein Unterzeichner einen hybriden Schlüssel, gilt von ihm nur eine hybride Signatur. Welche Form erwartet wird, folgt aus dem schon geprüften Schlüssel, nie aus der Länge der Signatur; bei `epoch.rec` aus der Suite, nachdem 5, 6 und 9 sie an die Mitglieder und den Pin gebunden haben.
++9. Ein Pin ist ganz hybrid oder gar nicht (2.3). Das Log einer Plattform mit hybridem Pin nimmt nur hybride Benutzer und nur Epochen mit Suite 2 auf, das Log einer Plattform mit nicht hybridem Pin nur nicht hybride Benutzer und nur Epochen mit Suite 1. Die Form einer Plattform ändert sich nie: Eine Identität zertifiziert nur Schlüssel und eine Nachfolgerin ihrer eigenen Form. Ab Version 1.5 entsteht damit auf einer hybriden Plattform keine Epoche mit Suite 1.
++
++Regeln 8 und 9 prüft jeder, der das Log prüft: der Server beim Eintragen, der Client in seinem Prüfindex und vor jeder Verwendung einer Epoche, der Server zusätzlich vor jeder Zustellung. Bei `epoch.rec` wird die Suite an die Form des Pins und an die Form des Unterzeichners gebunden, bevor die Signatur geprüft wird. Für jedes eingetragene Mitglied folgen Regeln 5 und 6 daraus, weil jeder zugelassene Benutzer die Form des Pins hat; das Log verlangt dafür nicht, dass jedes Mitglied eingetragen ist. Der Client prüft Regeln 5 und 6 zusätzlich beim Anlegen gegen die `user.rec` der Mitglieder. Eine Epoche oder ein Benutzer, der eine der Regeln verletzt, ist ungültig.
++
++**Wechsel der Suite.** Neue Epochen bekommen die höchste Suite, die alle Empfänger können. Mit Regel 9 ist das je Plattform fest: Auf einer Plattform mit hybridem Pin hat jede Epoche Suite 2, auf einer mit nicht hybridem Pin jede Suite 1. Ein Wechsel der Suite innerhalb eines Postfachs kommt deshalb nicht vor. Auf einer Plattform mit nicht hybridem Pin warnt `gomailctl` bei jedem Befehl mit einer Zeile auf stderr, dass die Daten dieser Plattform nur Suite 1 haben und gegen einen Quantenrechner nicht geschützt sind (8). Niemand wird automatisch aus einem Postfach entfernt.
+ 
+ ### 3.6 Kanonische Kodierung
+ 
+@@ -481,6 +527,21 @@ sig = Ed25519( "gomail/v1/sig/" || Kurzname || 0x00 || signierte Bytes )
+ 
+ Der Kurzname ist ASCII ohne Schrägstrich. Bei Datensätzen ist er der Datensatztyp ohne das Präfix `gomail/v1/rec/`, bei `.gml`-Dateien der Name der Dateiart. Die signierten Bytes sind bei Datensätzen die kanonische Kodierung ohne Signaturfeld, bei Dateien die Struktur aus 3.4.
+ 
++**Hybride Signatur.** Für Unterzeichner mit Ed25519- und ML-DSA-65-Schlüssel gilt:
++
++```
++M'  = "gomail/v1/hsig/" || Kurzname || 0x00 || signierte Bytes
++sig = Ed25519(M') || ML-DSA-65(M', Kontext "gomail/v1/hsig")
++```
++
++- Kurzname und signierte Bytes sind dieselben wie bei der Regel oben. Die Signatur steht im bestehenden Signaturfeld des Datensatzes bzw. Trailers; der ML-DSA-Schlüssel steht in einem eigenen Feld neben dem Ed25519-Schlüssel (3.8).
++- Die Signatur ist genau 3.373 Byte lang: 64 Byte Ed25519, danach 3.309 Byte ML-DSA-65, in dieser Reihenfolge. Gültig ist sie nur, wenn beide Teile über `M'` gelten, ML-DSA mit genau dem Kontext `gomail/v1/hsig` (14 Byte). Jeder Fehler aus `crypto/ed25519` oder `crypto/mldsa` macht sie ungültig. Es gibt keinen Fall, in dem ein Teil allein genügt.
++- Der Unterzeichner signiert ML-DSA deterministisch (`SignDeterministic`), damit erneutes Signieren dieselben Bytes ergibt und Vektoren byte-genau vergleichbar sind; der Prüfer prüft das nicht.
++- `M'` unterscheidet sich von der Nachricht alter Form im elften Byte. Der Ed25519-Teil einer hybriden Signatur ist deshalb nie eine gültige Signatur alter Form, auch nicht unter demselben Schlüssel, und eine Signatur alter Form lässt sich nicht zu einer hybriden ergänzen. Das Präfix steht für genau die Kombination Ed25519 und ML-DSA-65.
++- Welche Form gilt, regelt 3.5 Regeln 7 und 8.
++
++Baumköpfe und Gegensignaturen einer hybriden Plattform verwenden dieselbe Konstruktion mit dem reservierten Kurznamen `note` und dem Text der Note als signierten Bytes, mit dem Algorithmusbyte 0xff und der festen Kennung `gomail/v1/note/ed25519-mldsa65` im Schlüssel der Note (Typen ohne eigenes Byte nach C2SP „signed-note“, 2.7); die Kennung geht in den Schlüssel-Hash ein.
++
+ | Kurzname | signiert | Schlüssel |
+ |---|---|---|
+ | `platform-cert` | Zertifikat für Admin- oder Ingest-Schlüssel | Plattformidentität |
+@@ -493,14 +554,71 @@ Der Kurzname ist ASCII ohne Schrägstrich. Bei Datensätzen ist er der Datensatz
+ | `invite` | Einladungscode mit Ablaufzeit | Admin-Schlüssel |
+ | `wrap-accept` | Gegensignatur eines Mitglieds über seine eigene Verpackung (siehe 2.2, Generationen) | Identität des Mitglieds |
+ | `mail`, `meta`, `pending`, `wrap`, `index` | `.gml`-Dateien nach 3.4 | Ingest-Schlüssel oder Identität des Benutzers |
++| `note` | reserviert: Baumköpfe und Gegensignaturen in hybrider Form, nur mit dem Präfix `gomail/v1/hsig/` | Log-Schlüssel (Ingest), Zeugen |
++
++Kurznamen sind eindeutig und kommen in genau einer Zeile vor. Ein neuer signierter Typ braucht einen neuen Kurznamen. Signaturen über den Baumkopf des Transparenzlogs und von Zeugen folgen dem Format von `golang.org/x/mod/sumdb/note`; in der Form Ed25519 fallen sie nicht unter diese Regel, in der hybriden Form verwenden sie den Kurznamen `note` nach dem Absatz „Hybride Signatur“. `note` gibt es nur in der hybriden Form.
+ 
+-Kurznamen sind eindeutig und kommen in genau einer Zeile vor. Ein neuer signierter Typ braucht einen neuen Kurznamen. Signaturen über den Baumkopf des Transparenzlogs und von Zeugen folgen dem Format von `golang.org/x/mod/sumdb/note` und fallen nicht unter diese Regel.
++### 3.8 Datensätze und Grenzen für Suite 2 und hybride Schlüssel
++
++Kein bestehendes Feld ändert Nummer, Typ-String oder Bedeutung. Neue Felder sind im Schema optional; ob sie Pflicht oder verboten sind, folgt aus Regeln über schon geprüfte Daten. Wo eine Länge von Suite oder Form abhängt, steht im Schema die größte Länge als Höchstwert, und nach dem Dekodieren wird die genaue Länge geprüft, bevor der Wert verwendet wird. Die Kodierung der Suite 1 bleibt dadurch byte-gleich, weil 3.6 jede Länge mitschreibt. Es gibt keinen neuen Typ-String und, außer dem reservierten Kurznamen `note`, keine neue Signaturdomäne.
++
++| Datensatz | Änderung in Version 1.5 |
++|---|---|
++| `user-gen` | neue Felder 7 `unwrap_hybrid_pub` (MLKEM768-X25519, 1.216 Byte) und 8 `identity_mldsa_pub` (1.952 Byte), mitsigniert. Feld 6 `sig` 64 oder 3.373 Byte. Bei einem hybriden Benutzer sind 7 und 8 Pflicht und die Signatur hybrid, bei anderen Benutzern sind 7 und 8 verboten. Feld 3 (X25519) bleibt Pflicht. |
++| `user` (`user.rec`) | neues Feld 5 `root_mldsa_pub` (1.952 Byte), Feld 4 `sig` 64 oder 3.373 Byte. Feld 5 ändert sich nie (2.2). |
++| `epoch` (`epoch.rec`) | Felder 6 `content_pub` und 7 `meta_pub` nach Feld 5 (Suite): 32 Byte bei Suite 1, 1.216 Byte bei Suite 2. Feld 13 `sig` in der Form der Suite (3.5 Regel 7). |
++| `epoch-keys` (Inhalt einer Verpackung) | unverändert, die drei Schlüssel `content`, `meta` und `index` zu je 32 Byte. Bei Suite 2 sind `content` und `meta` die Seeds des hybriden KEM. Gedeutet werden sie nach der Suite der Epoche; die daraus berechneten öffentlichen Schlüssel müssen gleich denen in `epoch.rec` sein. |
++| `recovery-pub` | neues Feld 4 `unwrap_hybrid_pub` (1.216 Byte), Pflicht. Feld 2 (X25519) bleibt Pflicht. |
++| `wrap-accept` | Feld 6 `sig` in der Form der Suite der Epoche |
++| `checkpoint`, `address` | Signaturfeld in der Form des Schlüssels des Unterzeichners |
++| `keystore-content` | Schlüsselspeicher Version 2 mit den Feldern 4 `unwrap_hybrid` und 5 `identity_mldsa` (Seeds, je 32 Byte), Pflicht genau bei Version 2. Feld 3 bleibt Pflicht. Version 1 wird weiter gelesen und gilt nur für nicht hybride Benutzer. |
++| `platform-cert` | neues Feld 7 `pub_mldsa` (1.952 Byte); Feld 6 `sig` in der Form der ausstellenden Identität |
++| `platform-succ` | neues Feld 5 `pub_mldsa` (1.952 Byte); Feld 4 `sig` in der Form der vorigen Identität |
++| `platform-key` (private Schlüsseldatei, nie im Datenverzeichnis) | neues Feld 4 `seed_mldsa` (32 Byte), Pflicht bei einer hybriden Plattform |
++| `platform-identity`, `witness` | neues Feld 3 `pub_mldsa` (1.952 Byte) |
++| `platform-pin` | neues Feld 9 `pub_mldsa` der aktuellen Identität (zu Feld 2); Identitäten (Feld 8) und Zeugen (Feld 5) mit Feld 3. Ganz hybrid oder gar nicht (3.5 Regel 9). |
++| `platform-revoked` | unverändert |
++
++Feste Regeln beim Dekodieren:
++
++- Ein hybrider Benutzer hat in jeder Generation die Felder 7 und 8, ein nicht hybrider in keiner.
++- Ein Zertifikat oder eine Nachfolge, die eine hybride Identität ausstellt, trägt `pub_mldsa`; eine, die eine nicht hybride Identität ausstellt, trägt es nicht.
++- Eine Generation, die von der Form ihres `user.rec` abweicht, macht den ganzen `user.rec` ungültig.
++- Ein `recovery-pub` ohne Feld 4 wird abgelehnt. Das ist die einzige Stelle, an der Daten von vor Version 1.5 nicht mehr gelesen werden; einen Befehl, der solche Datensätze anlegt, gab es nicht (9.2).
++
++**Feld 3 hybrider Generationen.** Der X25519-Entpackschlüssel einer hybriden Generation bleibt Pflicht, obwohl keine Epoche der Suite 1 einen hybriden Benutzer nennt. Er wird wie bisher abgeleitet und gegen `user.rec` geprüft, aber nie zum Verpacken verwendet: Eine Datei der Suite 2 nennt nur hybride Empfänger, und ein Leser lehnt eine Verpackung der Suite 1 in einer Epoche der Suite 2 ab (3.5 Regel 2). Dasselbe gilt für Feld 2 von `recovery-pub`.
++
++**Grenzen je Suite und Form.** Grenzen der Suite 1 und nicht hybrider Schlüssel bleiben unverändert:
++
++| Grenze | Suite 1, nicht hybrid | Suite 2, hybrid | Bedarf bei Suite 2 |
++|---|---|---|---|
++| Trailer einer `.gml`-Datei | 1 KiB | 4 KiB | 3.436 Byte |
++| Empfängerteil | 16 KiB, höchstens 4 Einträge | gleich | 5.002 Byte |
++| Datensatzdatei (`epoch.rec`, Zertifikate, Vermerke) | 64 KiB | gleich | `epoch.rec` höchstens 52.252 Byte (64 Mitglieder, 1.024 `discards`) |
++| Verpackung | 16 KiB | gleich | etwa 5 KiB |
++| `user.rec` | 512 KiB | gleich | – |
++| Generationen in `user.rec` | 1.024 | 64 | 433.444 Byte bei 64 Generationen |
++| Baumkopf | 16 KiB | 96 KiB | 77.928 Byte (Log und 16 Zeugen) |
++| Pin | 64 KiB | 640 KiB beim Lesen jedes Pins; ein nicht hybrider Pin über 64 KiB wird nach dem Dekodieren abgelehnt | 596.525 Byte (256 Identitäten, 16 Zeugen, 512 Widerrufe) |
++| Identitäten, Zeugen, Widerrufe im Pin | 256, 16, 512 | gleich | – |
++| Zeugenschlüsselzeile (Wert von `--witness`) | 256 Zeichen | 4 KiB | 2.762 Zeichen, mit `<name>=` 2.827 |
++| private Schlüsseldatei des Zeugen | 512 Byte | gleich | 214 Zeichen |
++| Prüfindex des Clients | 256 MiB | gleich | etwa 5,5 KB je hybridem Benutzer mit einer Generation |
++
++Welche Grenze gilt, folgt aus Daten, die vorher geprüft sind:
++
++- beim Trailer aus dem Suite-Byte der Präambel;
++- beim Baumkopf aus der Form des Pins bzw. des gepinnten Log-Schlüssels, beim Zeugen aus der Form seines eigenen Schlüssels; ein Kopf, der für die Form zu groß ist, wird vor jeder Speicherreservierung abgelehnt;
++- bei `user.rec` aus Feld 5;
++- beim Pin gibt es keine vorher geprüfte Form, weil sie im Pin selbst steht. Jeder Pin wird deshalb mit 640 KiB gelesen und nach dem Dekodieren gegen die Grenze seiner Form geprüft.
++
++Die Form steht dabei immer als eigene Angabe fest, im Pin, im geprüften Schlüssel oder in der Konfiguration eines Dienstes. Sie wird nie aus der Länge oder dem Typ eines Schlüssels oder einer Signatur erschlossen.
+ 
+ ---
+ 
+ ## 4. Ablage im Dateisystem
+ 
+-Das Datenverzeichnis enthält keinerlei private Schlüssel von Benutzern. Private Schlüssel der Plattform liegen dort ebenfalls nicht, der Ingest-Schlüssel wird dem Server beim Start getrennt übergeben.
++Das Datenverzeichnis enthält keinerlei private Schlüssel von Benutzern. Private Schlüssel der Plattform liegen dort ebenfalls nicht, der Ingest-Schlüssel wird dem Server beim Start getrennt übergeben. Bei einer hybriden Plattform enthält die Ingest-Schlüsseldatei auch den ML-DSA-Seed (3.8, `platform-key`).
+ 
+ ```
+ data/
+@@ -548,6 +666,11 @@ data/
+ 
+ Alle IDs sind zufällig (128 Bit, base32). Ordnernamen stehen nur verschlüsselt in `folders.gml`.
+ 
++**Öffentliche Schlüsseldateien.**
++
++- `content.pub`, `meta.pub`: Kopien der öffentlichen Epochenschlüssel aus `epoch.rec`, 32 Byte bei Suite 1, 1.216 Byte bei Suite 2.
++- `platform/{identity,admin,ingest}-<gen>.pub`: bei einer hybriden Plattform Ed25519-Schlüssel und ML-DSA-65-Schlüssel hintereinander (1.984 Byte), sonst 32 Byte. Verglichen wird mit beiden Schlüsseln des Zertifikats bzw. des Pins.
++
+ **Name und Ordnerliste pro Epoche.** Jede Epoche hat ihre eigene `folders.gml`, verschlüsselt für den `meta`-Schlüssel genau dieser Epoche. Wer eine Epoche anlegt, auch im Vorrat, schreibt die aktuelle Ordnerliste mit hinein. Ändert ein Mitglied die Ordner, schreibt sein Client die Liste neu für die aktuelle und alle bereits angelegten künftigen Epochen. Ein Client liest die Liste der neuesten Epoche, auf die er Zugriff hat. Eine Vertretung mit Zugriff auf einen vergangenen Zeitraum sieht damit die Ordner dieses Zeitraums, und das Löschen alter Epochen nimmt nie Name oder Ordner der neueren mit.
+ 
+ **Was im Dateisystem sichtbar bleibt:** Anzahl und Größe der Dateien, Zeitstempel, Mitgliedschaften, Zuordnung von Adressen zu Postfächern, Anzahl der Mail-IDs pro Suchmarke.
+@@ -726,6 +849,8 @@ Es gibt keinen Modus, in dem unsignierte Dateien still akzeptiert werden.
+ 
+ Der Moment des Empfangs ist die einzige Stelle, an der der Server Klartext sieht. Das lässt sich ohne Verschlüsselung durch den Absender grundsätzlich nicht vermeiden.
+ 
++Die Zeile „Zugriff auf die Platte“ und das Sicherheitsversprechen unten gelten gegen Angreifer ohne Quantenrechner. Wer Daten aus Epochen der Suite 1 kopiert und später mit einem Quantenrechner bricht, liest sie. Epochen der Suite 2 sind auch dagegen geschützt.
++
+ ### Sicherheitsversprechen
+ 
+ > Gespeicherte Mails, Metadaten und Suchbegriffe sind ohne die privaten Schlüssel eines Postfachmitglieds nicht lesbar. Der SMTP-Empfangsprozess ist eine Vertrauensgrenze: Er sieht jede eingehende Mail im Klartext. Wer ihn kontrolliert, kann neu eingehende Mails lesen und kopieren. Schutz davor gibt es nur, wenn bereits der Absender Ende-zu-Ende verschlüsselt.
+@@ -741,6 +866,8 @@ Der Moment des Empfangs ist die einzige Stelle, an der der Server Klartext sieht
+ | Angreifer im Netz zwischen Absender und Server | nein im PoC | erst mit TLS |
+ | kompromittiertes Gerät eines Mitglieds | nein | Schaden begrenzt auf dessen Postfächer und Epochen |
+ | Seitenkanäle, Analyse von Zeitpunkten und Größen | nein | bewusst nicht abgedeckt, siehe unten |
++| Angreifer kopiert heute verschlüsselte Daten und bricht sie später mit einem Quantenrechner | ja | vollständig für Epochen der Suite 2; keiner für Epochen der Suite 1 |
++| Angreifer mit Quantenrechner fälscht Signaturen | ja | vollständig auf einer Plattform mit hybridem Pin (alle Schlüssel hybrid, keine Epoche der Suite 1); keiner auf einer Plattform mit nicht hybridem Pin |
+ 
+ **Größen und Zeitpunkte.** Dateigrößen verraten die ungefähre Länge einer Mail, Zeitstempel den Eingang, Zugriffszeiten das Verhalten der Clients. Gegen gezielte Verkehrsanalyse schützt go-mail nicht. Als spätere Ausbaustufe ist das Auffüllen der Inhalte auf Größenstufen vorgesehen (Padmé, höchstens etwa 12 % Mehrbedarf). Zeitpunkte lassen sich bei einem Mailserver grundsätzlich kaum verbergen.
+ 
+@@ -818,6 +945,15 @@ gomail-ceremony revoke --role admin|ingest --generation <g> --revoke-at-size <n>
+ 
+ Änderung nach D93: `admin-rotate`, `succeed --compromised` und `revoke` sind neu (2.3, „Widerruf von Plattformgenerationen“). `succeed --compromised` erzeugt die neue Identitätsgeneration mit Feld 7 für die kompromittierte. `revoke` erzeugt einen neuen Pin derselben Identitätsgeneration mit Feld 7 für eine Admin- oder Ingest-Generation. `<n>` und `<t>` sind Größe und Zeit des vorher abgelesenen Kopfes, so geschrieben, wie der Kopf sie zeigt (`<t>` in Millisekunden seit 1970 UTC); die Zeremonie setzt `revoked_at_time` = `<t>` + 1 ms. Die übrigen Optionen stehen im Usage-Text von `gomail-ceremony` und in RUNBOOK 7.3: `--pin` und `--out` bei allen dreien, bei `admin-rotate` wie bei `ingest-rotate` auch `--gen`, `--keys` und `--valid-from`.
+ 
++Änderung in Version 1.5: Kein neuer Befehl, keine neue Option. Die Form neuer Schlüssel folgt aus dem Pin:
++
++- `keygen` und `device lost` erzeugen Schlüssel in der Form des Pins.
++- Auf einer bestehenden Plattform erzeugen `gomail-ceremony ingest-rotate`, `admin-rotate`, `succeed`, `revoke` und `publish` Schlüssel, Zertifikate und Nachfolgen in der Form ihres Pins; `publish` lehnt einen Export ab, dessen Form nicht die des Datenverzeichnisses ist. `succeed --witness` nimmt nur Zeugen in dieser Form und lehnt andere ab, bevor ein Anteil abgefragt oder etwas signiert wird.
++- `gomail-ceremony init` legt ab Version 1.5 nur hybride Plattformen an und nimmt dafür nur hybride Zeugenzeilen; das gilt auch für die Entwicklungszeremonie (`init --dev`). Eine hybride Plattform hat immer ein neues Datenverzeichnis und ein eigenes Log (2.3). `gomail-witness keygen` erzeugt nur hybride Zeugenschlüssel. Eine Plattform von vor Version 1.5 bekommt deshalb keinen neuen Zeugenschlüssel mehr; ihre vorhandenen Zeugenschlüssel bleiben benutzbar.
++- Die Werte von `gomail-ceremony … --witness` und `gomail-witness serve --log-key` bekommen ein zweites Format, die hybride Schlüsselzeile (2.7). Die Zeugen in `platform/witnesses.rec` haben alle die Form des Pins, die `--log-key` eines Zeugen alle die Form seines eigenen Schlüssels; sonst starten Server bzw. Zeuge nicht.
++- Wiederherstellungsempfänger erzeugt nur die interne Funktion `RecoveryKeygen`, ein Befehl `recovery keygen` existiert nicht; sie erzeugt immer beide Entpackschlüssel.
++- Es gibt keinen Aufrüstbefehl.
++
+ ### 9.3 Pakete
+ 
+ | Paket | Inhalt |
+@@ -841,8 +977,12 @@ gomail-ceremony revoke --role admin|ingest --generation <g> --revoke-at-size <n>
+ 
+ **Testvektoren**
+ - HKDF-Ableitung zu Ed25519 und X25519 aus festen Seeds
++- HKDF-Ableitung zum hybriden Entpackschlüssel und zu den ML-DSA-Schlüsseln aus festen Seeds
+ - `crypto/hpke` mit der gewählten Suite gegen die Testvektoren aus RFC 9180 (Regressionstest der Einbindung)
++- `crypto/hpke` mit MLKEM768-X25519 gegen die Vektoren aus draft-ietf-hpke-pq (Regressionstest), dazu ein fester eigener Vektor der Suite 2, der bei jedem Wechsel der Werkzeugkette entschlüsselt wird
++- hybride Signaturen: feste Vektoren je Kurzname; abgelehnt werden ein fehlender oder falscher Teil, vertauschte Teile, falsche Länge, falscher Kontext und der Ed25519-Teil allein als Signatur alter Form
+ - Shamir: Aufteilen und Rekonstruieren für alle Kombinationen von 3 aus 5, eigene Vektoren für das Wortformat
++- Vektoren der Suite 1 bleiben byte-gleich; Vektoren der Suite 2 und hybrider Schlüssel stehen in eigenen Dateien
+ 
+ **Kanonische Kodierung**
+ - Kodieren und Dekodieren ist für alle Datensätze byte-identisch
+@@ -858,6 +998,7 @@ gomail-ceremony revoke --role admin|ingest --generation <g> --revoke-at-size <n>
+ - öffentlicher Schlüssel kleiner Ordnung, falscher Empfänger, abweichendes `info`, manipulierte Verpackung
+ - unbekannte Suite, Suite abweichend von der Epoche, ältere Suite als die Vorgänger-Epoche
+ - fehlende, ungültige oder fremde Signatur, Signatur einer anderen Dateiart
++- Datei der Suite 2 mit X25519-Empfänger oder Ed25519-Trailer, Datei der Suite 1 mit hybridem Trailer, Kapselung falscher Länge
+ 
+ **Negativtests für Schlüssel und Zustände**
+ - zurückgespielte `epoch.rec`, entfernte Epoche, Mail für veraltete Epoche
+@@ -869,6 +1010,9 @@ gomail-ceremony revoke --role admin|ingest --generation <g> --revoke-at-size <n>
+ - Löschung einer Epoche: Clients entfernen zwischengespeicherte Schlüssel, Mails und Indexteile
+ - zurückgespielte Metadaten mit älterer Version
+ - Signatur einer kompromittierten Ingest- oder Identitätsgeneration (Änderung nach D93: „kompromittiert“ heißt widerrufen über Pin-Feld 7, mit den Grenzen aus 2.3, „Widerruf von Plattformgenerationen“)
++- Suite 2 und hybride Schlüssel: Epoche der Suite 2 mit einem nicht hybriden Mitglied, Epoche der Suite 1 mit einem hybriden Mitglied, Epoche der Suite 1 oder nicht hybrider Benutzer im Log einer Plattform mit hybridem Pin, hybrider Benutzer im Log einer Plattform mit nicht hybridem Pin, gemischter Pin, Suite 1 nach Suite 2 auch über verworfene Epochen, Ed25519-Signatur eines hybriden Unterzeichners, späterer `user.rec` ohne oder mit anderem ML-DSA-Root, `recovery-pub` ohne hybriden Entpackschlüssel
++- hybride Zeugen: Zeugenschlüsselzeile mit nicht kanonischem Base64, falschem Hash oder falscher Kennung; Ed25519-Gegensignatur eines hybriden Zeugen; zwei Zeugen, die einen Schlüsselteil teilen; Log-Schlüssel eines Zeugen in zwei Formen
++- private Schlüssel: zweimal kodieren ergibt dieselben Bytes
+ 
+ **Fuzzing** mit `go test -fuzz` für den `.gml`-Parser, den SMTP-Parser und das Einlesen von Shamir-Anteilen.
+ 
+@@ -955,3 +1099,33 @@ Grundlage sind die Vorlagen aus Schritt 0 von Phase 2 und `docs/PHASE2-KLAERUNGE
+ | K8, D50 | Vorlauf nur bei geplanten Epochen. Sofortige Epochen ohne Vorlauf, Server nutzt sie bis fünf Minuten vor Beginn, Client nimmt sie bis fünf Minuten vor Beginn an. NTP ist Pflicht | 2.4 | `ingest`, `client`: Epochenwahl und Prüfregel |
+ | K1, D49 | Verwerfen des Vorrats über das signierte Feld `discards` der sofortigen Epoche, mit Vollständigkeitsprüfung. Kettenregel überspringt verworfene Epochen. Gründe als feste Liste | 2.4 | `store`, `client`: `epoch.rec` erweitern, Kettenprüfung anpassen |
+ | K5 | Index als unveränderliche Segmente pro Gerät, Dateiart `index` ohne neue Domäne | 4, 6.2 | `search` |
++
++## 17. Änderungen in Version 1.5
++
++Grundlage sind `docs/PQ-ENTWURF.md` (Fassung 5) und die Entscheidungen des Auftraggebers vom 08.12.2026 (`docs/ORCHESTRATION.md`, Abschnitt 18): Umstellung auf hybride Post-Quanten-Kryptografie mit Go 1.27, additive Erweiterung der Formate, kein Bestand und keine Migration.
++
++| Punkt | Änderung | Abschnitt | Auswirkung auf den Code |
++|---|---|---|---|
++| Auftrag 50, Werkzeugkette | Mindestversion Go 1.27, `crypto/mldsa`; kein Build gegen das FIPS-Modul v1.0.0 | 1, 3.5 | `go.mod` (Auftrag 53) |
++| Auftrag 50, S12 | Suite 2 mit hybridem KEM und hybrider Signatur; Feldgrößen des Empfängerteils und Trailer je Suite | 3.1, 3.2, 3.4, 3.5 | `envelope`: Suite 2, Schemata je Suite, neue Vektoren; bestehende byte-gleich |
++| Auftrag 50 | hybride Benutzer: ML-DSA-Root, je Generation ML-DSA-Identität und hybrider Entpackschlüssel; neue Labels unter `gomail/v1/`; Schlüsselspeicher Version 2 | 2.1, 2.2, 3.8 | `keys`, `store`, `client` |
++| Auftrag 50 | hybride Signatur mit eigenem Präfix, festem Kontext und fester Kodierung, deterministisch beim Signieren; Regeln 7 und 8 | 3.5, 3.7 | `keys`, alle Unterzeichner und Prüfer |
++| Auftrag 50 | Epochenschlüssel je Suite, Regeln 5 und 6 | 2.4, 3.5 | `store`, `ingest`, `client` |
++| Auftrag 50 | Regel 3 ausdrücklich über verworfene Epochen | 3.5 | keine, entspricht dem Code |
++| Auftrag 50 | Wiederherstellungsempfänger immer hybrid; `recovery-pub` ohne hybriden Entpackschlüssel wird abgelehnt | 2.4, 3.8 | `store`, `client` |
++| Auftrag 50 | hybride Plattform: Ableitungen, Zertifikate, Pins, Zeugen, Köpfe; Form der Plattform fest, Regel 9; nicht hybride Benutzer auf einer hybriden Plattform abgelehnt; `keygen` folgt dem Pin | 2.2, 2.3, 2.7, 3.5 | `ceremony`, `translog`, `witness`, `store`, `client` |
++| Auftrag 50 | Fingerabdruck des Pins mit den ML-DSA-Schlüsseln der Identitäten | 2.7 | `translog`: Prüfindex mit neuer Version, Neuaufbau |
++| Auftrag 50 | Zeugen: hybrides Format der Schlüssel und Gegensignaturen, Algorithmusbyte 0xff mit Kennung, Zeugenschlüsselzeile, eine Form je Log | 2.7, 9.2 | `witness`, `gomail-witness`, `gomail-ceremony` (`--witness`, `--log-key`), `gomail-server` |
++| Auftrag 50 | neue Felder der Datensätze und Grenzen je Suite und Form | 3.8 | `keys`, `store`, `translog`, `witness`, `loghttp`, `client`, `gomail-ceremony` |
++| Auftrag 50 | `content.pub`/`meta.pub` und Plattformdateien `.pub` je Suite bzw. Form | 4 | `store`, `ceremony`, `gomail-server` |
++| Auftrag 50 | reservierter Kurzname `note` | 3.7 | `keys`, `translog` |
++| Auftrag 50 | Grenzen von Crypto-Shredding und Sicherheitsversprechen gegen einen Quantenrechner; Warnung auf Plattformen mit nicht hybridem Pin | 2.6, 3.5, 8 | `gomailctl` (Warnung) |
++| Auftrag 50 | Befehle: kein neuer Befehl und keine neue Option; Zeremonie und Zeugenschlüssel ab Version 1.5 nur hybrid | 9.2 | `gomail-ceremony`, `gomail-witness` |
++| Auftrag 50 | Pflichttests | 10.1 | Tests |
++
++**Umsetzung.** Die Pakete und ihre Reihenfolge stehen in `docs/PQ-ENTWURF.md`, Abschnitt 4. Für die Umsetzung gilt:
++
++- Suite 1 bleibt lesbar, die Vektoren der Phase 0 bleiben byte-gleich, neue Vektoren kommen in neue Dateien. Die API von `keys` und `envelope` wächst nur additiv; der Nullwert einer neuen Option lässt Suite 1 unverändert.
++- Bestehende Ed25519-Funktionen, die die Form sehen, lehnen die hybride Form bzw. Suite 2 ab, damit jeder vergessene Aufrufer fail closed ist: `GenerationCert.Verify`, `PlatformCert.Verify` und `PlatformSuccession.Verify` bei einem Datensatz mit ML-DSA-Schlüssel, `Epoch.VerifySignature` bei Suite 2, `User.Verify` bei einem `user.rec` mit ML-DSA-Root, `envelope.File.VerifySignature` bei einer Datei der Suite 2, `translog.IdentityKey` bei einer Identität mit ML-DSA-Schlüssel.
++- Erst das Paket der Aktivierung (P8) erzeugt im Betrieb einen hybriden Pin (`gomail-ceremony init`, `init --dev`) und hybride Zeugenschlüssel; vorher entsteht im Betrieb keine hybride Form, und kein Befehl und keine Option kommt hinzu. Was ein Zwischenstand noch nicht prüfen kann, lehnt er ab, statt eine schwächere Form anzunehmen. Insbesondere lehnt `gomail-server` vom gemeinsamen Log-Zustand (P3b) bis zur hybriden Zustellung (P4) jeden hybriden Pin ab, und zwar in jedem Befehl, der einen Pin liest (`init`, `serve`, `address add`, `log repair`); `invite create` liest keinen Pin.
++- `loghttp` erkennt die Form des Log-Schlüssels (`Config.LogKey`, ein `note.Verifier`) an einer eigenen Angabe der Konfiguration, nicht über eine Typprüfung (3.8, letzter Absatz).
+-- 
+2.43.0
+
