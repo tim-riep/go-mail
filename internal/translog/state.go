@@ -231,7 +231,9 @@ func unmarshalState(data []byte, f *files, ids []Identity, rev []Revoked) (*stat
 	}
 	s := &state{}
 	if err := json.Unmarshal(data, s); err != nil {
-		return nil, fmt.Errorf("%w: audit index: %v", ErrConsistency, err)
+		// Not the text of err, which can quote keys and input bytes
+		// (store.JSONError).
+		return nil, fmt.Errorf("%w: audit index: %s", ErrConsistency, store.JSONError(data, err))
 	}
 	if err := s.checkStructure(); err != nil {
 		return nil, err

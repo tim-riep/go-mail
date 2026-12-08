@@ -295,7 +295,8 @@ func (s *Store) LoadAddresses() (Addresses, error) {
 	}
 	var aj addressesJSON
 	if err := json.Unmarshal(data, &aj); err != nil {
-		return nil, fmt.Errorf("%w: addresses.json: %v", ErrRecord, err)
+		// Not the text of err: it can name an address (JSONError).
+		return nil, fmt.Errorf("%w: addresses.json: %s", ErrRecord, JSONError(data, err))
 	}
 	out := make(Addresses, len(aj.Addresses))
 	for a, m := range aj.Addresses {

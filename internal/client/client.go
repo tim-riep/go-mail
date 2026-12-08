@@ -557,6 +557,9 @@ type epochMemo struct {
 // save fail. It is nil in production.
 var saveHook func(dirty bool) error
 
+// errDamagedState reports a state file that does not decode.
+var errDamagedState = errors.New("client: damaged state file")
+
 func loadState(path string) (*state, error) {
 	data, err := store.ReadFileLimited(path, 64<<20)
 	if errors.Is(err, store.ErrNotFound) {
@@ -567,7 +570,9 @@ func loadState(path string) (*state, error) {
 	}
 	var s state
 	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("client: damaged state file: %w", err)
+		// Not err itself, which can quote keys and input bytes
+		// (store.JSONError); no caller looks into it with errors.As.
+		return nil, fmt.Errorf("%w: %s", errDamagedState, store.JSONError(data, err))
 	}
 	if s.Mailboxes == nil {
 		s.Mailboxes = map[string]*mailboxState{}
