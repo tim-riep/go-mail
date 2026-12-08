@@ -382,6 +382,11 @@ func (c *closeConn) Close() error {
 // timeout (client descheduled under load) cannot end it in place of the
 // write deadline (task 52b, review 52-2 N2; task 55, review 52b-2 2b-1).
 // Without the write deadline it would stay stuck until Close.
+//
+// The receive buffer of the client is made small before the connection
+// is set up (smallRecvControl, where available): on Linux the buffers
+// then take about 5 KB of the 70 KB of replies, not about 34 KB as with
+// SetReadBuffer after Dial alone (task 55b, review 55-1 H1).
 func TestClientNotReading(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -393,7 +398,8 @@ func TestClientNotReading(t *testing.T) {
 	t.Cleanup(func() { s.Close() })
 	accept := sync.OnceFunc(func() { close(l.gate) })
 	t.Cleanup(accept)
-	c, err := net.Dial("tcp", ln.Addr().String())
+	d := net.Dialer{Control: smallRecvControl}
+	c, err := d.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,10 @@ import (
 
 // Tests of task 54: the error of a damaged JSON file names no part of
 // its content. Run under go1.26.10 and go1.27.5 (encoding/json on
-// JSONv2, whose texts name map keys and quote escapes).
+// JSONv2, whose texts name map keys and quote escapes); they build and
+// pass with either encoding/json, also with GOEXPERIMENT=nojsonv2 (task
+// 55b, review 55-1 N1). Cases that need JSONv2 are in
+// jsonerr55b_jsonv2_test.go.
 
 // jsonErrCases are damaged files whose map keys or values are an
 // address, with the description JSONError gives (a pattern where the
@@ -76,7 +79,6 @@ func TestJSONError(t *testing.T) {
 		return json.Unmarshal([]byte(data), &v)
 	}
 	syntax, end, extra, wrongType := unmarshal(`{"a":x}`), unmarshal(`{"a":`), unmarshal(`{"a":"x"}}`), unmarshal(`{"a":1}`)
-	cut := unmarshal(`{"a":"\u12`)
 	for _, tc := range []struct {
 		data string
 		err  error
@@ -86,14 +88,10 @@ func TestJSONError(t *testing.T) {
 		{`{"a":`, end, "JSON ends early"},
 		// The wrong octet is the last one (task 55, review 54-1 N2).
 		{`{"a":"x"}}`, extra, "JSON syntax error at byte offset 10"},
-		// The end in an escape: Go 1.27 reports the offset of the
-		// string, not the end of the input.
-		{`{"a":"\u12`, cut, "JSON syntax error at byte offset 6"},
 		{`{"a":`, &json.SyntaxError{Offset: 3}, "JSON syntax error at byte offset 3"},
 		{`{"a":`, &json.SyntaxError{Offset: 5}, "JSON syntax error at byte offset 5"},
 		{`{"a":1}`, wrongType, "JSON value of the wrong type"},
 		{`{"a":1}`, &json.UnmarshalTypeError{Value: "secret", Field: "secret"}, "JSON value of the wrong type"},
-		{`{"a":1}`, &json.UnmarshalTypeError{Value: "secret", Err: syntax}, "JSON value of the wrong type"},
 		// json.Unmarshal does not wrap its errors: a wrapped one is
 		// not looked into.
 		{`{"a":x}`, fmt.Errorf("x: %w", syntax), "JSON not decodable"},
@@ -114,4 +112,14 @@ func TestJSONError(t *testing.T) {
 			t.Fatalf("%q, %T: %q, want %q", tc.data, tc.err, got, tc.want)
 		}
 	}
+	// The end in an escape is a syntax error, not an early end: JSONv2
+	// reports the offset of the string (6), encoding/json without JSONv2
+	// the end of the input (10) with another text. The offset is not
+	// fixed here (task 55b, review 55-1 N1).
+	data := `{"a":"\u12`
+	got := JSONError([]byte(data), unmarshal(data))
+	if !regexp.MustCompile(`^JSON syntax error at byte offset \d+$`).MatchString(got) {
+		t.Fatalf("%q: %q", data, got)
+	}
+	noContent(t, data, got)
 }

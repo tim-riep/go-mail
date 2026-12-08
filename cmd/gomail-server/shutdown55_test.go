@@ -34,7 +34,7 @@ func TestServeLogListenerGone(t *testing.T) {
 	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "220 ") {
 		t.Fatalf("greeting %q, %v", line, err)
 	}
-	(<-llns).Close()
+	logListener(t, llns).Close()
 	select {
 	case code := <-done:
 		if code != 1 {
@@ -53,4 +53,19 @@ func TestServeLogListenerGone(t *testing.T) {
 	if err := s.st.CheckPeerLock(store.RoleServer); !errors.Is(err, store.ErrPeerLock) {
 		t.Fatalf("server lock after serve returned: %v", err)
 	}
+}
+
+// logListener returns the log listener that logListenHook sent on llns.
+// The hook runs before serve reports its addresses, the wait is only a
+// bound (task 55b, review 55-1 H2): without the hook the test fails
+// here instead of at the timeout of the package.
+func logListener(t *testing.T, llns chan net.Listener) net.Listener {
+	t.Helper()
+	select {
+	case lln := <-llns:
+		return lln
+	case <-time.After(30 * time.Second):
+		t.Fatal("logListenHook not called")
+	}
+	return nil
 }
