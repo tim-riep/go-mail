@@ -1,0 +1,390 @@
+From 2c66f9fea9989bfeffaef7680585150d2e5015a8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 22:04:32 +0000
+Subject: [PATCH] store, translog, client: JSON decode errors without file
+ content
+
+Since Go 1.27 encoding/json runs on JSONv2: a type error names the
+path down to the map key, an invalid escape quotes up to six input
+bytes. Three places appended that text to their error (review 53, N2):
+LoadAddresses (keys are addresses; "gomail-server address add" prints
+the error on stderr), the audit index of translog and the client state
+file.
+
+store.JSONError describes such an error without any part of the input:
+a fixed kind ("JSON ends early", "JSON syntax error at byte offset N",
+"JSON value of the wrong type", "JSON not decodable"), the offset only
+for a syntax error. A typed nil *json.SyntaxError is no panic. All
+three places use it; the error kinds stay (ErrRecord, ErrConsistency).
+loadState no longer wraps the JSON error (no caller uses errors.As on
+it); the unexported errDamagedState keeps its kind testable with
+errors.Is, the text still begins "client: damaged state file: ".
+
+Tests with damaged files whose map keys or values are addresses, per
+place and for "address add" through the command, pass under go1.26.10
+and go1.27.5.
+
+Task: docs/tasks/54-json-fehlertexte.md
+---
+ cmd/gomail-server/jsonerr54_test.go        | 51 ++++++++++++
+ internal/client/client.go                  |  7 +-
+ internal/client/jsonerr54_internal_test.go | 49 ++++++++++++
+ internal/store/jsonerr.go                  | 29 +++++++
+ internal/store/jsonerr54_test.go           | 92 ++++++++++++++++++++++
+ internal/store/store.go                    |  3 +-
+ internal/translog/jsonerr54_test.go        | 39 +++++++++
+ internal/translog/state.go                 |  4 +-
+ 8 files changed, 271 insertions(+), 3 deletions(-)
+ create mode 100644 cmd/gomail-server/jsonerr54_test.go
+ create mode 100644 internal/client/jsonerr54_internal_test.go
+ create mode 100644 internal/store/jsonerr.go
+ create mode 100644 internal/store/jsonerr54_test.go
+ create mode 100644 internal/translog/jsonerr54_test.go
+
+diff --git a/cmd/gomail-server/jsonerr54_test.go b/cmd/gomail-server/jsonerr54_test.go
+new file mode 100644
+index 0000000..6b5d6ac
+--- /dev/null
++++ b/cmd/gomail-server/jsonerr54_test.go
+@@ -0,0 +1,51 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"os"
++	"regexp"
++	"strings"
++	"testing"
++)
++
++// TestAddressAddDamagedAddressesNoAddress (task 54): "address add" with
++// a damaged addresses.json whose map key or value is another address
++// fails (exit status 1, nothing logged, the file unchanged) and stderr
++// names neither that address nor the one given, under go1.26.10 and
++// go1.27.5 (encoding/json on JSONv2 names map keys and quotes escapes).
++func TestAddressAddDamagedAddressesNoAddress(t *testing.T) {
++	s := newLogSetup(t)
++	for _, tc := range []struct {
++		name, data, want string
++	}{
++		{"key", `{"addresses":{"secret.person@example.net":1}}`, "JSON value of the wrong type"},
++		{"value", `{"addresses":["secret.person@example.net"]}`, "JSON value of the wrong type"},
++		{"escape", `{"addresses":{"secret.person@example.net\uZZZZ":"x"}}`, `JSON syntax error at byte offset \d+`},
++		{"end", `{"addresses":{"secret.person@example.net"`, "JSON ends early"},
++	} {
++		if err := os.WriteFile(s.st.AddressesFile(), []byte(tc.data), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		var out, errb bytes.Buffer
++		code := run(context.Background(), s.addArgs("info@example.org", s.mbx), &out, &errb, nil)
++		if code != 1 {
++			t.Fatalf("%s: exit %d %s", tc.name, code, errb.String())
++		}
++		if !regexp.MustCompile(`(^|\n)gomail-server: store: invalid record: addresses\.json: ` + tc.want + "\n$").MatchString(errb.String()) {
++			t.Fatalf("%s: stderr %q", tc.name, errb.String())
++		}
++		msg := strings.ToLower(errb.String() + out.String())
++		for _, a := range []string{"secret", "person", "example", "info", "@", `\u`} {
++			if strings.Contains(msg, a) {
++				t.Fatalf("%s: %q in the output %q", tc.name, a, msg)
++			}
++		}
++		if n := s.logged(t, "info@example.org"); n != 0 {
++			t.Fatalf("%s: %d log entries", tc.name, n)
++		}
++		if after, _ := os.ReadFile(s.st.AddressesFile()); string(after) != tc.data {
++			t.Fatalf("%s: addresses.json changed", tc.name)
++		}
++	}
++}
+diff --git a/internal/client/client.go b/internal/client/client.go
+index 15b04e8..0d41483 100644
+--- a/internal/client/client.go
++++ b/internal/client/client.go
+@@ -557,6 +557,9 @@ type epochMemo struct {
+ // save fail. It is nil in production.
+ var saveHook func(dirty bool) error
+ 
++// errDamagedState reports a state file that does not decode.
++var errDamagedState = errors.New("client: damaged state file")
++
+ func loadState(path string) (*state, error) {
+ 	data, err := store.ReadFileLimited(path, 64<<20)
+ 	if errors.Is(err, store.ErrNotFound) {
+@@ -567,7 +570,9 @@ func loadState(path string) (*state, error) {
+ 	}
+ 	var s state
+ 	if err := json.Unmarshal(data, &s); err != nil {
+-		return nil, fmt.Errorf("client: damaged state file: %w", err)
++		// Not err itself, which can quote keys and input bytes
++		// (store.JSONError); no caller looks into it with errors.As.
++		return nil, fmt.Errorf("%w: %s", errDamagedState, store.JSONError(data, err))
+ 	}
+ 	if s.Mailboxes == nil {
+ 		s.Mailboxes = map[string]*mailboxState{}
+diff --git a/internal/client/jsonerr54_internal_test.go b/internal/client/jsonerr54_internal_test.go
+new file mode 100644
+index 0000000..f39ac0b
+--- /dev/null
++++ b/internal/client/jsonerr54_internal_test.go
+@@ -0,0 +1,49 @@
++package client
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"testing"
++)
++
++// TestLoadStateErrorNoContent (task 54): a damaged state file whose map
++// keys or values are an address is errDamagedState, the message names
++// no part of it and the error of encoding/json is not wrapped, under
++// go1.26.10 and go1.27.5 (JSONv2 names map keys and quotes escapes).
++func TestLoadStateErrorNoContent(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	for _, tc := range []struct {
++		name, data, want string
++	}{
++		{"mailboxes key", `{"mailboxes":{"secret.person@example.net":1}}`, "^JSON value of the wrong type$"},
++		{"versions key", `{"mailboxes":{"m":{"versions":{"secret.person@example.net":"x"}}}}`, "^JSON value of the wrong type$"},
++		{"user id value", `{"user_id":["secret.person@example.net"]}`, "^JSON value of the wrong type$"},
++		{"escape in key", `{"checkpointed":{"secret.person@example.net\uZZZZ":"x"}}`, `^JSON syntax error at byte offset \d+$`},
++		{"escape in value", `{"user_id":"\uperson@example.net"}`, `^JSON syntax error at byte offset \d+$`},
++		{"end", `{"mailboxes":{"secret.person@example.net"`, "^JSON ends early$"},
++	} {
++		if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		_, err := loadState(path)
++		if !errors.Is(err, errDamagedState) {
++			t.Fatalf("%s: %v", tc.name, err)
++		}
++		if errors.As(err, new(*json.SyntaxError)) || errors.As(err, new(*json.UnmarshalTypeError)) {
++			t.Fatalf("%s: the error of encoding/json is wrapped: %v", tc.name, err)
++		}
++		desc, ok := strings.CutPrefix(err.Error(), "client: damaged state file: ")
++		if !ok || !regexp.MustCompile(tc.want).MatchString(desc) {
++			t.Fatalf("%s: message %q", tc.name, err)
++		}
++		for _, s := range []string{"secret", "person", "example", "@", `\u`, "unmarshal", "character", "escape", "struct", "field"} {
++			if strings.Contains(err.Error(), s) {
++				t.Fatalf("%s: %q in the message %q", tc.name, s, err)
++			}
++		}
++	}
++}
+diff --git a/internal/store/jsonerr.go b/internal/store/jsonerr.go
+new file mode 100644
+index 0000000..e881b36
+--- /dev/null
++++ b/internal/store/jsonerr.go
+@@ -0,0 +1,29 @@
++package store
++
++import (
++	"encoding/json"
++	"errors"
++	"strconv"
++)
++
++// JSONError describes err, an error of json.Unmarshal on data, without
++// any part of data (task 54): a fixed kind and, for a syntax error, its
++// byte offset. The text of err itself never leaves: since Go 1.27
++// (encoding/json on JSONv2) a type error names the path down to the
++// map key, and a syntax error in an escape quotes up to six input
++// bytes. Keys and values of stored files can be addresses
++// (addresses.json); Field, Value, map keys and input bytes are never
++// part of the description.
++func JSONError(data []byte, err error) string {
++	var se *json.SyntaxError
++	var te *json.UnmarshalTypeError
++	switch {
++	case errors.As(err, &se) && se != nil && se.Offset >= int64(len(data)):
++		return "JSON ends early"
++	case errors.As(err, &se) && se != nil:
++		return "JSON syntax error at byte offset " + strconv.FormatInt(se.Offset, 10)
++	case errors.As(err, &te):
++		return "JSON value of the wrong type"
++	}
++	return "JSON not decodable"
++}
+diff --git a/internal/store/jsonerr54_test.go b/internal/store/jsonerr54_test.go
+new file mode 100644
+index 0000000..4ad4a40
+--- /dev/null
++++ b/internal/store/jsonerr54_test.go
+@@ -0,0 +1,92 @@
++package store
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"regexp"
++	"strings"
++	"testing"
++)
++
++// Tests of task 54: the error of a damaged JSON file names no part of
++// its content. Run under go1.26.10 and go1.27.5 (encoding/json on
++// JSONv2, whose texts name map keys and quote escapes).
++
++// jsonErrCases are damaged files whose map keys or values are an
++// address, with the description JSONError gives (a pattern where the
++// offset differs between the toolchains).
++var jsonErrCases = []struct {
++	name, data, want string
++}{
++	{"key, wrong type", `{"addresses":{"secret.person@example.net":1}}`, "^JSON value of the wrong type$"},
++	{"key, array", `{"addresses":{"secret.person@example.net":["x"]}}`, "^JSON value of the wrong type$"},
++	{"value, wrong type", `{"addresses":["secret.person@example.net"]}`, "^JSON value of the wrong type$"},
++	{"escape in key", `{"addresses":{"secret.person@example.net\uZZZZ":"x"}}`, `^JSON syntax error at byte offset \d+$`},
++	{"escape in value", `{"addresses":{"a@b.example":"\uperson@example.net"}}`, `^JSON syntax error at byte offset \d+$`},
++	{"control byte", "{\"addresses\":{\"secret.person@example.net\x01\":\"x\"}}", `^JSON syntax error at byte offset \d+$`},
++	{"trailing", `{"addresses":{"a@b.example":"x"}} secret.person@example.net`, "^JSON syntax error at byte offset 35$"},
++	{"end in key", `{"addresses":{"secret.person@example.net"`, "^JSON ends early$"},
++	{"end after value", `{"addresses":{"secret.person@example.net":"x"}`, "^JSON ends early$"},
++}
++
++// noContent fails unless msg holds no part of the damaged files.
++func noContent(t *testing.T, name, msg string) {
++	t.Helper()
++	for _, s := range []string{"secret", "person", "example", "@", `\u`, "unmarshal", "character", "escape", "struct", "addressesJSON", "field"} {
++		if strings.Contains(msg, s) {
++			t.Fatalf("%s: %q in the message %q", name, s, msg)
++		}
++	}
++}
++
++func TestLoadAddressesErrorNoContent(t *testing.T) {
++	s, err := Init(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range jsonErrCases {
++		if err := os.WriteFile(s.AddressesFile(), []byte(tc.data), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		_, err := s.LoadAddresses()
++		if !errors.Is(err, ErrRecord) {
++			t.Fatalf("%s: %v", tc.name, err)
++		}
++		desc, ok := strings.CutPrefix(err.Error(), ErrRecord.Error()+": addresses.json: ")
++		if !ok || !regexp.MustCompile(tc.want).MatchString(desc) {
++			t.Fatalf("%s: message %q", tc.name, err)
++		}
++		noContent(t, tc.name, err.Error())
++		// AddAddress reads the same file under the lock.
++		if _, err := s.AddAddress("info@example.org", ID{4}); !errors.Is(err, ErrRecord) || strings.Contains(err.Error(), "secret") {
++			t.Fatalf("%s: AddAddress: %v", tc.name, err)
++		}
++	}
++}
++
++func TestJSONError(t *testing.T) {
++	data := []byte(`{"a":`)
++	var v map[string]string
++	err := json.Unmarshal([]byte(`{"a":1}`), &v)
++	for _, tc := range []struct {
++		err  error
++		want string
++	}{
++		{&json.SyntaxError{Offset: 3}, "JSON syntax error at byte offset 3"},
++		{&json.SyntaxError{Offset: 5}, "JSON ends early"},
++		{&json.SyntaxError{Offset: 6}, "JSON ends early"},
++		{fmt.Errorf("x: %w", &json.SyntaxError{Offset: 2}), "JSON syntax error at byte offset 2"},
++		{err, "JSON value of the wrong type"},
++		{&json.UnmarshalTypeError{Value: "secret", Field: "secret"}, "JSON value of the wrong type"},
++		// A typed nil (v2_scanner.go transformSyntacticError can return
++		// one) is no panic.
++		{(*json.SyntaxError)(nil), "JSON not decodable"},
++		{errors.New("secret"), "JSON not decodable"},
++	} {
++		if got := JSONError(data, tc.err); got != tc.want {
++			t.Fatalf("%#v: %q, want %q", tc.err, got, tc.want)
++		}
++	}
++}
+diff --git a/internal/store/store.go b/internal/store/store.go
+index 9b08767..0b0a7ba 100644
+--- a/internal/store/store.go
++++ b/internal/store/store.go
+@@ -295,7 +295,8 @@ func (s *Store) LoadAddresses() (Addresses, error) {
+ 	}
+ 	var aj addressesJSON
+ 	if err := json.Unmarshal(data, &aj); err != nil {
+-		return nil, fmt.Errorf("%w: addresses.json: %v", ErrRecord, err)
++		// Not the text of err: it can name an address (JSONError).
++		return nil, fmt.Errorf("%w: addresses.json: %s", ErrRecord, JSONError(data, err))
+ 	}
+ 	out := make(Addresses, len(aj.Addresses))
+ 	for a, m := range aj.Addresses {
+diff --git a/internal/translog/jsonerr54_test.go b/internal/translog/jsonerr54_test.go
+new file mode 100644
+index 0000000..ed66dd5
+--- /dev/null
++++ b/internal/translog/jsonerr54_test.go
+@@ -0,0 +1,39 @@
++package translog
++
++import (
++	"errors"
++	"regexp"
++	"strings"
++	"testing"
++)
++
++// TestUnmarshalStateErrorNoContent (task 54): a damaged audit index
++// whose map keys or values are an address is ErrConsistency, and the
++// message names no part of it, under go1.26.10 and go1.27.5 (JSONv2
++// names map keys and quotes escapes).
++func TestUnmarshalStateErrorNoContent(t *testing.T) {
++	for _, tc := range []struct {
++		name, data, want string
++	}{
++		{"addresses key", `{"addresses":{"secret.person@example.net":1}}`, "^JSON value of the wrong type$"},
++		{"valid key", `{"valid":{"secret.person@example.net":{"i":"x"}}}`, "^JSON value of the wrong type$"},
++		{"epochs value", `{"epochs":{"x":"secret.person@example.net"}}`, "^JSON value of the wrong type$"},
++		{"escape in key", `{"users":{"secret.person@example.net\uZZZZ":{}}}`, `^JSON syntax error at byte offset \d+$`},
++		{"escape in value", `{"invalid":[{"i":1,"err":"\uperson@example.net"}]}`, `^JSON syntax error at byte offset \d+$`},
++		{"end", `{"certs":{"secret.person@example.net"`, "^JSON ends early$"},
++	} {
++		_, err := unmarshalState([]byte(tc.data), nil, nil, nil)
++		if !errors.Is(err, ErrConsistency) {
++			t.Fatalf("%s: %v", tc.name, err)
++		}
++		desc, ok := strings.CutPrefix(err.Error(), ErrConsistency.Error()+": audit index: ")
++		if !ok || !regexp.MustCompile(tc.want).MatchString(desc) {
++			t.Fatalf("%s: message %q", tc.name, err)
++		}
++		for _, s := range []string{"secret", "person", "example", "@", `\u`, "unmarshal", "character", "escape", "struct", "field"} {
++			if strings.Contains(err.Error(), s) {
++				t.Fatalf("%s: %q in the message %q", tc.name, s, err)
++			}
++		}
++	}
++}
+diff --git a/internal/translog/state.go b/internal/translog/state.go
+index 2b60feb..88129e6 100644
+--- a/internal/translog/state.go
++++ b/internal/translog/state.go
+@@ -231,7 +231,9 @@ func unmarshalState(data []byte, f *files, ids []Identity, rev []Revoked) (*stat
+ 	}
+ 	s := &state{}
+ 	if err := json.Unmarshal(data, s); err != nil {
+-		return nil, fmt.Errorf("%w: audit index: %v", ErrConsistency, err)
++		// Not the text of err, which can quote keys and input bytes
++		// (store.JSONError).
++		return nil, fmt.Errorf("%w: audit index: %s", ErrConsistency, store.JSONError(data, err))
+ 	}
+ 	if err := s.checkStructure(); err != nil {
+ 		return nil, err
+-- 
+2.43.0
+
