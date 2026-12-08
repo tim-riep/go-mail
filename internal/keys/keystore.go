@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -30,9 +31,21 @@ import (
 // The header carries the format version and every KDF parameter and is
 // authenticated as associated data:
 // "gomail/v1/aad/keystore" || 0x00 || "GMKS" || header length || header.
+//
+// Version 1 holds the keys of a user that is not hybrid; version 2
+// (specification 1.5, 3.8) those of a hybrid user, with the seeds of the
+// hybrid unwrap key and of the ML-DSA identity in addition (fields 4 and
+// 5 of the same content record). Version 2 has fields 4 and 5, version 1
+// never has them; anything else is rejected. OpenKeystore reads only
+// version 1 and OpenHybridKeystore only version 2, each rejecting the
+// other version with ErrForm before the KDF runs, so no reader drops the
+// hybrid seeds silently. The encryption is the same for both versions.
 const (
 	KeystoreMagic   = "GMKS"
 	KeystoreVersion = 1
+	// KeystoreVersionHybrid is the version of the key store of a hybrid
+	// user (HybridKeystore).
+	KeystoreVersionHybrid = 2
 	// MaxKeystoreSize bounds what ReadKeystoreFile and OpenKeystore accept.
 	MaxKeystoreSize = 64 << 10
 	// maxKeystoreHeader bounds the header length field.
@@ -88,10 +101,15 @@ var KeystoreHeaderSchema = rec.MustSchema("gomail/v1/rec/keystore",
 )
 
 // KeystoreContentSchema is the encrypted content of the key store.
+// Fields 4 (seed of the MLKEM768-X25519 unwrap key) and 5 (seed of the
+// ML-DSA-65 identity key) are optional in the schema: present exactly in
+// version 2 (3.8). Field 3 stays required in both versions.
 var KeystoreContentSchema = rec.MustSchema("gomail/v1/rec/keystore-content",
 	rec.Field{Num: 1, Name: "gen", Kind: rec.U32, Required: true},
 	rec.Field{Num: 2, Name: "identity_seed", Kind: rec.Bytes, Size: ed25519.SeedSize, Required: true},
 	rec.Field{Num: 3, Name: "unwrap_priv", Kind: rec.Bytes, Size: 32, Required: true},
+	rec.Field{Num: 4, Name: "unwrap_hybrid", Kind: rec.Bytes, Size: 32},
+	rec.Field{Num: 5, Name: "identity_mldsa", Kind: rec.Bytes, Size: mldsa.PrivateKeySize},
 )
 
 // Keystore is the decrypted content of the key store: the private keys of
@@ -197,8 +215,14 @@ func (k *Keystore) seal(passphrase []byte, r io.Reader, p KDFParams, kdf kdfFunc
 	return sealBody(body, passphrase, r, p, kdf)
 }
 
-// sealBody encrypts an already encoded content record.
+// sealBody encrypts an already encoded content record as version 1.
 func sealBody(body, passphrase []byte, r io.Reader, p KDFParams, kdf kdfFunc) ([]byte, error) {
+	return sealBodyVersion(KeystoreVersion, body, passphrase, r, p, kdf)
+}
+
+// sealBodyVersion encrypts an already encoded content record under a
+// header with the given version.
+func sealBodyVersion(version uint8, body, passphrase []byte, r io.Reader, p KDFParams, kdf kdfFunc) ([]byte, error) {
 	if len(passphrase) == 0 {
 		return nil, fmt.Errorf("%w: empty passphrase", ErrPassphrase)
 	}
@@ -208,7 +232,7 @@ func sealBody(body, passphrase []byte, r io.Reader, p KDFParams, kdf kdfFunc) ([
 	if r == nil {
 		r = rand.Reader
 	}
-	h := &keystoreHeader{version: KeystoreVersion, kdf: kdfArgon2id, params: p}
+	h := &keystoreHeader{version: version, kdf: kdfArgon2id, params: p}
 	if _, err := io.ReadFull(r, h.salt[:]); err != nil {
 		return nil, fmt.Errorf("keys: reading salt: %w", err)
 	}
@@ -268,18 +292,59 @@ func parseKeystore(data []byte) (*rec.Record, []byte, error) {
 	return r, ct, nil
 }
 
-// OpenKeystore decrypts a key store with passphrase.
+// OpenKeystore decrypts a key store of version 1 with passphrase. A key
+// store of version 2 (a hybrid user) is rejected with ErrKeystore and
+// ErrForm before the KDF runs; open it with OpenHybridKeystore. A
+// version 1 content with a hybrid seed (field 4 or 5) is rejected.
 func OpenKeystore(data, passphrase []byte) (*Keystore, error) {
 	return openKeystore(data, passphrase, argon2idKDF)
 }
 
 func openKeystore(data, passphrase []byte, kdf kdfFunc) (*Keystore, error) {
+	body, err := decryptKeystore(data, passphrase, kdf, KeystoreVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer Wipe(body)
+	c, err := rec.Decode(KeystoreContentSchema, body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: content: %v", ErrKeystore, err)
+	}
+	if c.Has(4) || c.Has(5) {
+		return nil, fmt.Errorf("%w: %w: version 1 content with a hybrid seed", ErrKeystore, ErrForm)
+	}
+	gen := c.U32(1)
+	if err := checkGeneration(gen); err != nil {
+		return nil, err
+	}
+	idSeed := c.Bytes(2)
+	defer Wipe(idSeed)
+	uwBytes := c.Bytes(3)
+	defer Wipe(uwBytes)
+	uw, err := ecdh.X25519().NewPrivateKey(uwBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: unwrap key: %v", ErrKeystore, err)
+	}
+	return &Keystore{Generation: gen, Identity: ed25519.NewKeyFromSeed(idSeed), Unwrap: uw}, nil
+}
+
+// decryptKeystore checks the header of a key store of the given version
+// and returns the decrypted content record; the caller wipes it. A key
+// store of the other known version is rejected with ErrForm, any other
+// version as unsupported, both before the KDF runs.
+func decryptKeystore(data, passphrase []byte, kdf kdfFunc, version uint8) ([]byte, error) {
 	r, ct, err := parseKeystore(data)
 	if err != nil {
 		return nil, err
 	}
 	h := headerFromRecord(r)
-	if h.version != KeystoreVersion {
+	if h.version != version {
+		switch h.version {
+		case KeystoreVersionHybrid:
+			return nil, fmt.Errorf("%w: %w: version 2 holds the keys of a hybrid user; open it with OpenHybridKeystore", ErrKeystore, ErrForm)
+		case KeystoreVersion:
+			return nil, fmt.Errorf("%w: %w: version 1 holds the keys of a user that is not hybrid; open it with OpenKeystore", ErrKeystore, ErrForm)
+		}
 		return nil, fmt.Errorf("%w: unsupported version %d", ErrKeystore, h.version)
 	}
 	if h.kdf != kdfArgon2id {
@@ -299,24 +364,7 @@ func openKeystore(data, passphrase []byte, kdf kdfFunc) (*Keystore, error) {
 	if err != nil {
 		return nil, ErrPassphrase
 	}
-	defer Wipe(body)
-	c, err := rec.Decode(KeystoreContentSchema, body)
-	if err != nil {
-		return nil, fmt.Errorf("%w: content: %v", ErrKeystore, err)
-	}
-	gen := c.U32(1)
-	if err := checkGeneration(gen); err != nil {
-		return nil, err
-	}
-	idSeed := c.Bytes(2)
-	defer Wipe(idSeed)
-	uwBytes := c.Bytes(3)
-	defer Wipe(uwBytes)
-	uw, err := ecdh.X25519().NewPrivateKey(uwBytes)
-	if err != nil {
-		return nil, fmt.Errorf("%w: unwrap key: %v", ErrKeystore, err)
-	}
-	return &Keystore{Generation: gen, Identity: ed25519.NewKeyFromSeed(idSeed), Unwrap: uw}, nil
+	return body, nil
 }
 
 // WriteKeystoreFile writes data to path with mode 0600, atomically: it

@@ -3,6 +3,8 @@ package keys
 import (
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hpke"
+	"crypto/mldsa"
 	"fmt"
 
 	"github.com/tim-riep/go-mail/internal/rec"
@@ -19,6 +21,11 @@ import (
 // names of the table in 3.7 and nothing else, so a new signed type needs
 // a new entry here. Signatures over tree heads of the transparency log
 // and by witnesses use golang.org/x/mod/sumdb/note and are not covered.
+//
+// Signers with a hybrid key (version 1.5) sign in the hybrid form of
+// hybrid.go under the same short names; the reserved short name "note"
+// exists only there. Sign and Verify are the Ed25519 form and stay
+// unchanged.
 const (
 	sigPrefix = "gomail/v1/sig/"
 	recPrefix = "gomail/v1/rec/"
@@ -111,24 +118,39 @@ func Verify(pub ed25519.PublicKey, domain string, body, sig []byte) bool {
 // signature (field 6) is made by the user's root key over the record
 // without that field, under DomainUserGen (3.7). The record type carries
 // the short name of 3.7 ("user-gen").
+//
+// Version 1.5 (3.8) adds fields 7 unwrap_hybrid_pub (MLKEM768-X25519)
+// and 8 identity_mldsa_pub (ML-DSA-65), signed with the record. They are
+// optional in the schema; a generation has both or neither. With them
+// the signature is hybrid (3373 bytes), without them Ed25519 (64 bytes):
+// the schema bounds field 6 by the larger length and the decoder checks
+// the exact one. Field 3 stays required. Encodings without fields 7 and
+// 8 are byte-identical to those of phase 0.
 var GenerationCertSchema = rec.MustSchema("gomail/v1/rec/user-gen",
 	rec.Field{Num: 1, Name: "gen", Kind: rec.U32, Required: true},
 	rec.Field{Num: 2, Name: "identity_pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
 	rec.Field{Num: 3, Name: "unwrap_pub", Kind: rec.Bytes, Size: 32, Required: true},
 	rec.Field{Num: 4, Name: "created", Kind: rec.I64, Required: true},
 	rec.Field{Num: 5, Name: "revokes", Kind: rec.U32},
-	rec.Field{Num: 6, Name: "sig", Kind: rec.Bytes, Size: ed25519.SignatureSize},
+	rec.Field{Num: 6, Name: "sig", Kind: rec.Bytes, MaxLen: HybridSignatureSize},
+	rec.Field{Num: 7, Name: "unwrap_hybrid_pub", Kind: rec.Bytes, Size: HybridKEMPublicKeySize},
+	rec.Field{Num: 8, Name: "identity_mldsa_pub", Kind: rec.Bytes, Size: MLDSAPublicKeySize},
 )
 
 // GenerationCert certifies the identity and unwrap keys of one generation
 // of a user. Generation n > 1 revokes generation n-1 in the same step.
+// A generation of a hybrid user also certifies its hybrid unwrap key and
+// its ML-DSA identity key (both set or both nil) and is signed by the
+// hybrid root.
 type GenerationCert struct {
-	Gen         uint32
-	IdentityPub ed25519.PublicKey
-	UnwrapPub   *ecdh.PublicKey
-	Created     int64  // milliseconds since 1970 UTC
-	Revokes     uint32 // generation revoked by this one; 0 for generation 1
-	Signature   []byte // by the root key
+	Gen              uint32
+	IdentityPub      ed25519.PublicKey
+	UnwrapPub        *ecdh.PublicKey
+	Created          int64            // milliseconds since 1970 UTC
+	Revokes          uint32           // generation revoked by this one; 0 for generation 1
+	Signature        []byte           // by the root key
+	UnwrapHybridPub  hpke.PublicKey   // field 7, MLKEM768-X25519; nil if not hybrid
+	IdentityMLDSAPub *mldsa.PublicKey // field 8, ML-DSA-65; nil if not hybrid
 }
 
 // NewGenerationCert creates and signs the certificate of generation gen.
@@ -172,7 +194,42 @@ func (c *GenerationCert) validate() error {
 	if c.UnwrapPub == nil || c.UnwrapPub.Curve() != ecdh.X25519() {
 		return fmt.Errorf("%w: unwrap key is not X25519", ErrCert)
 	}
+	if (c.UnwrapHybridPub == nil) != (c.IdentityMLDSAPub == nil) {
+		return fmt.Errorf("%w: fields 7 and 8 come only together", ErrCert)
+	}
+	if c.UnwrapHybridPub != nil && !validHybridKEMPub(c.UnwrapHybridPub) {
+		return fmt.Errorf("%w: hybrid unwrap key is not MLKEM768-X25519", ErrCert)
+	}
+	if c.IdentityMLDSAPub != nil && !validMLDSAPub(c.IdentityMLDSAPub) {
+		return fmt.Errorf("%w: identity key is not ML-DSA-65", ErrCert)
+	}
 	return nil
+}
+
+// IsHybrid reports whether c is a generation of a hybrid user: it
+// carries fields 7 and 8 and a hybrid signature. Whether a generation
+// must be hybrid follows from its user.rec (2.2, 3.5 rule 9); that is
+// decided by the caller.
+func (c *GenerationCert) IsHybrid() bool {
+	return c != nil && c.UnwrapHybridPub != nil && c.IdentityMLDSAPub != nil
+}
+
+// Identity returns the identity key certified by c in its form: hybrid
+// for a hybrid generation, Ed25519 alone otherwise. Use it only after
+// the certificate has been verified.
+func (c *GenerationCert) Identity() SignerKey {
+	if c.IsHybrid() {
+		return SignerKey{Ed25519: c.IdentityPub, MLDSA: c.IdentityMLDSAPub}
+	}
+	return SignerKey{Ed25519: c.IdentityPub}
+}
+
+// sigSize is the length of the signature in the form of c.
+func (c *GenerationCert) sigSize() int {
+	if c.IsHybrid() {
+		return HybridSignatureSize
+	}
+	return ed25519.SignatureSize
 }
 
 // toRecord builds the record, with the signature field if withSig.
@@ -188,6 +245,12 @@ func (c *GenerationCert) toRecord(withSig bool) *rec.Record {
 	if withSig {
 		r.SetBytes(6, c.Signature)
 	}
+	if c.UnwrapHybridPub != nil {
+		r.SetBytes(7, c.UnwrapHybridPub.Bytes())
+	}
+	if c.IdentityMLDSAPub != nil {
+		r.SetBytes(8, c.IdentityMLDSAPub.Bytes())
+	}
 	return r
 }
 
@@ -196,8 +259,8 @@ func (c *GenerationCert) Encode() ([]byte, error) {
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
-	if len(c.Signature) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("%w: missing signature", ErrCert)
+	if len(c.Signature) != c.sigSize() {
+		return nil, fmt.Errorf("%w: missing signature or signature not in the form of the certificate", ErrCert)
 	}
 	b, err := c.toRecord(true).Encode()
 	if err != nil {
@@ -233,16 +296,40 @@ func DecodeGenerationCert(data []byte) (*GenerationCert, error) {
 		Revokes:     r.U32(5),
 		Signature:   r.Bytes(6),
 	}
+	if r.Has(7) != r.Has(8) {
+		return nil, fmt.Errorf("%w: fields 7 and 8 come only together", ErrCert)
+	}
+	if r.Has(7) {
+		uh, err := hpke.MLKEM768X25519().NewPublicKey(r.Bytes(7))
+		if err != nil {
+			return nil, fmt.Errorf("%w: hybrid unwrap key: %v", ErrCert, err)
+		}
+		ml, err := newMLDSAPub(r.Bytes(8))
+		if err != nil {
+			return nil, err
+		}
+		c.UnwrapHybridPub, c.IdentityMLDSAPub = uh, ml
+	}
 	if err := c.validate(); err != nil {
 		return nil, err
+	}
+	// The length of the signature follows from fields 7 and 8.
+	if len(c.Signature) != c.sigSize() {
+		return nil, fmt.Errorf("%w: signature not in the form of the certificate", ErrCert)
 	}
 	return c, nil
 }
 
-// Verify checks the structure and the root signature.
+// Verify checks the structure and the Ed25519 root signature. It is the
+// check of the Ed25519 form and rejects every hybrid certificate with
+// ErrForm instead of checking only its Ed25519 part; use VerifyBy for
+// hybrid users.
 func (c *GenerationCert) Verify(rootPub ed25519.PublicKey) error {
 	if err := c.validate(); err != nil {
 		return err
+	}
+	if c.IsHybrid() {
+		return fmt.Errorf("%w: hybrid generation certificate (use VerifyBy)", ErrForm)
 	}
 	tbs, err := c.toRecord(false).Encode()
 	if err != nil {
@@ -256,7 +343,9 @@ func (c *GenerationCert) Verify(rootPub ed25519.PublicKey) error {
 
 // VerifyGenerationChain checks that certs are the complete, contiguous
 // generations 1..n of a user, each signed by rootPub and each revoking its
-// predecessor. Gaps, jumps, duplicates and reordering are rejected.
+// predecessor. Gaps, jumps, duplicates and reordering are rejected. It
+// is the check of the Ed25519 form: a hybrid generation is rejected
+// (ErrForm); use VerifyGenerationChainBy for hybrid users.
 func VerifyGenerationChain(rootPub ed25519.PublicKey, certs []*GenerationCert) error {
 	if len(certs) == 0 {
 		return fmt.Errorf("%w: no generations", ErrGeneration)
@@ -288,19 +377,27 @@ const (
 // generation of the issuing identity, valid from, signature. It is
 // signed by the platform identity under DomainPlatformCert over the
 // record without field 6.
+//
+// Version 1.5 (3.8) adds field 7 pub_mldsa, the ML-DSA-65 part of a
+// hybrid key, signed with the record. A hybrid identity certifies only
+// keys with field 7 and signs hybrid (3373 bytes); an Ed25519 identity
+// certifies only keys without it and signs with Ed25519 (64 bytes)
+// (2.3). Field 7 thus fixes the length of field 6, which the schema
+// bounds by the larger one.
 var PlatformCertSchema = rec.MustSchema("gomail/v1/rec/platform-cert",
 	rec.Field{Num: 1, Name: "role", Kind: rec.U8, Required: true},
 	rec.Field{Num: 2, Name: "gen", Kind: rec.U32, Required: true},
 	rec.Field{Num: 3, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
 	rec.Field{Num: 4, Name: "identity_gen", Kind: rec.U32, Required: true},
 	rec.Field{Num: 5, Name: "valid_from", Kind: rec.I64, Required: true},
-	rec.Field{Num: 6, Name: "sig", Kind: rec.Bytes, Size: ed25519.SignatureSize},
+	rec.Field{Num: 6, Name: "sig", Kind: rec.Bytes, MaxLen: HybridSignatureSize},
+	rec.Field{Num: 7, Name: "pub_mldsa", Kind: rec.Bytes, Size: MLDSAPublicKeySize},
 )
 
 // PlatformCert certifies an admin or ingest key of generation Gen. It
 // names the generation of the identity key that signed it, so a client
 // knows which identity to verify it with. ValidFrom is in milliseconds
-// since 1970 UTC.
+// since 1970 UTC. PubMLDSA is set exactly for a hybrid key.
 type PlatformCert struct {
 	Role        Role
 	Gen         uint32
@@ -308,6 +405,7 @@ type PlatformCert struct {
 	IdentityGen uint32
 	ValidFrom   int64
 	Signature   []byte
+	PubMLDSA    *mldsa.PublicKey // field 7; nil if not hybrid
 }
 
 // NewPlatformCert signs a certificate for pub with the identity key of
@@ -345,7 +443,28 @@ func (c *PlatformCert) validate() error {
 	if len(c.Pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: public key has wrong length", ErrCert)
 	}
+	if c.PubMLDSA != nil && !validMLDSAPub(c.PubMLDSA) {
+		return fmt.Errorf("%w: field 7 is not an ML-DSA-65 key", ErrCert)
+	}
 	return nil
+}
+
+// IsHybrid reports whether c certifies a hybrid key (field 7). Such a
+// certificate is signed by a hybrid identity.
+func (c *PlatformCert) IsHybrid() bool { return c != nil && c.PubMLDSA != nil }
+
+// Key returns the certified key in its form: hybrid with field 7,
+// Ed25519 alone otherwise. Use it only after the certificate has been
+// verified.
+func (c *PlatformCert) Key() SignerKey {
+	return SignerKey{Ed25519: c.Pub, MLDSA: c.PubMLDSA}
+}
+
+func (c *PlatformCert) sigSize() int {
+	if c.IsHybrid() {
+		return HybridSignatureSize
+	}
+	return ed25519.SignatureSize
 }
 
 func (c *PlatformCert) toRecord(withSig bool) *rec.Record {
@@ -358,6 +477,9 @@ func (c *PlatformCert) toRecord(withSig bool) *rec.Record {
 	if withSig {
 		r.SetBytes(6, c.Signature)
 	}
+	if c.PubMLDSA != nil {
+		r.SetBytes(7, c.PubMLDSA.Bytes())
+	}
 	return r
 }
 
@@ -366,8 +488,8 @@ func (c *PlatformCert) Encode() ([]byte, error) {
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
-	if len(c.Signature) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("%w: missing signature", ErrCert)
+	if len(c.Signature) != c.sigSize() {
+		return nil, fmt.Errorf("%w: missing signature or signature not in the form of the certificate", ErrCert)
 	}
 	b, err := c.toRecord(true).Encode()
 	if err != nil {
@@ -394,17 +516,32 @@ func DecodePlatformCert(data []byte) (*PlatformCert, error) {
 		ValidFrom:   r.I64(5),
 		Signature:   r.Bytes(6),
 	}
+	if r.Has(7) {
+		pk, err := newMLDSAPub(r.Bytes(7))
+		if err != nil {
+			return nil, err
+		}
+		c.PubMLDSA = pk
+	}
 	if err := c.validate(); err != nil {
 		return nil, err
+	}
+	if len(c.Signature) != c.sigSize() {
+		return nil, fmt.Errorf("%w: signature not in the form of the certificate", ErrCert)
 	}
 	return c, nil
 }
 
 // Verify checks the structure and the signature by identityPub, which
-// must be the identity key of generation c.IdentityGen.
+// must be the identity key of generation c.IdentityGen. It is the check
+// of the Ed25519 form and rejects every hybrid certificate with ErrForm
+// instead of checking only its Ed25519 part; use VerifyBy.
 func (c *PlatformCert) Verify(identityPub ed25519.PublicKey) error {
 	if err := c.validate(); err != nil {
 		return err
+	}
+	if c.IsHybrid() {
+		return fmt.Errorf("%w: hybrid platform certificate (use VerifyBy)", ErrForm)
 	}
 	tbs, err := c.toRecord(false).Encode()
 	if err != nil {
@@ -421,21 +558,29 @@ func (c *PlatformCert) Verify(identityPub ed25519.PublicKey) error {
 // "identity-<gen>.succ"): new generation, new public identity key, valid
 // from, signature of the previous generation under
 // DomainPlatformSuccession over the record without field 4.
+//
+// Version 1.5 (3.8) adds field 5 pub_mldsa, the ML-DSA-65 part of a
+// hybrid successor, signed with the record. A hybrid identity names only
+// a hybrid successor and signs hybrid; an Ed25519 identity names only an
+// Ed25519 successor (2.3). Field 5 thus fixes the length of field 4.
 var PlatformSuccessionSchema = rec.MustSchema("gomail/v1/rec/platform-succ",
 	rec.Field{Num: 1, Name: "gen", Kind: rec.U32, Required: true},
 	rec.Field{Num: 2, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
 	rec.Field{Num: 3, Name: "valid_from", Kind: rec.I64, Required: true},
-	rec.Field{Num: 4, Name: "sig", Kind: rec.Bytes, Size: ed25519.SignatureSize},
+	rec.Field{Num: 4, Name: "sig", Kind: rec.Bytes, MaxLen: HybridSignatureSize},
+	rec.Field{Num: 5, Name: "pub_mldsa", Kind: rec.Bytes, Size: MLDSAPublicKeySize},
 )
 
 // PlatformSuccession is the regular hand-over from platform identity
 // generation Gen-1 to Gen. It is not usable after a compromise of Gen-1;
-// that case is handled by a client update (2.3).
+// that case is handled by a client update (2.3). PubMLDSA is set exactly
+// for a hybrid successor.
 type PlatformSuccession struct {
 	Gen       uint32
 	Pub       ed25519.PublicKey
 	ValidFrom int64
 	Signature []byte
+	PubMLDSA  *mldsa.PublicKey // field 5; nil if not hybrid
 }
 
 // NewPlatformSuccession signs the succession to generation gen with the
@@ -467,7 +612,27 @@ func (s *PlatformSuccession) validate() error {
 	if len(s.Pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: public key has wrong length", ErrCert)
 	}
+	if s.PubMLDSA != nil && !validMLDSAPub(s.PubMLDSA) {
+		return fmt.Errorf("%w: field 5 is not an ML-DSA-65 key", ErrCert)
+	}
 	return nil
+}
+
+// IsHybrid reports whether s names a hybrid successor (field 5). Such a
+// succession is signed by a hybrid identity.
+func (s *PlatformSuccession) IsHybrid() bool { return s != nil && s.PubMLDSA != nil }
+
+// Key returns the identity key of the successor in its form. Use it only
+// after the succession has been verified.
+func (s *PlatformSuccession) Key() SignerKey {
+	return SignerKey{Ed25519: s.Pub, MLDSA: s.PubMLDSA}
+}
+
+func (s *PlatformSuccession) sigSize() int {
+	if s.IsHybrid() {
+		return HybridSignatureSize
+	}
+	return ed25519.SignatureSize
 }
 
 func (s *PlatformSuccession) toRecord(withSig bool) *rec.Record {
@@ -478,6 +643,9 @@ func (s *PlatformSuccession) toRecord(withSig bool) *rec.Record {
 	if withSig {
 		r.SetBytes(4, s.Signature)
 	}
+	if s.PubMLDSA != nil {
+		r.SetBytes(5, s.PubMLDSA.Bytes())
+	}
 	return r
 }
 
@@ -486,8 +654,8 @@ func (s *PlatformSuccession) Encode() ([]byte, error) {
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
-	if len(s.Signature) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("%w: missing signature", ErrCert)
+	if len(s.Signature) != s.sigSize() {
+		return nil, fmt.Errorf("%w: missing signature or signature not in the form of the succession", ErrCert)
 	}
 	b, err := s.toRecord(true).Encode()
 	if err != nil {
@@ -507,17 +675,32 @@ func DecodePlatformSuccession(data []byte) (*PlatformSuccession, error) {
 		return nil, fmt.Errorf("%w: missing signature", ErrCert)
 	}
 	s := &PlatformSuccession{Gen: r.U32(1), Pub: ed25519.PublicKey(r.Bytes(2)), ValidFrom: r.I64(3), Signature: r.Bytes(4)}
+	if r.Has(5) {
+		pk, err := newMLDSAPub(r.Bytes(5))
+		if err != nil {
+			return nil, err
+		}
+		s.PubMLDSA = pk
+	}
 	if err := s.validate(); err != nil {
 		return nil, err
+	}
+	if len(s.Signature) != s.sigSize() {
+		return nil, fmt.Errorf("%w: signature not in the form of the succession", ErrCert)
 	}
 	return s, nil
 }
 
 // Verify checks that s names the generation directly after prevGen and
-// is signed by prevPub, the identity key of generation prevGen.
+// is signed by prevPub, the identity key of generation prevGen. It is
+// the check of the Ed25519 form and rejects every hybrid succession with
+// ErrForm instead of checking only its Ed25519 part; use VerifyBy.
 func (s *PlatformSuccession) Verify(prevPub ed25519.PublicKey, prevGen uint32) error {
 	if err := s.validate(); err != nil {
 		return err
+	}
+	if s.IsHybrid() {
+		return fmt.Errorf("%w: hybrid succession (use VerifyBy)", ErrForm)
 	}
 	if s.Gen != prevGen+1 {
 		return fmt.Errorf("%w: generation %d does not follow %d", ErrGeneration, s.Gen, prevGen)

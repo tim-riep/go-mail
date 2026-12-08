@@ -35,6 +35,10 @@ var (
 	ErrKeystore    = errors.New("keys: malformed key store")
 	ErrPassphrase  = errors.New("keys: key store authentication failed (wrong passphrase or damaged file)")
 	ErrKDFParams   = errors.New("keys: key derivation parameters out of range")
+	// ErrForm: a record, signature or key store is not in the form
+	// (Ed25519 alone or hybrid) that the signer or the version demands
+	// (specification 3.5 rule 8, 3.8).
+	ErrForm = errors.New("keys: wrong form (Ed25519 or hybrid)")
 )
 
 // SeedSize is the size of a seed in bytes: 256 bits of entropy.

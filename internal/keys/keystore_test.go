@@ -135,7 +135,13 @@ func TestKeystoreRejects(t *testing.T) {
 		{"no ciphertext", func() []byte { n := 8 + int(binary.BigEndian.Uint32(data[4:8])); return data[:n] }(), ErrKeystore, false},
 		{"ciphertext too short", func() []byte { n := 8 + int(binary.BigEndian.Uint32(data[4:8])); return data[:n+10] }(), ErrKeystore, false},
 		{"ciphertext too long", append(append([]byte(nil), data...), make([]byte, MaxKeystoreSize)...), ErrKeystore, false},
-		{"version 2", rewriteHeader(t, data, func(h *keystoreHeader) { h.version = 2 }), ErrKeystore, false},
+		// Version 2 is the key store of a hybrid user (3.8): OpenKeystore
+		// rejects it with ErrForm (which comes with ErrKeystore, see
+		// TestKeystoreVersionContent) before the KDF runs, instead of
+		// opening it without its hybrid seeds.
+		{"version 2", rewriteHeader(t, data, func(h *keystoreHeader) { h.version = 2 }), ErrForm, false},
+		{"version 3", rewriteHeader(t, data, func(h *keystoreHeader) { h.version = 3 }), ErrKeystore, false},
+		{"version 0", rewriteHeader(t, data, func(h *keystoreHeader) { h.version = 0 }), ErrKeystore, false},
 		{"unknown kdf", rewriteHeader(t, data, func(h *keystoreHeader) { h.kdf = 2 }), ErrKeystore, false},
 		{"memory below floor", rewriteHeader(t, data, func(h *keystoreHeader) { h.params.MemoryKiB = 65535 }), ErrKDFParams, false},
 		{"memory above ceiling", rewriteHeader(t, data, func(h *keystoreHeader) { h.params.MemoryKiB = MaxKDFMemoryKiB + 1 }), ErrKDFParams, false},

@@ -5,7 +5,11 @@
 //
 // Every vector is derived from fixed seeds and fixed randomness, so the
 // output is reproducible. Randomness is injected through io.Reader
-// arguments; the global crypto/rand is never modified.
+// arguments; the global crypto/rand is never modified. The hybrid
+// vectors of specification 1.5 (hybrid.go) go into files of their own
+// (*_hybrid_vectors.json, keystore_v2_vector.json); the files of phase 0
+// are written byte-identically as before. ML-DSA signatures are
+// deterministic (SignDeterministic), so they are reproducible as well.
 package main
 
 import (
@@ -190,6 +194,8 @@ func main() {
 		Random:     hex.EncodeToString(random),
 		File:       hex.EncodeToString(file),
 	})
+
+	writeHybrid(*out)
 }
 
 func edVec(gen uint32, k ed25519.PrivateKey) keyVector {
