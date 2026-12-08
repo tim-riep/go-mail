@@ -915,3 +915,4 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
   - **Wechsel (E4):** automatisch; neue Epochen bekommen die höchste Suite, die alle Empfänger können; Warnung, solange ein Mitglied keinen hybriden Schlüssel hat; kein automatisches Entfernen.
   - **Altbestand (E7):** hinnehmen und dokumentieren.
   - **Grenzen Stufe 2 (E8):** je Suite anheben; Grenzen und Vektoren der Suite 1 bleiben.
+- 20:47 UTC: Check-in: up 26 minutes (kein Neustart seit 20:21), `fr-g127` 12/67, keiner rot; aktiv: 52 (Umsetzer), 53 (Umsetzer), Prüfer 1 zu 50. Prüfer 2 zu 50: abnahmefähig, M1–M6 mittel (u. a. M1 API von P2 nicht additiv, M2 `Bytes()` des hybriden Schlüssels ohne Kopie, M3/M4 Wiederherstellungsempfänger), L1–L7 (`scratchpad/rev50-2/notes.md`).
