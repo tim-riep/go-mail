@@ -963,12 +963,13 @@ func TestReleaseEnvReadsWalk(t *testing.T) {
 // path is a socket for Lstat, and it stays there when the listener is
 // closed (TestReleaseMakeSocket). On an error no entry that makeSocket
 // made is left at path, or the test fails: net.Listen may fail after
-// bind made the entry (go1.26.10, net/sock_posix.go listenStream: listen,
-// or the setup after it, fails and the entry stays; hint of the review
-// of 32A), and makeSocket removes it then. An entry at path before the
-// call is not touched, whether bind fails on it or socket or setsockopt
-// fail before bind (EMFILE; N1 of the review of 43B); nor is one that
-// was not there before but makes bind fail.
+// bind made the entry (go1.26.10 and go1.27.5, net/sock_posix.go
+// listenStream: listen, or the setup after it, fails and the entry
+// stays; hint of the review of 32A), and makeSocket removes it then.
+// An entry at path before the call is not touched, whether bind fails
+// on it or socket or setsockopt fail before bind (EMFILE; N1 of the
+// review of 43B); nor is one that was not there before but makes bind
+// fail.
 func makeSocket(t *testing.T, path string) error {
 	if !filepath.IsAbs(path) {
 		t.Fatalf("makeSocket(%s): want an absolute path, the working directory changes", path)

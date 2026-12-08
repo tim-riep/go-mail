@@ -247,7 +247,7 @@ Abhängigkeiten im Produktivcode: `envelope -> keys -> rec`; `shamir -> keys`; `
 ### Befehle
 
 ```
-export GOTOOLCHAIN=go1.26.10
+export GOTOOLCHAIN=go1.27.5
 gofmt -l .
 go vet ./...
 go vet -tags gomail_dev,gomail_test ./...

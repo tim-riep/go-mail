@@ -53,7 +53,7 @@ var errUserSwitch = errors.New("cannot run one thread under another user")
 // not the goroutine of the test).
 //
 // Why no other test, server or program is affected (each point checked
-// against go1.26.10 and Linux):
+// against go1.26.10 and Linux, and again against go1.27.5 in task 53):
 //
 //   - On Linux the credentials belong to each thread (task); a raw
 //     setresuid changes those of the calling thread only. That is why

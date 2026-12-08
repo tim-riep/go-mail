@@ -2,7 +2,7 @@
 
 Diese Vorgaben gelten wörtlich für jedes Arbeitspaket (Abschnitt 5 des Orchestrierungsauftrags):
 
-* Go 1.26, nur Standardbibliothek plus `golang.org/x/crypto`, `golang.org/x/mod`, `golang.org/x/text` in fest vorgegebenen Versionen
+* Go 1.27 (seit Auftrag 53; vorher 1.26), nur Standardbibliothek plus `golang.org/x/crypto`, `golang.org/x/mod`, `golang.org/x/text` in fest vorgegebenen Versionen
 * keine eigenen kryptografischen Primitive, Zufall nur aus `crypto/rand`
 * kein `panic` bei fremden Eingaben, Längen vor jeder Speicherreservierung prüfen, fail closed, Fehler über `errors.Is`
 * kein Klartext von Mails, Headern, Betreffs oder Suchbegriffen auf der Platte, in Logs oder in Fehlermeldungen
@@ -14,7 +14,7 @@ Diese Vorgaben gelten wörtlich für jedes Arbeitspaket (Abschnitt 5 des Orchest
 
 ## Arbeitsweise
 
-* Werkzeugkette: `export GOTOOLCHAIN=go1.26.10` vor jedem `go`-Befehl (installiert ist 1.24). `x/sys` darf nicht direkt importiert werden (nur indirekt über `x/crypto`); Systemaufrufe über `syscall`.
+* Werkzeugkette: `export GOTOOLCHAIN=go1.27.5` vor jedem `go`-Befehl (installiert ist 1.24; `go.mod` verlangt `go 1.27.0` mit `toolchain go1.27.5`). `x/sys` darf nicht direkt importiert werden (nur indirekt über `x/crypto`); Systemaufrufe über `syscall`.
 * Du arbeitest in einem eigenen Git-Worktree auf einem eigenen Branch. Du änderst nur die Dateien, die dein Auftrag unter „darf ändern“ nennt. Alles andere ist schreibgeschützt; fehlt dir etwas dort, schreibst du es in den Bericht.
 * Vor dem Commit: `gofmt -l .` leer, `go vet ./...`, `go test -race ./...`, `GOARCH=386 go test ./...` fehlerfrei auf dem ganzen Modul, nicht nur auf deinem Paket.
 * Commits auf deinem Branch, Nachricht auf Englisch im Stil des Repositorys (`store: ...`), Verweis auf die Auftragsdatei (`Task: docs/tasks/<nr>-<name>.md`). Keine Modellnamen in Commits, Code oder Dokumenten. Nichts pushen.

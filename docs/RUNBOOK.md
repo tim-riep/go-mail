@@ -24,7 +24,7 @@ Im PoC arbeiten Client und Server auf demselben Datenverzeichnis; für die Abnah
 
 ### 0.2 Programme bauen
 
-Go 1.26 (getestet mit 1.26.10); ist lokal eine ältere Version installiert, lädt `export GOTOOLCHAIN=go1.26.10` die richtige.
+Go 1.27 (getestet mit 1.27.5; `go.mod` verlangt mindestens 1.27.0 und nennt `toolchain go1.27.5`); ist lokal eine ältere Version installiert, lädt `export GOTOOLCHAIN=go1.27.5` die richtige.
 
 ```
 go build -o <bin>/ ./cmd/...

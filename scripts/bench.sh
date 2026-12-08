@@ -100,7 +100,7 @@
 # taken from the directory bench.sh is called from, not from the root of
 # the repository; a CDPATH of the environment does not count.
 #
-# Environment: GOTOOLCHAIN (default go1.26.10), GOMAIL_BENCH_MIN_FREE
+# Environment: GOTOOLCHAIN (default go1.27.5), GOMAIL_BENCH_MIN_FREE
 # (MinFree in percent, default 1; for a file system with less free space
 # than that), GOMAIL_BENCH_SYNC_MAILS
 # (default 10000), GOMAIL_BENCH_MEM_MAILS (default 1000),
@@ -117,7 +117,7 @@ set -euo pipefail
 # repository below go elsewhere and print the directory on stdout.
 unset CDPATH
 
-export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.26.10}"
+export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.27.5}"
 
 # abspath NAME PATH sets the variable NAME to PATH made absolute
 # against the directory bench.sh was called from; the script changes to
@@ -807,7 +807,7 @@ render() {
 	# every message names, does not count them.
 	/^group-benchtime: / { bt = $2; nbt++; next }
 	{ ln = NR - nbt }
-	# go test (go1.26) reports a failed benchmark, also a sub-benchmark,
+	# go test (go1.26, go1.27) reports a failed benchmark, also a sub-benchmark,
 	# with "--- FAIL: name" at the start of the line (the log lines below
 	# it are indented by 4 blanks), a skipped one with "--- SKIP: name"
 	# only with -v, which bench.sh does not pass: without it a skip leaves
