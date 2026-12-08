@@ -22,7 +22,8 @@ func (m *memConn) Write(p []byte) (int, error) {
 	}
 	return m.out.Write(p)
 }
-func (m *memConn) SetReadDeadline(time.Time) error { return nil }
+func (m *memConn) SetReadDeadline(time.Time) error  { return nil }
+func (m *memConn) SetWriteDeadline(time.Time) error { return nil }
 
 func runSession(input []byte, b Backend) *memConn {
 	c := &memConn{in: bytes.NewReader(input)}

@@ -20,7 +20,14 @@ type conn interface {
 	io.Reader
 	io.Writer
 	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
 }
+
+// closeTimeout bounds the write of the last reply before the connection
+// is closed (421 at a timeout or limit, 221) and of the answer to a
+// refused connection: the connection is given up anyway, so a client
+// that does not read it holds its slot only briefly.
+const closeTimeout = 5 * time.Second
 
 var (
 	errLineTooLong = errors.New("line too long")
@@ -46,6 +53,13 @@ type session struct {
 
 	// Counters for the log.
 	accepted int
+
+	// The part of a line read before a read error (the end of a rate
+	// window in DATA), continued by the next readLine. partLen counts
+	// the octets of the line so far, at most MaxLineLen+1 (too long: part
+	// is nil).
+	part    []byte
+	partLen int
 }
 
 func newSessionID() string {
@@ -63,8 +77,26 @@ func newSession(cfg Config, b Backend, l *limiter, c conn, ip string) *session {
 	}
 }
 
+// reply writes one reply line. The client has CommandTimeout to take it
+// (5.1: 5 minutes per command): a client that does not read its replies
+// is cut off like one that does not send.
 func (s *session) reply(code int, text string) error {
-	if _, err := fmt.Fprintf(s.w, "%d %s\r\n", code, text); err != nil {
+	return s.write(s.cfg.CommandTimeout, "%d %s\r\n", code, text)
+}
+
+// lastReply writes the reply before the session ends, with the shorter
+// closeTimeout.
+func (s *session) lastReply(code int, text string) error {
+	return s.write(min(s.cfg.CommandTimeout, closeTimeout), "%d %s\r\n", code, text)
+}
+
+// write formats and flushes a reply under a write deadline of timeout
+// from now.
+func (s *session) write(timeout time.Duration, format string, args ...any) error {
+	if err := s.c.SetWriteDeadline(s.cfg.Now().Add(timeout)); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(s.w, format, args...); err != nil {
 		return err
 	}
 	return s.w.Flush()
@@ -75,18 +107,28 @@ func (s *session) log(event string, args ...any) {
 }
 
 // readLine reads one line up to and including LF. It returns the line
-// without CRLF. A line longer than MaxLineLen octets (including CRLF) is
-// consumed completely and reported as errLineTooLong; a line ending in a
-// bare LF, or containing a bare CR, as errBareLF.
+// without CRLF and the number of octets read by this call. A line longer
+// than MaxLineLen octets (including CRLF) is consumed completely and
+// reported as errLineTooLong; a line ending in a bare LF, or containing a
+// bare CR, as errBareLF.
+//
+// On a read error the octets of an unfinished line stay in the session
+// and the next call continues the line: a timeout at the end of a rate
+// window in DATA must neither lose them nor make the rest of the line a
+// line of its own (a lone "." would end DATA). The length limit and the
+// CRLF checks apply to the whole line.
 func (s *session) readLine() ([]byte, int, error) {
-	var line []byte
+	line, total := s.part, s.partLen
+	s.part, s.partLen = nil, 0
+	tooLong := total > MaxLineLen
 	n := 0
-	tooLong := false
 	for {
 		frag, err := s.r.ReadSlice('\n')
 		n += len(frag)
+		// Bounded, so that it cannot wrap however long the line.
+		total = min(total+len(frag), MaxLineLen+1)
 		if !tooLong {
-			if n > MaxLineLen {
+			if total > MaxLineLen {
 				tooLong = true
 				line = nil
 			} else {
@@ -97,6 +139,7 @@ func (s *session) readLine() ([]byte, int, error) {
 			continue
 		}
 		if err != nil {
+			s.part, s.partLen = line, total
 			return nil, n, err
 		}
 		break
@@ -150,7 +193,7 @@ func (s *session) run() {
 			continue
 		case err != nil:
 			if isTimeout(err) {
-				s.reply(421, "4.4.2 Timeout")
+				s.lastReply(421, "4.4.2 Timeout")
 				s.log("smtp session end", "status", 421, "reason", "timeout")
 			} else {
 				s.log("smtp session end", "status", 0, "accepted", s.accepted)
@@ -202,11 +245,7 @@ func (s *session) command(line string) error {
 		if v == "HELO" {
 			return s.reply(250, s.cfg.Hostname)
 		}
-		_, err := fmt.Fprintf(s.w, "250-%s\r\n250-SIZE %d\r\n250-8BITMIME\r\n250 ENHANCEDSTATUSCODES\r\n", s.cfg.Hostname, s.cfg.MaxSize)
-		if err != nil {
-			return err
-		}
-		return s.w.Flush()
+		return s.write(s.cfg.CommandTimeout, "250-%s\r\n250-SIZE %d\r\n250-8BITMIME\r\n250 ENHANCEDSTATUSCODES\r\n", s.cfg.Hostname, s.cfg.MaxSize)
 	case "MAIL":
 		return s.mail(arg)
 	case "RCPT":
@@ -225,7 +264,7 @@ func (s *session) command(line string) error {
 	case "NOOP":
 		return s.reply(250, "2.0.0 OK")
 	case "QUIT":
-		s.reply(221, "2.0.0 Bye")
+		s.lastReply(221, "2.0.0 Bye")
 		return errQuit
 	case "VRFY", "EXPN", "HELP", "TURN", "ETRN", "STARTTLS", "AUTH", "BDAT":
 		return s.reply(502, "5.5.1 Command not implemented")
@@ -360,8 +399,26 @@ func (s *session) data() error {
 		return s.reply(451, "4.3.0 Temporary failure")
 	}
 	defer s.reset()
+	// open: d is neither aborted nor handed to Commit. abort discards it
+	// once; a panic before Commit (in the backend or here) discards it
+	// too before run contains the panic. A panic inside Commit leaves d
+	// alone: its state is unknown, and the spool transaction is what
+	// Recover needs to roll it back at the next start (5.2).
+	open := true
+	abort := func() {
+		if open {
+			open = false
+			d.Abort()
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			abort()
+			panic(r)
+		}
+	}()
 	if err := s.reply(354, "Start mail input; end with <CRLF>.<CRLF>"); err != nil {
-		d.Abort()
+		abort()
 		return err
 	}
 	start := s.cfg.Now()
@@ -372,7 +429,7 @@ func (s *session) data() error {
 	}
 	fail := func(code int, text string) {
 		if ok {
-			d.Abort()
+			abort()
 			ok = false
 			failure.code, failure.text = code, text
 		}
@@ -404,13 +461,13 @@ func (s *session) data() error {
 				windowStart, windowBytes = now, 0
 				continue
 			}
-			d.Abort()
+			abort()
 			if isTimeout(err) {
 				if !now.Before(deadline) {
-					s.reply(421, "4.4.2 Timeout")
+					s.lastReply(421, "4.4.2 Timeout")
 					return err
 				}
-				s.reply(421, "4.4.2 Data rate too low")
+				s.lastReply(421, "4.4.2 Data rate too low")
 				return errTooSlow
 			}
 			return err
@@ -418,15 +475,15 @@ func (s *session) data() error {
 		if now.Sub(windowStart) >= s.cfg.RateWindow {
 			// Average rate over the window (5.1).
 			if windowBytes < required {
-				d.Abort()
-				s.reply(421, "4.4.2 Data rate too low")
+				abort()
+				s.lastReply(421, "4.4.2 Data rate too low")
 				return errTooSlow
 			}
 			windowStart, windowBytes = now, 0
 		}
 		if !now.Before(deadline) {
-			d.Abort()
-			s.reply(421, "4.4.2 Timeout")
+			abort()
+			s.lastReply(421, "4.4.2 Timeout")
 			return errTooSlow
 		}
 		switch {
@@ -465,6 +522,7 @@ func (s *session) data() error {
 		s.log("smtp message rejected", "status", failure.code, "size", size)
 		return s.reply(failure.code, failure.text)
 	}
+	open = false
 	if err := d.Commit(); err != nil {
 		if errors.Is(err, ErrDiskFull) {
 			s.log("smtp message rejected", "status", 452, "size", size)

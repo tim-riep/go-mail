@@ -590,7 +590,9 @@ func TestConnectionLimits(t *testing.T) {
 
 func TestHourlyLimit(t *testing.T) {
 	b := newFake("info@x.example")
-	now := time.Unix(1_800_000_000, 0)
+	// The clock starts at the real time: the session derives the read
+	// and write deadlines of the connection from it.
+	now := time.Now()
 	var mu sync.Mutex
 	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 	s := NewServer(Config{MaxMailsPerIP: 2, Now: clock, CommandTimeout: time.Hour, DataTimeout: time.Hour, RateWindow: time.Hour, MinRate: 1}, b)

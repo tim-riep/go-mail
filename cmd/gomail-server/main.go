@@ -575,9 +575,15 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 	ran := make(chan struct{})
 	go func() { side.Run(logCtx); close(ran) }()
 	// The signer refers to key: the log side stops before the deferred
-	// Wipe of key runs.
+	// Wipe of key runs, and before the deferred in.Close releases the
+	// server lock. Shutdown lets running handlers (a POST /cosign waits
+	// up to loghttp.SlotWait for a slot) finish for that long; Close then
+	// ends whatever is left.
 	defer func() {
 		stopLog()
+		sctx, cancel := context.WithTimeout(context.Background(), loghttp.SlotWait)
+		hs.Shutdown(sctx)
+		cancel()
 		hs.Close()
 		<-ran
 	}()
@@ -586,6 +592,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
+	// Every way out closes the SMTP server first: its sessions end and
+	// abort their deliveries before the deferred calls stop the log side
+	// and in.Close releases the server lock (9.1).
 	select {
 	case <-ctx.Done():
 		srv.Close()
@@ -593,6 +602,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer, onReady ready) 
 		logger.Info("smtp stopped")
 		return 0
 	case err := <-done:
+		// Serve ends only after Close or when the listener is gone.
+		srv.Close()
 		return fail(stderr, err)
 	case err := <-served:
 		srv.Close()
