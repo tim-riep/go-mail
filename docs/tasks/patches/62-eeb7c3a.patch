@@ -1,0 +1,3788 @@
+From eeb7c3a9bf6fb1298347c36a0a1e6355208f3622 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 06:21:38 +0000
+Subject: [PATCH] =?UTF-8?q?translog,=20witness,=20loghttp:=20hybride=20Zeu?=
+ =?UTF-8?q?gen=20und=20K=C3=B6pfe=20(P6)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Gegensignaturen: ein hybrider Zeuge signiert mit Algorithmusbyte 0xff
+und der Kennung "gomail/v1/note/ed25519-mldsa65" (NewHybridWitnessSigner,
+NewHybridWitnessVerifier). NewWitnessEntryVerifier baut für einen
+hybriden Eintrag nur den hybriden Prüfer; ErrHybridWitness entfällt.
+Eine Ed25519-Gegensignatur eines hybriden Zeugen zählt nie (anderer
+Schlüsselhash, kein Ed25519-Prüfer). witnessKey gibt den vollen
+Schlüssel (keys.SignerKey).
+
+Zeugenmenge: checkWitnessSet verlangt die Form des Pins für jeden
+Zeugen (ErrWitness mit keys.ErrForm), lehnt jeden geteilten Teil ab
+(Ed25519 oder ML-DSA unter zwei Namen); das Quorum zählt je Teil
+(quorum) in CheckHead und PublishHead. Operator.Hybrid neu.
+
+Köpfe: MaxHeadNote bleibt 16 KiB, neu MaxHeadNoteHybrid 96 KiB,
+MaxHeadNoteFor und OpenHeadForm. Die Grenze folgt überall aus der vorher
+bekannten Form: dem Pin (Verifier, Operator-Log einschließlich
+heads/, Reparatur und Kandidat), dem eigenen Schlüssel des Zeugen
+(GET /head, gespeicherter Kopf), Config.Hybrid in loghttp (POST
+/cosign; New lehnt eine von Operator.Hybrid abweichende Angabe mit
+ErrConfig ab, Restpunkt P0/P6) und cfg.Pin im Client (state.json).
+
+Zeugenschlüssel: KeygenHybrid schreibt die private Zeile (0xff,
+Kennung, Ed25519-Seed, ML-DSA-Seed; 95 Byte), Keygen bleibt Ed25519.
+loadKeyForm erkennt die hybride Zeile, ParseHybridVerifierKey liest die
+öffentliche (2.015 Byte): Kennung genau verglichen, kanonisches Base64
+(strikt und neu kodiert verglichen), Hash als acht kleine Hexziffern
+und nachgerechnet, bei der privaten Zeile über den öffentlichen
+Schlüssel. Ed25519-Zeilen unverändert über note.
+
+gomail-witness: alle --log-key in einer Form, gleich der Form des
+eigenen Schlüssels, sonst Fehler beim Start (ErrKey mit keys.ErrForm).
+Keine neuen Befehle oder Optionen.
+
+Sperren bis zu den Folgepaketen: der Client lehnt einen hybriden Pin
+in jedem Einstieg ab (checkReader, errHybridPin, bis P7b), die
+Zeremonie in OpenLog und Publish (errHybridPin, bis P7); beide wickeln
+keys.ErrForm ein. translog.Open übernimmt Options.Witnesses als Kopie.
+
+doc.go, witness- und loghttp-Doku nachgezogen; OpenHead, splitNote,
+moveHeadAside und loadKey bleiben nur für bestehende Tests. Der größte
+gültige hybride Kopf hat 77.918 Byte (Schranke des Entwurfs 77.928).
+
+Testdaten: translog/testdata/hybrid-head.note (Kopf aus
+TestHybridHeadVector, Restpunkt P6) und hybrid-head-cosigned.note mit
+drei hybriden Gegensignaturen. Szenarien aus Zeile P6, je mit Fehlerwert; Tests von
+P3b an den Wegfall von ErrHybridWitness angepasst.
+
+Task: docs/tasks/62-p6-zeugen.md
+---
+ internal/ceremony/hybrid62_test.go            |  53 ++
+ internal/ceremony/publish.go                  |  19 +-
+ internal/client/client.go                     |  18 +-
+ internal/client/hybrid60_test.go              |  18 +-
+ internal/client/hybrid62_test.go              | 136 ++++
+ internal/client/log.go                        |  18 +-
+ internal/loghttp/harness_test.go              |  20 +-
+ internal/loghttp/hybrid62_test.go             | 320 ++++++++
+ internal/loghttp/loghttp.go                   |  34 +-
+ internal/translog/doc.go                      |  48 +-
+ internal/translog/files.go                    |  15 +-
+ internal/translog/head.go                     | 134 +++-
+ internal/translog/hybrid60_test.go            |  36 +-
+ internal/translog/hybrid62_test.go            | 748 ++++++++++++++++++
+ internal/translog/impl.go                     |  25 +-
+ internal/translog/log.go                      |  24 +-
+ internal/translog/operator.go                 |  39 +-
+ .../testdata/hybrid-head-cosigned.note        |   9 +
+ internal/translog/testdata/hybrid-head.note   |   6 +
+ internal/translog/verifier.go                 | 170 ++--
+ internal/witness/client.go                    |   2 +-
+ internal/witness/hybrid60_test.go             |  12 +-
+ internal/witness/hybrid62_test.go             | 529 +++++++++++++
+ internal/witness/key.go                       | 303 ++++++-
+ internal/witness/witness.go                   | 101 ++-
+ internal/witness/witnesses.go                 |  10 +-
+ 26 files changed, 2652 insertions(+), 195 deletions(-)
+ create mode 100644 internal/ceremony/hybrid62_test.go
+ create mode 100644 internal/client/hybrid62_test.go
+ create mode 100644 internal/loghttp/hybrid62_test.go
+ create mode 100644 internal/translog/hybrid62_test.go
+ create mode 100644 internal/translog/testdata/hybrid-head-cosigned.note
+ create mode 100644 internal/translog/testdata/hybrid-head.note
+ create mode 100644 internal/witness/hybrid62_test.go
+
+diff --git a/internal/ceremony/hybrid62_test.go b/internal/ceremony/hybrid62_test.go
+new file mode 100644
+index 0000000..c2f10fe
+--- /dev/null
++++ b/internal/ceremony/hybrid62_test.go
+@@ -0,0 +1,53 @@
++package ceremony
++
++import (
++	"errors"
++	"path/filepath"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++	"github.com/tim-riep/go-mail/internal/witness"
++)
++
++// Task 62 (P6), decision of the orchestration: since P6 translog opens
++// the log of a hybrid pin, but publish checks the form of what it logs
++// only from P7 on. Until then OpenLog and Publish refuse a hybrid pin
++// (errHybridPin, keys.ErrForm) before they look at anything.
++func TestHybridPinLocked(t *testing.T) {
++	ids := []translog.Identity{{Gen: 1, Pub: ed60(t), PubMLDSA: ml60(t, "id1")}}
++	ws := []witness.Key{{Name: "w1", Pub: ed60(t), PubMLDSA: ml60(t, "w1")}}
++	_, b, err := newPin(&pinData{Identities: ids, Origin: "gomail.example/log", Witnesses: ws, MinWitnesses: 1})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pin, err := store.DecodePlatformPin(b)
++	if err != nil || !pin.IsHybrid() {
++		t.Fatalf("hybrid pin: %v", err)
++	}
++	st, err := store.Init(filepath.Join(t.TempDir(), "data"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := OpenLog(st, pin); !errors.Is(err, errHybridPin) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("OpenLog under a hybrid pin: %v", err)
++	}
++	if err := Publish(PublishOptions{From: t.TempDir(), Data: st, Pin: pin}); !errors.Is(err, errHybridPin) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("Publish under a hybrid pin: %v", err)
++	}
++	// An Ed25519 pin passes the lock: OpenLog of the empty data
++	// directory opens the log (no head yet).
++	_, eb, err := newPin(&pinData{Identities: []translog.Identity{{Gen: 1, Pub: ids[0].Pub}}, Origin: "gomail.example/log",
++		Witnesses: []witness.Key{{Name: "w1", Pub: ws[0].Pub}}, MinWitnesses: 1})
++	if err != nil {
++		t.Fatal(err)
++	}
++	ep, err := store.DecodePlatformPin(eb)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := OpenLog(st, ep); errors.Is(err, errHybridPin) {
++		t.Fatalf("OpenLog under an Ed25519 pin: %v", err)
++	}
++}
+diff --git a/internal/ceremony/publish.go b/internal/ceremony/publish.go
+index 69fdde6..fa51080 100644
+--- a/internal/ceremony/publish.go
++++ b/internal/ceremony/publish.go
+@@ -703,8 +703,13 @@ func (c *succChain) need(g uint32, by string) error {
+ // and the quorum of the pin as Known, Witnesses and MinWitnesses; D80):
+ // the tiles must match tree.rec, and the newest published head, if
+ // any, must open with a valid log signature (Head). Publish uses it when
+-// PublishOptions.Log is nil.
++// PublishOptions.Log is nil. A hybrid pin is refused until P7
++// (errHybridPin).
+ func OpenLog(st *store.Store, pin *store.PlatformPin) (translog.Log, error) {
++	// Until P7: the ceremony opens no log of a hybrid pin (errHybridPin).
++	if pin != nil && pin.IsHybrid() {
++		return nil, errHybridPin
++	}
+ 	ids, err := PinIdentities(pin)
+ 	if err != nil {
+ 		return nil, err
+@@ -727,6 +732,12 @@ func OpenLog(st *store.Store, pin *store.PlatformPin) (translog.Log, error) {
+ 	return l, nil
+ }
+ 
++// errHybridPin refuses a hybrid pin (version 1.5) in OpenLog and
++// Publish until P7. Since P6 translog opens the log of a hybrid pin with
++// hybrid witness verifiers, but publish checks the form of what it
++// logs only from P7 on (PQ-ENTWURF section 4). It wraps keys.ErrForm.
++var errHybridPin = fmt.Errorf("ceremony: a hybrid pin (version 1.5) is not accepted by publish before P7: %w", keys.ErrForm)
++
+ // errPlatformLink reports platform/ of the data directory as a symbolic
+ // link (review of task 25 A, L1).
+ var errPlatformLink = errors.New("ceremony: platform/ of the data directory is a symbolic link")
+@@ -862,6 +873,12 @@ func runPublish(opts PublishOptions) error {
+ 	if opts.From == "" || opts.Data == nil || opts.Pin == nil {
+ 		return fmt.Errorf("%w: From, Data and Pin are required", ErrOptions)
+ 	}
++	// Until P7: publish refuses a hybrid pin before it looks at anything
++	// (errHybridPin), whether it opens the log itself or gets one in
++	// PublishOptions.Log.
++	if opts.Pin.IsHybrid() {
++		return errHybridPin
++	}
+ 	ids, err := PinIdentities(opts.Pin)
+ 	if err != nil {
+ 		return err
+diff --git a/internal/client/client.go b/internal/client/client.go
+index 0d41483..27be94f 100644
+--- a/internal/client/client.go
++++ b/internal/client/client.go
+@@ -354,12 +354,28 @@ func resolveExisting(p string) (string, error) {
+ 	return resolved, nil
+ }
+ 
++// errHybridPin refuses a hybrid pin (version 1.5) in every entry point
++// of the client until P7b. Since P6 the log of a hybrid pin opens with
++// hybrid witness verifiers (openLog), but the ways of mailboxes and
++// generations check the form only from P7b on (PQ-ENTWURF section 4);
++// until then the client must not work under a hybrid pin at all. It
++// wraps keys.ErrForm.
++var errHybridPin = fmt.Errorf("client: a hybrid pin (version 1.5) is not accepted before P7b: %w", keys.ErrForm)
++
+ // checkReader checks everything but the client directory, which a
+-// client opened with RecoverRead does not use.
++// client opened with RecoverRead does not use. It is the one place where
++// every entry point (Open, Keygen, Restore, DeviceLost, RecoverRead)
++// accepts the pin, so the lock of hybrid pins until P7b lies here
++// (errHybridPin).
+ func (cfg *Config) checkReader() error {
+ 	if cfg.Store == nil || cfg.Pin == nil {
+ 		return fmt.Errorf("client: incomplete configuration")
+ 	}
++	// Until P7b (the ways of mailboxes and generations check the form of
++	// the pin only from there on).
++	if cfg.Pin.IsHybrid() {
++		return errHybridPin
++	}
+ 	if cfg.Pin.Dev && !cfg.AllowDevIdentity {
+ 		return ErrDevIdentity
+ 	}
+diff --git a/internal/client/hybrid60_test.go b/internal/client/hybrid60_test.go
+index 5b81426..51e1ec3 100644
+--- a/internal/client/hybrid60_test.go
++++ b/internal/client/hybrid60_test.go
+@@ -13,9 +13,9 @@ import (
+ 	"github.com/tim-riep/go-mail/internal/translog"
+ )
+ 
+-// Task 60 (P3b): until hybrid cosignatures can be verified (P6) the
+-// client refuses a pin with hybrid witnesses (translog.ErrHybridWitness,
+-// from the constructor of witness verifiers), and its identityKey never
++// Task 60 (P3b), adapted by P6: the client builds hybrid witness
++// verifiers from a hybrid pin (the constructor of witness verifiers; P3b
++// refused them with an error of its own until P6), and its identityKey never
+ // gives the Ed25519 part of a hybrid identity.
+ 
+ func mlPub60(t testing.TB, label string) *mldsa.PublicKey {
+@@ -49,13 +49,17 @@ func hybridPin60(t testing.TB) *store.PlatformPin {
+ 	return d
+ }
+ 
+-func TestHybridPinRefused(t *testing.T) {
++func TestHybridPinVerifier(t *testing.T) {
+ 	cfg := &Config{Pin: hybridPin60(t)}
+-	if _, err := cfg.verifier(); !errors.Is(err, translog.ErrHybridWitness) {
++	// Since P6 the witnesses of a hybrid pin get hybrid verifiers only:
++	// the verifier of the pin's witness is not that of its Ed25519 part.
++	hv, err := cfg.verifier()
++	if err != nil || len(hv.Witnesses) != 1 || hv.Identity.PubMLDSA == nil {
+ 		t.Fatalf("pin with hybrid witnesses: %v", err)
+ 	}
+-	if _, err := openLog(cfg, &state{}, true); !errors.Is(err, translog.ErrHybridWitness) {
+-		t.Fatalf("openLog with a hybrid pin: %v", err)
++	edv, err := translog.NewWitnessVerifier("w1", edPub60(2))
++	if err != nil || hv.Witnesses[0].KeyHash() == edv.KeyHash() {
++		t.Fatalf("hybrid witness of the pin verified in Ed25519 form: %v", err)
+ 	}
+ 	c := &Client{cfg: *cfg}
+ 	if _, err := c.identityKey(1); !errors.Is(err, ErrPlatform) || !errors.Is(err, keys.ErrForm) {
+diff --git a/internal/client/hybrid62_test.go b/internal/client/hybrid62_test.go
+new file mode 100644
+index 0000000..6c42890
+--- /dev/null
++++ b/internal/client/hybrid62_test.go
+@@ -0,0 +1,136 @@
++package client
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++)
++
++// Task 62 (P6): the reference head of state.json is read with the limit
++// of the form of the pin (Entwurf 2.14), never with one taken from the
++// note.
++func TestHeadFromNoteLimit(t *testing.T) {
++	h := &translog.Head{Origin: "gomail-test", Size: 3, Hash: sha256.Sum256([]byte("62")), Time: 1_800_000_000_000}
++	text, err := h.Text()
++	if err != nil {
++		t.Fatal(err)
++	}
++	// A note of n bytes: the text, the blank line and one long line.
++	note := func(n int) []byte {
++		msg := append(bytes.Clone(text), "\n— x "...)
++		msg = append(msg, bytes.Repeat([]byte("A"), n-len(msg)-1)...)
++		return append(msg, '\n')
++	}
++	for _, c := range []struct {
++		size   int
++		hybrid bool
++		ok     bool
++	}{
++		{translog.MaxHeadNote, false, true},
++		{translog.MaxHeadNote + 1, false, false},
++		{translog.MaxHeadNote + 1, true, true},
++		{translog.MaxHeadNoteHybrid, true, true},
++		{translog.MaxHeadNoteHybrid + 1, true, false},
++	} {
++		msg := note(c.size)
++		if len(msg) != c.size {
++			t.Fatalf("note of %d bytes, want %d", len(msg), c.size)
++		}
++		got, err := headFromNote(msg, c.hybrid)
++		if c.ok && (err != nil || got.Size != 3 || got.Hash != h.Hash) {
++			t.Errorf("%d bytes, hybrid %v: %v", c.size, c.hybrid, err)
++		}
++		if !c.ok && !errors.Is(err, ErrLog) {
++			t.Errorf("%d bytes, hybrid %v: %v", c.size, c.hybrid, err)
++		}
++	}
++}
++
++// TestOpenLogHeadLimit: openLog reads the reference head of state.json
++// with the limit of the form of cfg.Pin. A head of 20 KiB is read under
++// a hybrid pin (whatever the empty data directory then says), and is a
++// damaged reference head under an Ed25519 pin. openLog lies below the
++// lock of hybrid pins until P7b (checkReader, TestHybridPinLocked), so
++// the limit is tested here, on the level below the entry points.
++func TestOpenLogHeadLimit(t *testing.T) {
++	h := &translog.Head{Origin: "gomail-test", Size: 3, Hash: sha256.Sum256([]byte("62")), Time: 1_800_000_000_000}
++	text, err := h.Text()
++	if err != nil {
++		t.Fatal(err)
++	}
++	msg := append(bytes.Clone(text), "\n— x "...)
++	msg = append(msg, bytes.Repeat([]byte("A"), 20<<10-len(msg)-1)...)
++	msg = append(msg, '\n')
++	st, err := store.Init(filepath.Join(t.TempDir(), "data"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	ed := &store.PlatformPin{Gen: 1, Pub: edPub60(1), Origin: "gomail-test", MinWitnesses: 1,
++		Witnesses:  []store.Witness{{Name: "w1", Pub: edPub60(2)}},
++		Identities: []store.PlatformIdentity{{Gen: 1, Pub: edPub60(1)}}}
++	for _, c := range []struct {
++		pin    *store.PlatformPin
++		hybrid bool
++	}{{hybridPin60(t), true}, {ed, false}} {
++		cfg := &Config{Pin: c.pin, Store: st, Dir: t.TempDir()}
++		lc, err := openLog(cfg, &state{Log: &logMemory{Head: string(msg)}}, false)
++		lc.close()
++		t.Logf("hybrid pin %v: %v", c.hybrid, err)
++		damaged := err != nil && errors.Is(err, ErrLog) && strings.Contains(err.Error(), "damaged reference head")
++		if damaged == c.hybrid {
++			t.Errorf("hybrid pin %v, head of %d bytes: %v", c.hybrid, len(msg), err)
++		}
++	}
++}
++
++// TestHybridPinLocked: until P7b every entry point of the client refuses
++// a hybrid pin (errHybridPin, keys.ErrForm) before it touches the client
++// directory; an Ed25519 pin passes the check as before.
++func TestHybridPinLocked(t *testing.T) {
++	st, err := store.Init(filepath.Join(t.TempDir(), "data"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	locked := func(name string, err error) {
++		t.Helper()
++		if !errors.Is(err, errHybridPin) || !errors.Is(err, keys.ErrForm) {
++			t.Errorf("%s under a hybrid pin: %v", name, err)
++		}
++	}
++	dir := filepath.Join(t.TempDir(), "client")
++	cfg := Config{Dir: dir, Store: st, Pin: hybridPin60(t)}
++	c := cfg
++	locked("checkReader", c.checkReader())
++	c = cfg
++	locked("check", c.check())
++	_, err = Open(cfg, []byte("passphrase"))
++	locked("Open", err)
++	_, err = KeygenWithOptions(cfg, []byte("passphrase"), nil, KeygenOptions{})
++	locked("Keygen", err)
++	_, err = Register(cfg, store.ID{})
++	locked("Register", err)
++	_, err = Restore(cfg, RestoreOptions{}, []byte("passphrase"))
++	locked("Restore", err)
++	_, err = DeviceLost(cfg, []byte("passphrase"), nil)
++	locked("DeviceLost", err)
++	_, err = RecoverRead(cfg, store.ID{}, nil)
++	locked("RecoverRead", err)
++	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("client directory touched under a hybrid pin: %v", err)
++	}
++	ed := &store.PlatformPin{Gen: 1, Pub: edPub60(1), Origin: "gomail-test", MinWitnesses: 1,
++		Witnesses:  []store.Witness{{Name: "w1", Pub: edPub60(2)}},
++		Identities: []store.PlatformIdentity{{Gen: 1, Pub: edPub60(1)}}}
++	c = Config{Store: st, Pin: ed}
++	if err := c.checkReader(); err != nil {
++		t.Fatalf("Ed25519 pin: %v", err)
++	}
++}
+diff --git a/internal/client/log.go b/internal/client/log.go
+index 3fa10f8..573d1a9 100644
+--- a/internal/client/log.go
++++ b/internal/client/log.go
+@@ -108,10 +108,10 @@ var logHook func(translog.Log) translog.Log
+ // checks the revocation list against the current identity
+ // (translog.CheckRevoked) when the log is opened. The clock is cfg.Now.
+ // Witnesses are built from their complete entries
+-// (translog.NewWitnessEntryVerifier): until hybrid cosignatures can be
+-// verified (P6) a pin with hybrid witnesses is refused with
+-// translog.ErrHybridWitness. The current identity carries field 9, the
+-// identity list the ML-DSA keys of a hybrid pin (AnchorFromPin).
++// (translog.NewWitnessEntryVerifier): a hybrid witness of a hybrid pin
++// gets only a hybrid verifier, so its Ed25519 cosignature never counts.
++// The current identity carries field 9, the identity list the ML-DSA
++// keys of a hybrid pin (AnchorFromPin).
+ func (cfg *Config) verifier() (*translog.Verifier, error) {
+ 	pin := cfg.Pin
+ 	ws := make([]note.Verifier, 0, len(pin.Witnesses))
+@@ -131,10 +131,12 @@ func (cfg *Config) verifier() (*translog.Verifier, error) {
+ // note was verified when it was accepted (Verifier.CheckHead); state.json
+ // lies in the trust zone of the client directory (D57, translog doc.go
+ // "Audit"), so only its text is parsed here, strictly
+-// (translog.ParseHeadText). The Verifier checks its size again.
+-func headFromNote(msg []byte) (*translog.Head, error) {
++// (translog.ParseHeadText). The Verifier checks its size again. The
++// limit is that of the form of the pin (hybrid: translog.MaxHeadNoteHybrid,
++// otherwise translog.MaxHeadNote), never taken from the note itself.
++func headFromNote(msg []byte, hybrid bool) (*translog.Head, error) {
+ 	i := bytes.Index(msg, []byte("\n\n"))
+-	if i < 0 || len(msg) > translog.MaxHeadNote {
++	if i < 0 || len(msg) > translog.MaxHeadNoteFor(hybrid) {
+ 		return nil, fmt.Errorf("%w: damaged reference head in the state file", ErrLog)
+ 	}
+ 	h, err := translog.ParseHeadText(msg[:i+1])
+@@ -158,7 +160,7 @@ func openLog(cfg *Config, st *state, mem bool) (*logConn, error) {
+ 	lc := &logConn{cfg: cfg, st: st, mem: mem, v: v, records: map[int64]pendingMemo{}}
+ 	if st.Log != nil {
+ 		if st.Log.Head != "" {
+-			if v.Last, err = headFromNote([]byte(st.Log.Head)); err != nil {
++			if v.Last, err = headFromNote([]byte(st.Log.Head), cfg.Pin.IsHybrid()); err != nil {
+ 				return nil, err
+ 			}
+ 		}
+diff --git a/internal/loghttp/harness_test.go b/internal/loghttp/harness_test.go
+index 8036f84..0216abe 100644
+--- a/internal/loghttp/harness_test.go
++++ b/internal/loghttp/harness_test.go
+@@ -73,6 +73,8 @@ type wit struct {
+ 	verifier note.Verifier
+ 	pub      ed25519.PublicKey
+ 	state    string
++	// hpriv is the key of a hybrid witness (task 62).
++	hpriv *keys.HybridPrivateKey
+ }
+ 
+ // env is a data directory with a platform, the operator log of the
+@@ -97,6 +99,10 @@ type env struct {
+ 	logs     *logBuf
+ 	vf       int64
+ 	mbx      store.ID
++	// hid and hadmin are set for a log with a hybrid pin (task 62):
++	// identity, ingest and admin then hold their Ed25519 parts.
++	hid    *keys.HybridPrivateKey
++	hadmin *keys.HybridPrivateKey
+ }
+ 
+ func newEnv(t testing.TB, n, min int) *env {
+@@ -214,6 +220,10 @@ func (e *env) verifiers() []note.Verifier {
+ }
+ 
+ func (e *env) ids() []translog.Identity {
++	if e.hid != nil {
++		pub := e.hid.Public()
++		return []translog.Identity{{Gen: 1, Pub: pub.Ed25519, PubMLDSA: pub.MLDSA}}
++	}
+ 	return []translog.Identity{{Gen: 1, Pub: e.identity.Public().(ed25519.PublicKey)}}
+ }
+ 
+@@ -236,7 +246,7 @@ func (e *env) openOp() translog.Operator {
+ 
+ func (e *env) config() Config {
+ 	return Config{Log: e.op, Signer: e.signer, LogKey: e.logKey, Witnesses: e.verifiers(), Now: e.clk.Now,
+-		Logger: slog.New(slog.NewTextHandler(e.logs, nil))}
++		Logger: slog.New(slog.NewTextHandler(e.logs, nil)), Hybrid: e.hid != nil}
+ }
+ 
+ // start runs a new server process: a new operator log and a new log side
+@@ -282,7 +292,11 @@ func (e *env) grow(n int) {
+ 	for i := 0; i < n; i++ {
+ 		e.vf++
+ 		a := &store.AddressAssignment{Address: "info@example.org", MailboxID: e.mbx, ValidFrom: t0 + e.vf, AdminGen: 1}
+-		if err := a.Sign(e.admin); err != nil {
++		sign := func() error { return a.Sign(e.admin) }
++		if e.hadmin != nil {
++			sign = func() error { return a.SignHybrid(e.hadmin) }
++		}
++		if err := sign(); err != nil {
+ 			e.t.Fatal(err)
+ 		}
+ 		data, err := a.Encode()
+@@ -419,7 +433,7 @@ func (e *env) appendRaw(data []byte) {
+ 
+ // openHead opens a signed head with the log key and every witness.
+ func (e *env) openHead(msg []byte) (*translog.Head, error) {
+-	return translog.OpenHead(msg, note.VerifierList(append([]note.Verifier{e.logKey}, e.verifiers()...)...))
++	return translog.OpenHeadForm(msg, note.VerifierList(append([]note.Verifier{e.logKey}, e.verifiers()...)...), e.hid != nil)
+ }
+ 
+ // do sends a request to the handler directly.
+diff --git a/internal/loghttp/hybrid62_test.go b/internal/loghttp/hybrid62_test.go
+new file mode 100644
+index 0000000..910ea36
+--- /dev/null
++++ b/internal/loghttp/hybrid62_test.go
+@@ -0,0 +1,320 @@
++package loghttp
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"net/http"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"golang.org/x/mod/sumdb/note"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++	"github.com/tim-riep/go-mail/internal/witness"
++)
++
++// Task 62 (P6): the log side of a log with a hybrid pin. Hybrid
++// witnesses cosign over HTTP, the head with the quorum is published and
++// accepted by a client of the pin; the limit of a POST /cosign body
++// follows from Config.Hybrid, which must equal the form of the operator
++// log.
++
++// newHybridWit makes a hybrid witness key file (witness.KeygenHybrid
++// from fixed seeds), its hybrid verifier and its public key.
++func newHybridWit(t testing.TB, dir string, i int) (*wit, *keys.HybridPublicKey) {
++	t.Helper()
++	name := "witness-h" + string(rune('a'+i))
++	kf := filepath.Join(dir, name+".key")
++	a := sha256.Sum256([]byte("loghttp 62 ed25519 " + name))
++	b := sha256.Sum256([]byte("loghttp 62 mldsa65 " + name))
++	vkey, err := witness.KeygenHybrid(name, kf, bytes.NewReader(append(a[:], b[:]...)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	n, pub, err := witness.ParseHybridVerifierKey(vkey)
++	if err != nil || n != name {
++		t.Fatalf("verifier key: %v", err)
++	}
++	v, err := translog.NewHybridWitnessVerifier(name, pub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ml, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), b[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	priv := &keys.HybridPrivateKey{Ed25519: ed25519.NewKeyFromSeed(a[:]), MLDSA: ml}
++	if !priv.Public().Equal(pub) {
++		t.Fatal("seeds of the key file")
++	}
++	return &wit{name: name, keyFile: kf, verifier: v, pub: pub.Ed25519, hpriv: priv}, pub
++}
++
++// hybridSigner is the hybrid note signer of a hybrid witness.
++func hybridSigner(t testing.TB, w *wit) note.Signer {
++	t.Helper()
++	s, err := translog.NewHybridWitnessSigner(w.name, w.hpriv)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return s
++}
++
++// edPartSigner signs with the Ed25519 part of a hybrid witness key under
++// the witness's name (algorithm byte 1).
++func edPartSigner(t testing.TB, w *wit) note.Signer {
++	t.Helper()
++	vkey, err := note.NewEd25519VerifierKey(w.name, w.pub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hash := strings.SplitN(vkey, "+", 3)[1]
++	skey := "PRIVATE+KEY+" + w.name + "+" + hash + "+" + base64.StdEncoding.EncodeToString(append([]byte{1}, w.hpriv.Ed25519.Seed()...))
++	s, err := note.NewSigner(skey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return s
++}
++
++// newHybridEnv is newEnvSeed for a platform with hybrid identity,
++// ingest and admin keys and n hybrid witnesses in witnesses.rec.
++func newHybridEnv(t testing.TB, n, min int) *env {
++	t.Helper()
++	seed, err := keys.NewSeed(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dir := t.TempDir()
++	st, err := store.Init(filepath.Join(dir, "data"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := keys.DerivePlatform(seed)
++	e := &env{t: t, dir: dir, st: st, plat: p, min: min, clk: &clock{t: time.UnixMilli(t0)}, logs: &logBuf{}}
++	hid, err := p.HybridIdentityKey(1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hing, err := p.HybridIngestKey(1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if e.hadmin, err = p.HybridAdminKey(1); err != nil {
++		t.Fatal(err)
++	}
++	e.hid = hid
++	e.identity, e.ingest, e.admin = hid.Ed25519, hing.Ed25519, e.hadmin.Ed25519
++	if e.signer, err = translog.NewHybridLogSigner(hing); err != nil {
++		t.Fatal(err)
++	}
++	if e.logKey, err = translog.NewHybridLogVerifier(hing.Public()); err != nil {
++		t.Fatal(err)
++	}
++	if e.logVKey, err = witness.HybridVerifierKey(translog.LogSignerName, hing.Public()); err != nil {
++		t.Fatal(err)
++	}
++	list := witness.Witnesses{Min: min}
++	for i := 0; i < n; i++ {
++		w, pub := newHybridWit(t, dir, i)
++		w.state = filepath.Join(dir, "state-"+w.name)
++		e.ws = append(e.ws, w)
++		list.List = append(list.List, witness.Key{Name: w.name, Pub: pub.Ed25519, PubMLDSA: pub.MLDSA})
++	}
++	wr, err := list.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := st.WritePlatformFile("witnesses.rec", wr); err != nil {
++		t.Fatal(err)
++	}
++	e.op = e.openOp()
++	for _, c := range []struct {
++		name string
++		role keys.Role
++		key  *keys.HybridPrivateKey
++	}{{"admin-1.cert", keys.RoleAdmin, e.hadmin}, {"ingest-1.cert", keys.RoleIngest, hing}} {
++		cert, err := keys.NewHybridPlatformCert(hid, 1, c.role, 1, c.key.Public(), t0-24*3600*1000)
++		if err != nil {
++			t.Fatal(err)
++		}
++		data, err := cert.Encode()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := st.WritePlatformFile(c.name, data); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := e.op.Append(translog.KindPlatform, data); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if e.mbx, err = store.NewID(nil); err != nil {
++		t.Fatal(err)
++	}
++	e.start()
++	return e
++}
++
++// TestHybridEndToEnd: four hybrid witnesses poll a log with a hybrid pin
++// over HTTP; the head is published after the fourth hybrid cosignature,
++// carries five hybrid lines and is accepted by a client of the pin. The
++// last witness fetches a candidate above MaxHeadNote (GET /head) and
++// posts a body above it; the log grows and the next head is published
++// as well.
++func TestHybridEndToEnd(t *testing.T) {
++	e := newHybridEnv(t, 4, 4)
++	e.srv.Tick()
++	size, _ := e.tree()
++	c := e.srv.Candidate()
++	if c == nil || c.Size != size {
++		t.Fatal("no candidate")
++	}
++	for i := 0; i < 3; i++ {
++		if err := e.poll(i); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if e.headFile(size) != nil {
++		t.Fatal("published with three of four")
++	}
++	if n := len(e.srv.Candidate().Note); n <= translog.MaxHeadNote {
++		t.Fatalf("candidate of %d bytes", n)
++	}
++	if err := e.poll(3); err != nil {
++		t.Fatal(err)
++	}
++	pub := e.headFile(size)
++	h, err := e.openHead(pub)
++	if err != nil || len(h.Sigs) != 5 {
++		t.Fatalf("published head: %v", err)
++	}
++	if _, err := translog.OpenHead(pub, note.VerifierList(append([]note.Verifier{e.logKey}, e.verifiers()...)...)); !errors.Is(err, translog.ErrHead) {
++		t.Fatalf("head of %d bytes under the Ed25519 limit: %v", len(pub), err)
++	}
++	cl, err := translog.Open(translog.Options{Store: e.st, Verifier: e.verifier(), IndexFile: filepath.Join(t.TempDir(), "index.json")})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := cl.Refresh(e.clk.Now()); err != nil {
++		t.Fatalf("client: %v", err)
++	}
++	e.grow(2)
++	e.clk.add(time.Minute)
++	e.srv.Tick()
++	if e.srv.Candidate().Size != size+2 {
++		t.Fatal("growth")
++	}
++	for i := range e.ws {
++		if err := e.poll(i); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if e.headFile(size+2) == nil {
++		t.Fatal("grown head not published")
++	}
++	if _, err := cl.Refresh(e.clk.Now()); err != nil {
++		t.Fatalf("client after growth: %v", err)
++	}
++}
++
++// TestHybridConfigForm: New refuses a Config.Hybrid that differs from
++// the form of the operator log, in both directions (ErrConfig).
++func TestHybridConfigForm(t *testing.T) {
++	h := newHybridEnv(t, 1, 1)
++	c := h.config()
++	if !c.Hybrid {
++		t.Fatal("hybrid config")
++	}
++	c.Hybrid = false
++	if _, err := New(c); !errors.Is(err, ErrConfig) {
++		t.Fatalf("hybrid log, Config.Hybrid false: %v", err)
++	}
++	e := newEnv(t, 1, 1)
++	c = e.config()
++	c.Hybrid = true
++	if _, err := New(c); !errors.Is(err, ErrConfig) {
++		t.Fatalf("Ed25519 log, Config.Hybrid true: %v", err)
++	}
++}
++
++// TestHybridCosignLimit: a POST /cosign body above MaxHeadNote is read
++// for a log with a hybrid pin (an answer other than 413), one above
++// MaxHeadNoteHybrid is refused with 413; a log with an Ed25519 pin keeps
++// MaxHeadNote. A hybrid cosignature of a head near its largest size is
++// merged.
++func TestHybridCosignLimit(t *testing.T) {
++	h := newHybridEnv(t, 1, 1)
++	post := func(e *env, n int) int {
++		return e.do(http.MethodPost, witness.PathCosign, witness.ContentType, bytes.Repeat([]byte("x"), n)).Code
++	}
++	if code := post(h, translog.MaxHeadNote+1); code == http.StatusRequestEntityTooLarge {
++		t.Fatal("hybrid log refuses a body above MaxHeadNote")
++	}
++	if code := post(h, translog.MaxHeadNoteHybrid); code == http.StatusRequestEntityTooLarge {
++		t.Fatal("hybrid log refuses a body of MaxHeadNoteHybrid")
++	}
++	if code := post(h, translog.MaxHeadNoteHybrid+1); code != http.StatusRequestEntityTooLarge {
++		t.Fatalf("hybrid log, body above MaxHeadNoteHybrid: %d", code)
++	}
++	e := newEnv(t, 1, 1)
++	if code := post(e, translog.MaxHeadNote+1); code != http.StatusRequestEntityTooLarge {
++		t.Fatalf("Ed25519 log, body above MaxHeadNote: %d", code)
++	}
++	if code := post(e, translog.MaxHeadNote); code == http.StatusRequestEntityTooLarge {
++		t.Fatal("Ed25519 log refuses a body of MaxHeadNote")
++	}
++
++	// A real cosignature body above MaxHeadNote: the candidate with its
++	// hybrid log line and the witness line plus hybrid lines of foreign
++	// witnesses, which the server drops.
++	h.srv.Tick()
++	c := h.srv.Candidate()
++	text, _ := c.Text()
++	ss := []note.Signer{h.signer, hybridSigner(t, h.ws[0])}
++	for i := 0; i < 4; i++ {
++		w, _ := newHybridWit(t, t.TempDir(), 10+i)
++		ss = append(ss, hybridSigner(t, w))
++	}
++	body, err := note.Sign(&note.Note{Text: string(text)}, ss...)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(body) <= translog.MaxHeadNote {
++		t.Fatalf("body of %d bytes", len(body))
++	}
++	if code := h.do(http.MethodPost, witness.PathCosign, witness.ContentType, body).Code; code != http.StatusOK {
++		t.Fatalf("hybrid cosignature of %d bytes: %d", len(body), code)
++	}
++	if hd, err := h.openHead(h.headFile(c.Size)); err != nil || len(hd.Sigs) != 2 {
++		t.Fatalf("published: %v", err)
++	}
++}
++
++// TestHybridEd25519PartRefused: a line of the Ed25519 part of a hybrid
++// witness key under the witness's name is no cosignature: it is not
++// merged and the head is not published.
++func TestHybridEd25519PartRefused(t *testing.T) {
++	h := newHybridEnv(t, 1, 1)
++	h.srv.Tick()
++	c := h.srv.Candidate()
++	text, _ := c.Text()
++	body, err := note.Sign(&note.Note{Text: string(text)}, h.signer, edPartSigner(t, h.ws[0]))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if code := h.do(http.MethodPost, witness.PathCosign, witness.ContentType, body).Code; code == http.StatusOK {
++		t.Fatal("Ed25519 line of a hybrid witness accepted")
++	}
++	if len(h.srv.Candidate().Sigs) != 1 || h.headFile(c.Size) != nil {
++		t.Fatal("Ed25519 line of a hybrid witness merged")
++	}
++}
+diff --git a/internal/loghttp/loghttp.go b/internal/loghttp/loghttp.go
+index 23770c8..b7cc170 100644
+--- a/internal/loghttp/loghttp.go
++++ b/internal/loghttp/loghttp.go
+@@ -50,8 +50,9 @@
+ //	                              to above the size of the head GET /head serves: 404;
+ //	                              200 with witness.FormatProof(ConsistencyProof(from, to))
+ //	POST /gomail/log/cosign       text/plain; charset=utf-8, checked before the body is read (400);
+-//	                              body at most translog.MaxHeadNote bytes (413, a declared length
+-//	                              above it before the body is read); read in full, then verified
++//	                              body at most translog.MaxHeadNote bytes, for a log with a
++//	                              hybrid pin (Config.Hybrid) translog.MaxHeadNoteHybrid (413, a
++//	                              declared length above it before the body is read); read in full, then verified
+ //	                              in a slot of MaxVerifying: none free within SlotWait 503;
+ //	                              opened with the log key, witnesses.rec and the
+ //	                              logged ingest keys of the committed tree (Operator.LogKeys):
+@@ -83,7 +84,8 @@
+ // as on any HTTP server (no limit of connections, below), and a slot is
+ // held for the CPU time of note.Open and the merge only. The price: the
+ // bodies read at once are bounded by the connections, not by
+-// MaxVerifying (each at most translog.MaxHeadNote bytes, and for at most
++// MaxVerifying (each at most translog.MaxHeadNote bytes, or
++// translog.MaxHeadNoteHybrid for a log with a hybrid pin, and for at most
+ // ReadTimeout). A request that finds every slot taken waits up to
+ // SlotWait (or until the client goes away) before it answers 503, so
+ // that a short burst does not turn the witnesses away.
+@@ -220,7 +222,8 @@ const MaxVerifying = witness.MaxWitnesses
+ // The times add up. A request reads its body within ReadTimeout and then
+ // waits up to SlotWait, so it lives up to about ReadTimeout + SlotWait,
+ // and a waiting request holds its connection and its body (at most
+-// translog.MaxHeadNote) up to SlotWait longer than a slow body alone.
++// translog.MaxHeadNote, or translog.MaxHeadNoteHybrid with Config.Hybrid)
++// up to SlotWait longer than a slow body alone.
+ // net/http sets the write deadline (WriteTimeout) once the headers are
+ // read, so the time of the body plus SlotWait (plus the verification)
+ // has to stay below WriteTimeout, else the answer is not written: a body
+@@ -241,9 +244,20 @@ type Config struct {
+ 	Log translog.Operator
+ 	// Signer is the log key (translog.NewLogSigner with the ingest key of
+ 	// the generation that covers the time, Q4); LogKey is its verifier
+-	// (translog.NewLogVerifier of the same key).
++	// (translog.NewLogVerifier of the same key; for a hybrid ingest key
++	// translog.NewHybridLogSigner and translog.NewHybridLogVerifier).
+ 	Signer note.Signer
+ 	LogKey note.Verifier
++	// Hybrid is the form of the log, a statement of the configuration of
++	// its own (version 1.5, PLAN 17 "Umsetzung", PLAN 3.8 last paragraph):
++	// true for a log with a hybrid pin, whose LogKey, Signer and Witnesses
++	// are hybrid. The form of LogKey is never taken from its Go type or
++	// from the length of a key or signature. New refuses a Hybrid that
++	// differs from the form of Log (translog.Operator.Hybrid). It gives
++	// the limit of a POST /cosign body: translog.MaxHeadNoteHybrid when
++	// set, translog.MaxHeadNote otherwise (Entwurf 2.14). The zero value
++	// is the form of every log before version 1.5.
++	Hybrid bool
+ 	// Witnesses are the verifiers of witnesses.rec (the same as
+ 	// Options.Witnesses of Log): only their cosignatures are merged.
+ 	Witnesses []note.Verifier
+@@ -297,6 +311,9 @@ func New(cfg Config) (*Server, error) {
+ 	if cfg.Signer.Name() != translog.LogSignerName || cfg.LogKey.Name() != translog.LogSignerName || cfg.LogKey.KeyHash() != cfg.Signer.KeyHash() {
+ 		return nil, fmt.Errorf("%w: signer and log key do not belong together", ErrConfig)
+ 	}
++	if cfg.Hybrid != cfg.Log.Hybrid() {
++		return nil, fmt.Errorf("%w: the form of the configuration is not that of the log", ErrConfig)
++	}
+ 	if len(cfg.Witnesses) == 0 || len(cfg.Witnesses) > witness.MaxWitnesses {
+ 		return nil, fmt.Errorf("%w: %d witnesses", ErrConfig, len(cfg.Witnesses))
+ 	}
+@@ -685,12 +702,15 @@ func (s *Server) serveCosign(w http.ResponseWriter, r *http.Request) (int, []any
+ 		reply(w, http.StatusBadRequest, []byte("content type\n"))
+ 		return http.StatusBadRequest, nil
+ 	}
+-	if r.ContentLength > translog.MaxHeadNote {
++	// The limit follows from the form of the configuration (Config.Hybrid),
++	// never from the size of the body.
++	limit := int64(translog.MaxHeadNoteFor(s.cfg.Hybrid))
++	if r.ContentLength > limit {
+ 		w.Header().Set("Connection", "close")
+ 		reply(w, http.StatusRequestEntityTooLarge, []byte("request too large\n"))
+ 		return http.StatusRequestEntityTooLarge, nil
+ 	}
+-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, translog.MaxHeadNote))
++	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+ 	if err != nil {
+ 		var mbe *http.MaxBytesError
+ 		if errors.As(err, &mbe) {
+diff --git a/internal/translog/doc.go b/internal/translog/doc.go
+index 21464f4..0ded02b 100644
+--- a/internal/translog/doc.go
++++ b/internal/translog/doc.go
+@@ -42,7 +42,8 @@
+ // Files are written with store.CreateFileAtomic (entries, tiles, keys:
+ // exclusive, never replaced) or store.WriteFileAtomic (tree.rec, heads:
+ // replaced atomically), with the rights of section 9.1, and read with
+-// store.ReadFileLimited (entries MaxEntryFile, heads MaxHeadNote, tiles
++// store.ReadFileLimited (entries MaxEntryFile, heads MaxHeadNote or, in a
++// log with a hybrid pin, MaxHeadNoteHybrid (see "Heads"), tiles
+ // 256*32 bytes, tree.rec and keys rec-sized). Two exceptions of task 07,
+ // both for files that only a writer past Append can have put there: a
+ // tile that exists with exactly the bytes to write is accepted (other
+@@ -110,7 +111,8 @@
+ // (Head, ParseHeadText). The log signs with signer name LogSignerName
+ // ("gomail-log"); the key is a parameter (NewLogSigner), with Q4 the
+ // ingest key of the current generation. Witnesses sign the same text
+-// with their own note keys (plain note signatures, Ed25519, algorithm 1),
++// with their own note keys (plain note signatures, Ed25519, algorithm 1;
++// under a hybrid pin hybrid, see "Hybrid witnesses" below),
+ // so the time line is covered by every signature. Reading: plain note
+ // cosignatures instead of the C2SP "cosignature/v1" format, because the
+ // specification names the note format and x/mod/sumdb/note verifies only
+@@ -130,11 +132,37 @@
+ // bytes) over the note text. The Ed25519 part alone verifies nothing.
+ // x/mod/sumdb/note opens such a line through the Verifier interface
+ // (note.Open calls Verify with the bytes after the key hash); it never
+-// parses the key. MaxHeadNote stays 16 KiB for both forms; the larger
+-// limit for heads with hybrid cosignatures comes with the hybrid
+-// witnesses (P6). Hybrid witnesses are refused until then
+-// (ErrHybridWitness, NewWitnessEntryVerifier); a hybrid log key with
+-// Ed25519 witnesses outside a pin is what the tests exercise.
++// parses the key.
++//
++// Hybrid witnesses (version 1.5, PLAN 2.7, Entwurf 2.10, task P6). Under
++// a hybrid pin every witness is hybrid (pin field 5 with field 3; 3.5
++// rule 9) and cosigns in the same form: its note key is the hybrid note key
++// above under its own name, its cosignature line the key hash and a
++// hybrid signature over the head text (NewHybridWitnessSigner,
++// NewHybridWitnessVerifier). NewWitnessEntryVerifier builds for an entry
++// with an ML-DSA key only the hybrid verifier, so an Ed25519
++// cosignature of a hybrid witness never counts (3.5 rule 8): its line
++// carries the key hash of the Ed25519 key, which no verifier of the
++// witness has. checkWitnessSet requires every witness of a Verifier or of
++// Options.Witnesses to have the form of the identity list and refuses a
++// part of a witness key (Ed25519 or ML-DSA-65) under two names; the
++// quorum (CheckHead step 3, PublishHead) counts a cosignature only when
++// neither part of its witness's key counted before (quorum).
++//
++// Head size by form (Entwurf 2.14). MaxHeadNote stays 16 KiB for every
++// head that is not hybrid; a head of a log with a hybrid pin may take
++// MaxHeadNoteHybrid (96 KiB): the text, the hybrid log signature and 16
++// hybrid cosignatures with names of 64 bytes take at most 77,928 bytes
++// (the bound of Entwurf 2.14; the largest valid head takes 77,918).
++// Every reader takes the limit from a form it knows before it reads the
++// head, never from the size of the head: the log from the identities it
++// is opened with (fileLog.maxHeadNote: heads/<n>.sig, PublishHead,
++// RepairTree), the client's Verifier from its pinned identities, the
++// client from its pin, the witness from the form of its own key (which
++// is the form of all its --log-key), the log side of the server from
++// loghttp.Config.Hybrid, which it compares with Operator.Hybrid. A head
++// that is too long for the form is refused before it is parsed;
++// OpenHead keeps 16 KiB and OpenHeadForm takes the form.
+ //
+ // heads/<size>.sig holds the signed note: the log signature and every
+ // witness cosignature collected for that text. The server writes it only
+@@ -1110,9 +1138,9 @@
+ // checks the same for an anchor). ML-DSA keys are distinct within the
+ // identity list and within the witnesses, and no part of a witness key
+ // repeats in another witness. A pin without these fields is encoded
+-// byte for byte as before 1.5. Hybrid witnesses are refused until P6
+-// (ErrHybridWitness), so a hybrid pin does not open a log yet; the
+-// server refuses every hybrid pin until P4.
++// byte for byte as before 1.5. Since P6 a hybrid pin opens a client
++// log with hybrid witness verifiers (NewWitnessEntryVerifier, see
++// "Heads"); the server refuses every hybrid pin until P4.
+ //
+ // A pin that violates field 6 is rejected when it is decoded (finding
+ // S1), as is one whose field 8 fails CheckIdentities: generations 1 to
+diff --git a/internal/translog/files.go b/internal/translog/files.go
+index 301edc1..6c61e09 100644
+--- a/internal/translog/files.go
++++ b/internal/translog/files.go
+@@ -223,10 +223,19 @@ func (f *files) newestHeadSize() (int64, error) {
+ // before the original is removed, so a crash leaves the head in one place
+ // at least; a copy that exists already holds the same bytes (its name
+ // is their sum) and is checked. A file whose content changed since the
+-// repair judged it is ErrConsistency, and nothing is moved.
++// repair judged it is ErrConsistency, and nothing is moved. It reads at
++// most MaxHeadNote bytes; RepairTree calls moveHeadAsideMax with the
++// limit of the log's form. moveHeadAside stays only for the existing
++// tests (P6).
+ func (f *files) moveHeadAside(size int64, sum [32]byte) (string, error) {
++	return f.moveHeadAsideMax(size, sum, MaxHeadNote)
++}
++
++// moveHeadAsideMax is moveHeadAside with the limit max of a head in the
++// form of the log (fileLog.maxHeadNote, Entwurf 2.14).
++func (f *files) moveHeadAsideMax(size int64, sum [32]byte, max int) (string, error) {
+ 	src := f.path(HeadPath(size))
+-	data, err := store.ReadFileLimited(src, MaxHeadNote)
++	data, err := store.ReadFileLimited(src, int64(max))
+ 	if err != nil {
+ 		return "", logErr("revoked head", err)
+ 	}
+@@ -234,7 +243,7 @@ func (f *files) moveHeadAside(size int64, sum [32]byte) (string, error) {
+ 		return "", fmt.Errorf("%w: heads/%d.sig changed during the repair", ErrConsistency, size)
+ 	}
+ 	rel := RevokedHeadPath(size, sum)
+-	if err := f.createOrSame(rel, data, MaxHeadNote); err != nil {
++	if err := f.createOrSame(rel, data, int64(max)); err != nil {
+ 		return "", err
+ 	}
+ 	return rel, logErr("revoked head", store.RemoveDurable(src))
+diff --git a/internal/translog/head.go b/internal/translog/head.go
+index f622982..279b265 100644
+--- a/internal/translog/head.go
++++ b/internal/translog/head.go
+@@ -11,6 +11,8 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"time"
++	"unicode"
++	"unicode/utf8"
+ 
+ 	"golang.org/x/mod/sumdb/note"
+ 	"golang.org/x/mod/sumdb/tlog"
+@@ -52,8 +54,22 @@ const (
+ 	MaxHeadText = MaxOrigin + 20 + 45 + 26 + 4
+ 	// MaxHeadNote is the read limit for a signed head (heads/<n>.sig, the
+ 	// HTTP bodies of the witness protocol): the text and up to
+-	// MaxSignatures signature lines.
++	// MaxSignatures signature lines. It is the limit of every head that
++	// is not hybrid; a head of a log with a hybrid pin has
++	// MaxHeadNoteHybrid (MaxHeadNoteFor).
+ 	MaxHeadNote = 16 << 10
++	// MaxHeadNoteHybrid is the read limit for a signed head of a log
++	// with a hybrid pin (version 1.5, PLAN 3.8, Entwurf 2.14): the text of
++	// at most MaxHeadText bytes, the hybrid log signature and
++	// MaxWitnesses hybrid cosignatures with names of 64 bytes take at most
++	// 77,928 bytes (a line of a hybrid key is the name, a space and the
++	// base64 of 4 + 3,373 bytes); the largest valid head takes 77,918
++	// bytes (size MaxTreeSize, time math.MaxInt64: its text is 10 bytes
++	// below MaxHeadText). Which limit applies follows from a form
++	// known before the head is read (the pin, the identities a log is
++	// opened with, the witness's own key, loghttp.Config.Hybrid), never
++	// from the size of the head.
++	MaxHeadNoteHybrid = 96 << 10
+ 	// MaxWitnesses is the most witnesses a pin or platform/witnesses.rec
+ 	// may list (witness.MaxWitnesses is this constant).
+ 	MaxWitnesses = 16
+@@ -216,6 +232,17 @@ func checkOrigin(o string) error {
+ // CheckOrigin reports whether o is a valid origin (see Head).
+ func CheckOrigin(o string) error { return checkOrigin(o) }
+ 
++// MaxHeadNoteFor returns the read limit of a signed head of a log in
++// the given form: MaxHeadNoteHybrid for a log with a hybrid pin,
++// MaxHeadNote otherwise. The caller knows the form before it reads the
++// head (MaxHeadNoteHybrid).
++func MaxHeadNoteFor(hybrid bool) int {
++	if hybrid {
++		return MaxHeadNoteHybrid
++	}
++	return MaxHeadNote
++}
++
+ // OpenHead parses a signed head (heads/<size>.sig or an HTTP body). It
+ // verifies every signature line whose key is in known (note.Open: a
+ // known key with an invalid signature is an error) and parses the text
+@@ -235,8 +262,20 @@ func CheckOrigin(o string) error { return checkOrigin(o) }
+ // cosignature never reaches heads/. OpenHead keeps note.Open's
+ // behaviour (fail closed on any invalid signature by a known key)
+ // instead of parsing signature lines itself.
++//
++// OpenHead reads at most MaxHeadNote bytes, the limit of a head that is
++// not hybrid; OpenHeadForm takes the form of the log. Since P6 no code
++// of the module calls OpenHead: it stays for the existing tests (and
++// as the exported form of a head that is not hybrid), every reader
++// calls OpenHeadForm with the form it knows.
+ func OpenHead(msg []byte, known note.Verifiers) (*Head, error) {
+-	if len(msg) > MaxHeadNote {
++	return OpenHeadForm(msg, known, false)
++}
++
++// OpenHeadForm is OpenHead for a log of the given form: a signed head
++// longer than MaxHeadNoteFor(hybrid) is refused before it is parsed.
++func OpenHeadForm(msg []byte, known note.Verifiers, hybrid bool) (*Head, error) {
++	if len(msg) > MaxHeadNoteFor(hybrid) {
+ 		return nil, fmt.Errorf("%w: signed head too long", ErrHead)
+ 	}
+ 	n, err := note.Open(msg, known)
+@@ -304,25 +343,30 @@ func (s *logSigner) Sign(msg []byte) ([]byte, error) {
+ }
+ 
+ // Hybrid note keys (version 1.5; 2.7 "Hybride Zeugen und Köpfe", 3.7,
+-// D96, D98). The key of a hybrid note signer carries the algorithm byte
+-// 0xff, which C2SP "signed-note" reserves for signature types without an
+-// identifier byte of their own, directly followed by the fixed ASCII
+-// identifier NoteHybridID (30 bytes), the Ed25519 key (32 bytes) and the
+-// ML-DSA-65 key (1,952 bytes): 2,015 bytes in all. The key hash is, as
+-// for note, the first four bytes (big endian) of SHA-256 over the name,
+-// a newline (0x0a) and that key including the algorithm byte and the
+-// identifier, so a hybrid key never has the hash of its Ed25519 part
+-// alone. A signature line carries the key hash (4 bytes) and the hybrid
+-// signature (3,373 bytes) over the text of the note under the reserved
+-// short name keys.DomainNote, without the identifier:
++// D96, D98). The key of a hybrid note signer, of the log or of a
++// witness, carries the algorithm byte 0xff, which C2SP "signed-note"
++// reserves for signature types without an identifier byte of their own,
++// directly followed by the fixed ASCII identifier NoteHybridID (30
++// bytes), the Ed25519 key (32 bytes) and the ML-DSA-65 key (1,952
++// bytes): 2,015 bytes in all. The key hash is, as for note, the first
++// four bytes (big endian) of SHA-256 over the name, a newline (0x0a) and
++// that key including the algorithm byte and the identifier, so a hybrid
++// key never has the hash of its Ed25519 part alone. A signature line
++// carries the key hash (4 bytes) and the hybrid signature (3,373 bytes)
++// over the text of the note under the reserved short name
++// keys.DomainNote, without the identifier:
+ //
+ //	sig = Ed25519(M') || ML-DSA-65(M', context "gomail/v1/hsig"),
+ //	M'  = "gomail/v1/hsig/note" || 0x00 || text
+ //
+-// Which verifier a head is checked with follows from the form of the
+-// certified key (3.5 rule 8: a hybrid certificate gives only a hybrid
++// Which verifier a head or a cosignature is checked with follows from
++// the form of the certified key or of the pinned witness entry (3.5 rule
++// 8: a hybrid certificate or witness entry gives only a hybrid
+ // verifier), never from the length of a signature or from the Go type of
+-// a note.Verifier. Hybrid witnesses and their cosignatures follow in P6.
++// a note.Verifier. An Ed25519 cosignature of a hybrid witness therefore
++// never counts: its line names the key hash of the Ed25519 key, which no
++// verifier of the witness has, and a line with the hybrid key hash and a
++// signature of another length does not verify.
+ const (
+ 	// NoteAlgHybrid is the algorithm byte of a hybrid note key.
+ 	NoteAlgHybrid = 0xff
+@@ -352,6 +396,11 @@ func noteHybridKey(pub *keys.HybridPublicKey) []byte {
+ 	return append(b, ml...)
+ }
+ 
++// HybridNoteKey returns the hybrid note key of pub (NoteAlgHybrid,
++// NoteHybridID, Ed25519, ML-DSA-65; NoteHybridKeySize bytes), the key
++// data of a verifier key line, or nil when pub is not a valid hybrid key.
++func HybridNoteKey(pub *keys.HybridPublicKey) []byte { return noteHybridKey(pub) }
++
+ // noteKeyHash is the key hash of note: the first four bytes of SHA-256
+ // over name, a newline and the key with its algorithm byte.
+ func noteKeyHash(name string, key []byte) uint32 {
+@@ -362,6 +411,18 @@ func noteKeyHash(name string, key []byte) uint32 {
+ 	return binary.BigEndian.Uint32(h.Sum(nil))
+ }
+ 
++// NoteKeyHash returns the key hash of note for name and key (the key
++// with its algorithm byte, for a hybrid key HybridNoteKey): the first
++// four bytes, big endian, of SHA-256(name || 0x0a || key).
++func NoteKeyHash(name string, key []byte) uint32 { return noteKeyHash(name, key) }
++
++// validNoteName reports whether name is a valid note signer name, the
++// rule of golang.org/x/mod/sumdb/note: not empty, valid UTF-8, no space
++// and no "+".
++func validNoteName(name string) bool {
++	return name != "" && utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsSpace) < 0 && !strings.Contains(name, "+")
++}
++
+ // hybridVerifier is the note verifier of a hybrid key.
+ type hybridVerifier struct {
+ 	name string
+@@ -382,6 +443,9 @@ func newHybridNoteVerifier(name string, pub *keys.HybridPublicKey) (note.Verifie
+ 	if k == nil {
+ 		return nil, fmt.Errorf("%w: not a hybrid key", ErrHead)
+ 	}
++	if !validNoteName(name) {
++		return nil, fmt.Errorf("%w: invalid note name", ErrHead)
++	}
+ 	cp := &keys.HybridPublicKey{Ed25519: append(ed25519.PublicKey(nil), pub.Ed25519...), MLDSA: pub.MLDSA}
+ 	return &hybridVerifier{name: name, hash: noteKeyHash(name, k), pub: cp}, nil
+ }
+@@ -409,25 +473,49 @@ func NewLogVerifierFor(k keys.SignerKey) (note.Verifier, error) {
+ // (keys.SignHybrid, deterministic). The signer keeps a reference to
+ // priv, so the caller can zero priv after use.
+ func NewHybridLogSigner(priv *keys.HybridPrivateKey) (note.Signer, error) {
++	return newHybridSigner(LogSignerName, priv)
++}
++
++// NewHybridWitnessSigner returns the note signer of a hybrid witness
++// key under name (not LogSignerName): its cosignatures are hybrid
++// signatures of the head text under keys.DomainNote (keys.SignHybrid,
++// deterministic, so the cosignature of an unchanged head is the same
++// line). The signer keeps a reference to priv, so the caller can zero
++// priv after use.
++func NewHybridWitnessSigner(name string, priv *keys.HybridPrivateKey) (note.Signer, error) {
++	if name == LogSignerName {
++		return nil, fmt.Errorf("%w: a witness cannot use the log's name", ErrWitness)
++	}
++	s, err := newHybridSigner(name, priv)
++	if err != nil {
++		return nil, fmt.Errorf("%w: %v", ErrWitness, err)
++	}
++	return s, nil
++}
++
++func newHybridSigner(name string, priv *keys.HybridPrivateKey) (note.Signer, error) {
+ 	pub := priv.Public()
+ 	if pub == nil {
+-		return nil, fmt.Errorf("%w: log key is not a hybrid key", ErrHead)
++		return nil, fmt.Errorf("%w: not a hybrid key", ErrHead)
+ 	}
+-	v, err := NewHybridLogVerifier(pub)
++	v, err := newHybridNoteVerifier(name, pub)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &hybridLogSigner{hash: v.KeyHash(), priv: priv}, nil
++	return &hybridSigner{name: name, hash: v.KeyHash(), priv: priv}, nil
+ }
+ 
+-type hybridLogSigner struct {
++// hybridSigner is the note signer of a hybrid key (the log's or a
++// witness's).
++type hybridSigner struct {
++	name string
+ 	hash uint32
+ 	priv *keys.HybridPrivateKey
+ }
+ 
+-func (s *hybridLogSigner) Name() string    { return LogSignerName }
+-func (s *hybridLogSigner) KeyHash() uint32 { return s.hash }
+-func (s *hybridLogSigner) Sign(msg []byte) ([]byte, error) {
++func (s *hybridSigner) Name() string    { return s.name }
++func (s *hybridSigner) KeyHash() uint32 { return s.hash }
++func (s *hybridSigner) Sign(msg []byte) ([]byte, error) {
+ 	if bytes.IndexByte(msg, 0) >= 0 {
+ 		// A head text never holds a NUL (as logSigner).
+ 		return nil, fmt.Errorf("%w: refusing to sign a text with NUL", ErrHead)
+diff --git a/internal/translog/hybrid60_test.go b/internal/translog/hybrid60_test.go
+index 14839f1..c770a8d 100644
+--- a/internal/translog/hybrid60_test.go
++++ b/internal/translog/hybrid60_test.go
+@@ -28,8 +28,8 @@ import (
+ 
+ // Task 60 (P3b): the log state under a hybrid pin (3.5 rules 8 and 9,
+ // field 5 binding, D96 to D98). The hybrid test platform has a hybrid
+-// identity list, hybrid certificates, a hybrid log key and Ed25519
+-// witnesses outside a pin (hybrid witnesses follow in P6).
++// identity list, hybrid certificates, a hybrid log key and, since P6,
++// hybrid witnesses (P3b used Ed25519 witnesses outside a pin).
+ 
+ func (p *tplat) hkey(t testing.TB, f func(uint32) (*keys.HybridPrivateKey, error), g uint32) *keys.HybridPrivateKey {
+ 	t.Helper()
+@@ -100,15 +100,16 @@ func (p *tplat) hsucc(t testing.TB, gen uint32, pub *keys.HybridPublicKey, valid
+ // newHybridEnv is newEnv on a hybrid platform: identity generations 1
+ // to idGen of the pin hybrid, admin-1 and ingest-1 hybrid in platform/
+ // and in the log, the log signing with the hybrid ingest key, one
+-// Ed25519 witness. Use hOpenOp, hVerifier and hClient instead of
+-// openOp, verifier and client.
++// hybrid witness (since P6; P3b had an Ed25519 witness outside a pin,
++// which checkWitnessSet now refuses under a hybrid pin). Use hOpenOp,
++// hVerifier and hClient instead of openOp, verifier and client.
+ func newHybridEnv(t testing.TB, idGen uint32) *tenv {
+ 	t.Helper()
+ 	st, err := store.Init(filepath.Join(t.TempDir(), "data"))
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	e := &tenv{t: t, st: st, p: newPlat(t), idGen: idGen, ws: newWitnesses(t, 1), min: 1, now: time.UnixMilli(t0)}
++	e := &tenv{t: t, st: st, p: newPlat(t), idGen: idGen, ws: newHybridWitnesses(t, 1), min: 1, now: time.UnixMilli(t0)}
+ 	e.op = hOpenOp(e)
+ 	for _, c := range []struct {
+ 		name string
+@@ -817,20 +818,28 @@ func TestCheckIdentitiesForm(t *testing.T) {
+ 	}
+ }
+ 
+-// TestHybridWitnessRefused: until P6 a witness entry with an ML-DSA key
+-// gives no verifier (ErrHybridWitness, an ErrWitness), not even one of
+-// its Ed25519 part.
++// TestHybridWitnessRefused (P3b, adapted by P6): a witness entry with an
++// ML-DSA key gives only a hybrid verifier, never one of its Ed25519 part
++// (its key hash is not that of the Ed25519 verifier); an entry without
++// ML-DSA key gives the Ed25519 verifier as before.
+ func TestHybridWitnessRefused(t *testing.T) {
+ 	pub := newWitnesses(t, 1)[0].pub
+-	if _, err := NewWitnessEntryVerifier("w", pub, otherMLDSA(t, "w")); !errors.Is(err, ErrHybridWitness) || !errors.Is(err, ErrWitness) {
+-		t.Fatalf("hybrid witness: %v", err)
++	w, err := NewWitnessVerifier("w", pub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hv, err := NewWitnessEntryVerifier("w", pub, otherMLDSA(t, "w"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if hv.KeyHash() == w.KeyHash() {
++		t.Fatal("hybrid witness entry gave a verifier of its Ed25519 part")
+ 	}
+ 	v, err := NewWitnessEntryVerifier("w", pub, nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	w, err := NewWitnessVerifier("w", pub)
+-	if err != nil || v.KeyHash() != w.KeyHash() {
++	if v.KeyHash() != w.KeyHash() {
+ 		t.Fatal("NewWitnessEntryVerifier of an Ed25519 witness")
+ 	}
+ }
+@@ -1016,8 +1025,7 @@ func TestIndexUserForm(t *testing.T) {
+ }
+ 
+ // hServerOptions are the options of the server log of a hybrid test
+-// platform (identity list of the pin, origin, the Ed25519 witnesses
+-// outside the pin).
++// platform (identity list of the pin, origin, its hybrid witnesses).
+ func hServerOptions(e *tenv) Options {
+ 	var wv []note.Verifier
+ 	for _, w := range e.ws {
+diff --git a/internal/translog/hybrid62_test.go b/internal/translog/hybrid62_test.go
+new file mode 100644
+index 0000000..65bf384
+--- /dev/null
++++ b/internal/translog/hybrid62_test.go
+@@ -0,0 +1,748 @@
++package translog
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"errors"
++	"flag"
++	"fmt"
++	"math"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"golang.org/x/mod/sumdb/note"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++)
++
++// Task 62 (P6): hybrid witnesses and heads (PLAN 2.7 "Hybride Zeugen und
++// Köpfe", 3.7, 3.8; Entwurf 2.10, 2.14). A hybrid witness entry gives
++// only a hybrid verifier, an Ed25519 cosignature of a hybrid witness
++// never counts, no part of a witness key repeats, the quorum counts
++// each part once, and a hybrid head may take MaxHeadNoteHybrid while
++// every other head keeps MaxHeadNote.
++
++// writeVectors rewrites the files of testdata/ instead of comparing.
++var writeVectors = flag.Bool("write-hybrid-heads", false, "rewrite testdata/hybrid-head*.note")
++
++// hybridWitnessKey returns the hybrid key of test witness label from
++// fixed seeds.
++func hybridWitnessKey(t testing.TB, label string) *keys.HybridPrivateKey {
++	t.Helper()
++	es := sha256.Sum256([]byte("task 62 witness ed25519 " + label))
++	ms := sha256.Sum256([]byte("task 62 witness mldsa65 " + label))
++	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), ms[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &keys.HybridPrivateKey{Ed25519: ed25519.NewKeyFromSeed(es[:]), MLDSA: sk}
++}
++
++// newHybridWitness returns a hybrid test witness name with the key of
++// label.
++func newHybridWitness(t testing.TB, name, label string) twit {
++	t.Helper()
++	k := hybridWitnessKey(t, label)
++	s, err := NewHybridWitnessSigner(name, k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	v, err := NewHybridWitnessVerifier(name, k.Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	return twit{name: name, signer: s, verifier: v, pub: k.Public().Ed25519}
++}
++
++// newHybridWitnesses returns n hybrid test witnesses with fixed keys.
++func newHybridWitnesses(t testing.TB, n int) []twit {
++	t.Helper()
++	out := make([]twit, n)
++	for i := range out {
++		out[i] = newHybridWitness(t, fmt.Sprintf("witness-%d", i), fmt.Sprint(i))
++	}
++	return out
++}
++
++// edPartSigner signs as the Ed25519 part of a hybrid witness alone: an
++// Ed25519 note signer with the witness's name.
++func edPartSigner(t testing.TB, name string, k *keys.HybridPrivateKey) note.Signer {
++	t.Helper()
++	v, err := NewWitnessVerifier(name, k.Public().Ed25519)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &edSigner{name: name, hash: v.KeyHash(), priv: k.Ed25519}
++}
++
++// TestHybridWitnessKey: the verifier and signer of a hybrid witness
++// (2.7, 3.7): key hash over name, newline, 0xff, the identifier and both
++// keys; the cosignature line the key hash and a hybrid signature under
++// keys.DomainNote; the Ed25519 part alone verifies nothing.
++func TestHybridWitnessKey(t *testing.T) {
++	k := hybridWitnessKey(t, "a")
++	pub := k.Public()
++	v, err := NewWitnessEntryVerifier("w", pub.Ed25519, pub.MLDSA)
++	if err != nil {
++		t.Fatal(err)
++	}
++	key := append(append(append([]byte{0xff}, NoteHybridID...), pub.Ed25519...), pub.MLDSA.Bytes()...)
++	sum := sha256.Sum256(append([]byte("w\n"), key...))
++	if v.KeyHash() != binary.BigEndian.Uint32(sum[:4]) || v.Name() != "w" || !bytes.Equal(HybridNoteKey(pub), key) ||
++		NoteKeyHash("w", key) != v.KeyHash() {
++		t.Fatal("key hash of a hybrid witness")
++	}
++	wk, ok := witnessKey(v)
++	if !ok || !wk.IsHybrid() || !wk.MLDSA.Equal(pub.MLDSA) || !bytes.Equal(wk.Ed25519, pub.Ed25519) {
++		t.Fatal("witnessKey of a hybrid witness")
++	}
++	s, err := NewHybridWitnessSigner("w", k)
++	if err != nil || s.KeyHash() != v.KeyHash() || s.Name() != "w" {
++		t.Fatal("signer of a hybrid witness")
++	}
++	h := &Head{Origin: testOrigin, Size: 1, Hash: [32]byte{2}, Time: t0}
++	text, _ := h.Text()
++	sig, err := s.Sign(text)
++	if err != nil || len(sig) != keys.HybridSignatureSize || !v.Verify(text, sig) {
++		t.Fatal("hybrid cosignature")
++	}
++	if again, _ := s.Sign(text); !bytes.Equal(again, sig) {
++		t.Fatal("hybrid cosignature not deterministic")
++	}
++	if !keys.VerifyHybrid(pub, keys.DomainNote, text, sig) {
++		t.Fatal("cosignature not under keys.DomainNote")
++	}
++	if v.Verify(text, ed25519.Sign(k.Ed25519, text)) || v.Verify(text, sig[:64]) || v.Verify(text, flip(sig, 100)) {
++		t.Fatal("hybrid witness verifier accepted a partial signature")
++	}
++	if _, err := NewHybridWitnessSigner(LogSignerName, k); !errors.Is(err, ErrWitness) {
++		t.Fatalf("witness signer with the log's name: %v", err)
++	}
++	if _, err := NewHybridWitnessVerifier(LogSignerName, pub); !errors.Is(err, ErrWitness) {
++		t.Fatalf("witness verifier with the log's name: %v", err)
++	}
++	for _, name := range []string{"", "a b", "a+b"} {
++		if _, err := NewHybridWitnessVerifier(name, pub); !errors.Is(err, ErrWitness) {
++			t.Fatalf("witness verifier named %q: %v", name, err)
++		}
++	}
++	if _, err := NewHybridWitnessVerifier("w", &keys.HybridPublicKey{Ed25519: pub.Ed25519}); !errors.Is(err, ErrWitness) {
++		t.Fatalf("hybrid witness without ML-DSA key: %v", err)
++	}
++	if _, err := NewHybridWitnessSigner("w", &keys.HybridPrivateKey{Ed25519: k.Ed25519}); !errors.Is(err, ErrWitness) {
++		t.Fatalf("hybrid witness signer without ML-DSA key: %v", err)
++	}
++}
++
++// TestHybridCosignatures: a head of a hybrid log counts hybrid
++// cosignatures of hybrid witnesses; an Ed25519 cosignature of a hybrid
++// witness never counts, neither under the Ed25519 key hash (unknown
++// key) nor under the hybrid key hash (does not verify).
++func TestHybridCosignatures(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	e.ws = newHybridWitnesses(t, 3)
++	e.min = 2
++	h := e.headOf(e.now.UnixMilli())
++	k0, k1 := hybridWitnessKey(t, "0"), hybridWitnessKey(t, "1")
++
++	check := func(msg []byte) error {
++		v := hVerifier(e, e.p.hids(t, 1))
++		v.LogKeys = []LogKey{{Gen: 1, Verifier: hLogKey(e, 1), IdentityGen: 1, ValidFrom: t0 - day, Logged: true}}
++		hd := *h
++		hd.Note = msg
++		return v.CheckHead(&hd, nil)
++	}
++	if err := check(sign(t, h, e.signer, e.ws[0].signer, e.ws[1].signer)); err != nil {
++		t.Fatalf("two hybrid cosignatures: %v", err)
++	}
++	// One hybrid cosignature and the Ed25519 one of the second witness:
++	// below the quorum.
++	if err := check(sign(t, h, e.signer, e.ws[0].signer, edPartSigner(t, e.ws[1].name, k1))); !errors.Is(err, ErrWitness) {
++		t.Fatalf("Ed25519 cosignature of a hybrid witness counted: %v", err)
++	}
++	// Only Ed25519 cosignatures of hybrid witnesses.
++	if err := check(sign(t, h, e.signer, edPartSigner(t, e.ws[0].name, k0), edPartSigner(t, e.ws[1].name, k1))); !errors.Is(err, ErrWitness) {
++		t.Fatalf("Ed25519 cosignatures of hybrid witnesses counted: %v", err)
++	}
++	// An Ed25519 signature under the hybrid key hash does not verify.
++	text, _ := h.Text()
++	edSig := ed25519.Sign(k1.Ed25519, text)
++	line := binary.BigEndian.AppendUint32(nil, e.ws[1].verifier.KeyHash())
++	forged := append(bytes.Clone(sign(t, h, e.signer, e.ws[0].signer)),
++		[]byte("— "+e.ws[1].name+" "+base64.StdEncoding.EncodeToString(append(line, edSig...))+"\n")...)
++	if err := check(forged); !errors.Is(err, ErrHead) {
++		t.Fatalf("Ed25519 signature under the hybrid key hash: %v", err)
++	}
++	// The operator log counts alike (PublishHead).
++	l, err := Open(hServerOptions(e))
++	if err != nil {
++		t.Fatal(err)
++	}
++	op := l.(Operator)
++	if !op.Hybrid() {
++		t.Fatal("operator log of a hybrid pin not hybrid")
++	}
++	hd := *h
++	hd.Note = sign(t, h, e.signer, e.ws[0].signer, edPartSigner(t, e.ws[1].name, k1))
++	if err := op.PublishHead(&hd); !errors.Is(err, ErrWitness) {
++		t.Fatalf("PublishHead with an Ed25519 cosignature of a hybrid witness: %v", err)
++	}
++	hd.Note = sign(t, h, e.signer, e.ws[0].signer, e.ws[1].signer)
++	if err := op.PublishHead(&hd); err != nil {
++		t.Fatalf("PublishHead with hybrid cosignatures: %v", err)
++	}
++	c, v := hClient(e)
++	if _, err := c.Refresh(e.now); err != nil || v.Last == nil || v.Last.Size != h.Size {
++		t.Fatalf("client refresh of a hybrid head: %v", err)
++	}
++}
++
++// hLogKey returns the hybrid log verifier of ingest generation g.
++func hLogKey(e *tenv, g uint32) note.Verifier {
++	e.t.Helper()
++	v, err := NewHybridLogVerifier(e.p.hingest(e.t, g).Public())
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	return v
++}
++
++// TestWitnessSetForm (checkWitnessSet): every witness has the form of
++// the identities (keys.ErrForm), and no part of a witness key repeats
++// under another name (2.7, Entwurf 2.10). Checked through the client
++// Verifier and the operator log.
++func TestWitnessSetForm(t *testing.T) {
++	p := newPlat(t)
++	hids := p.hids(t, 1)
++	eids := p.ids(t, 1)
++	a, b := hybridWitnessKey(t, "a"), hybridWitnessKey(t, "b")
++	hv := func(name string, ed ed25519.PublicKey, ml *mldsa.PublicKey) note.Verifier {
++		v, err := NewHybridWitnessVerifier(name, &keys.HybridPublicKey{Ed25519: ed, MLDSA: ml})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return v
++	}
++	edw := newWitnesses(t, 1)[0].verifier
++	ok := []note.Verifier{hv("a", a.Public().Ed25519, a.MLDSA.PublicKey()), hv("b", b.Public().Ed25519, b.MLDSA.PublicKey())}
++	if err := checkWitnessSet(ok, 2, true); err != nil {
++		t.Fatalf("hybrid set: %v", err)
++	}
++	for name, c := range map[string]struct {
++		ws     []note.Verifier
++		hybrid bool
++		form   bool
++	}{
++		"shared Ed25519 part":         {[]note.Verifier{ok[0], hv("b", a.Public().Ed25519, b.MLDSA.PublicKey())}, true, false},
++		"shared ML-DSA part":          {[]note.Verifier{ok[0], hv("b", b.Public().Ed25519, a.MLDSA.PublicKey())}, true, false},
++		"same key, two names":         {[]note.Verifier{ok[0], hv("b", a.Public().Ed25519, a.MLDSA.PublicKey())}, true, false},
++		"Ed25519 witness, hybrid pin": {[]note.Verifier{edw}, true, true},
++		"mixed, hybrid pin":           {[]note.Verifier{ok[0], edw}, true, true},
++		"hybrid witness, Ed25519 pin": {[]note.Verifier{ok[0]}, false, true},
++		"mixed, Ed25519 pin":          {[]note.Verifier{edw, ok[0]}, false, true},
++	} {
++		min := len(c.ws)/2 + 1
++		err := checkWitnessSet(c.ws, min, c.hybrid)
++		if !errors.Is(err, ErrWitness) || errors.Is(err, keys.ErrForm) != c.form {
++			t.Errorf("%s: %v", name, err)
++		}
++		ids := eids
++		if c.hybrid {
++			ids = hids
++		}
++		v := &Verifier{Origin: testOrigin, Witnesses: c.ws, MinWitnesses: min, Identity: ids[0], Identities: ids, Now: e0}
++		if err := v.CheckHead(&Head{Origin: testOrigin, Size: 1, Time: t0}, nil); !errors.Is(err, ErrWitness) || errors.Is(err, keys.ErrForm) != c.form {
++			t.Errorf("%s: client Verifier: %v", name, err)
++		}
++		st, err := store.Init(filepath.Join(t.TempDir(), "data"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err := Open(Options{Store: st, Identities: ids, Witnesses: c.ws, MinWitnesses: min}); !errors.Is(err, ErrWitness) || errors.Is(err, keys.ErrForm) != c.form {
++			t.Errorf("%s: operator log: %v", name, err)
++		}
++	}
++}
++
++// e0 is a clock at t0.
++func e0() time.Time { return time.UnixMilli(t0) }
++
++// TestQuorumParts (quorum): a cosignature counts only when neither part
++// of its witness's key counted before. checkWitnessSet refuses such a
++// set; quorum does not rely on it.
++func TestQuorumParts(t *testing.T) {
++	a, b, c := hybridWitnessKey(t, "a"), hybridWitnessKey(t, "b"), hybridWitnessKey(t, "c")
++	mk := func(name string, ed *keys.HybridPrivateKey, ml *keys.HybridPrivateKey) twit {
++		k := &keys.HybridPrivateKey{Ed25519: ed.Ed25519, MLDSA: ml.MLDSA}
++		s, err := NewHybridWitnessSigner(name, k)
++		if err != nil {
++			t.Fatal(err)
++		}
++		v, err := NewHybridWitnessVerifier(name, k.Public())
++		if err != nil {
++			t.Fatal(err)
++		}
++		return twit{name: name, signer: s, verifier: v}
++	}
++	h := &Head{Origin: testOrigin, Size: 1, Time: t0}
++	count := func(ws ...twit) int {
++		var vs []note.Verifier
++		var ss []note.Signer
++		for _, w := range ws {
++			vs = append(vs, w.verifier)
++			ss = append(ss, w.signer)
++		}
++		n, err := note.Open(sign(t, h, ss...), note.VerifierList(vs...))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return quorum(n.Sigs, vs)
++	}
++	if n := count(mk("1", a, a), mk("2", b, b), mk("3", c, c)); n != 3 {
++		t.Fatalf("three distinct witnesses count %d", n)
++	}
++	if n := count(mk("1", a, a), mk("2", a, b)); n != 1 {
++		t.Fatalf("shared Ed25519 part counts %d", n)
++	}
++	if n := count(mk("1", a, a), mk("2", b, a)); n != 1 {
++		t.Fatalf("shared ML-DSA part counts %d", n)
++	}
++	if n := count(mk("1", a, b), mk("2", b, a), mk("3", c, c)); n != 3 {
++		t.Fatalf("crossed parts count %d", n)
++	}
++	// Ed25519 witnesses count by their key as before.
++	ws := newWitnesses(t, 2)
++	if n := count(ws...); n != 2 {
++		t.Fatalf("Ed25519 witnesses count %d", n)
++	}
++}
++
++// bigHybridHead returns a head of a hybrid log with an origin of
++// MaxOrigin bytes, the hybrid log signature and MaxWitnesses hybrid
++// cosignatures by witnesses with names of 64 bytes, and the witnesses.
++// With size MaxTreeSize (13 digits) and the time math.MaxInt64 (19
++// digits) it is the largest valid hybrid head: 77,918 bytes. Entwurf
++// 2.14 bounds it by 77,928 bytes, counting a text of MaxHeadText (223)
++// bytes, which a valid head never fills (10 bytes stay free).
++func bigHybridHead(t testing.TB, e *tenv, size, ms int64) (*Head, []twit) {
++	t.Helper()
++	var ws []twit
++	for i := 0; i < MaxWitnesses; i++ {
++		name := fmt.Sprintf("%02d", i) + strings.Repeat("w", 62)
++		ws = append(ws, newHybridWitness(t, name, fmt.Sprint("big ", i)))
++	}
++	h := &Head{Origin: strings.Repeat("o", MaxOrigin), Size: size, Hash: sha256.Sum256([]byte("big")), Time: ms}
++	ss := []note.Signer{e.signer}
++	for _, w := range ws {
++		ss = append(ss, w.signer)
++	}
++	h.Note = sign(t, h, ss...)
++	return h, ws
++}
++
++// TestHybridHeadLimit (Entwurf 2.14): a hybrid head up to
++// MaxHeadNoteHybrid is read wherever the form is hybrid; MaxHeadNote
++// stays the limit of OpenHead and of every head that is not hybrid.
++func TestHybridHeadLimit(t *testing.T) {
++	if MaxHeadNote != 16<<10 || MaxHeadNoteHybrid != 96<<10 || MaxHeadNoteFor(false) != MaxHeadNote || MaxHeadNoteFor(true) != MaxHeadNoteHybrid {
++		t.Fatal("limits of heads")
++	}
++	e := newHybridEnv(t, 1)
++	h, ws := bigHybridHead(t, e, MaxTreeSize, math.MaxInt64)
++	// The largest valid hybrid head (Entwurf 2.14 bounds it by 77,928
++	// bytes with a text of MaxHeadText bytes; a valid text takes at most
++	// 213 of them): 77,918 bytes, far above MaxHeadNote.
++	if text, err := h.Text(); err != nil || len(text) != MaxHeadText-10 {
++		t.Fatalf("text of the largest head: %d bytes (%v)", len(text), err)
++	}
++	if n := len(h.Note); n != 77918 || n > 77928 {
++		t.Fatalf("largest hybrid head takes %d bytes, want 77,918 (Entwurf 2.14 bound 77,928)", n)
++	}
++	var vs []note.Verifier
++	for _, w := range ws {
++		vs = append(vs, w.verifier)
++	}
++	known := note.VerifierList(append([]note.Verifier{hLogKey(e, 1)}, vs...)...)
++	if got, err := OpenHeadForm(h.Note, known, true); err != nil || len(got.Sigs) != 1+MaxWitnesses {
++		t.Fatalf("hybrid head of %d bytes: %v", len(h.Note), err)
++	}
++	if _, err := OpenHead(h.Note, known); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "too long") {
++		t.Fatalf("OpenHead keeps MaxHeadNote: %v", err)
++	}
++	if _, err := OpenHeadForm(h.Note, known, false); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "too long") {
++		t.Fatalf("OpenHeadForm of the Ed25519 form: %v", err)
++	}
++	long := append(bytes.Clone(h.Note), bytes.Repeat([]byte{'x'}, MaxHeadNoteHybrid+1-len(h.Note))...)
++	if _, err := OpenHeadForm(long, known, true); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "too long") {
++		t.Fatalf("hybrid head above MaxHeadNoteHybrid: %v", err)
++	}
++	if _, err := OpenHeadForm(long[:MaxHeadNoteHybrid], known, true); err == nil || strings.Contains(err.Error(), "too long") {
++		t.Fatalf("note of MaxHeadNoteHybrid bytes refused for its size: %v", err)
++	}
++	// The client Verifier takes the limit from the pinned identities
++	// (a head of the same lines at a time it accepts).
++	h, _ = bigHybridHead(t, e, 3, t0)
++	v := &Verifier{Origin: h.Origin, Witnesses: vs, MinWitnesses: MaxWitnesses/2 + 1, Identity: e.p.hids(t, 1)[0], Identities: e.p.hids(t, 1),
++		LogKeys: []LogKey{{Gen: 1, Verifier: hLogKey(e, 1), IdentityGen: 1, ValidFrom: t0 - day, Logged: true}}, Now: e0}
++	if err := v.CheckHead(h, nil); err != nil {
++		t.Fatalf("client Verifier, hybrid head of %d bytes: %v", len(h.Note), err)
++	}
++	// A head that is not hybrid above MaxHeadNote: refused for its size
++	// by the Verifier of an Ed25519 pin, before any signature counts.
++	ee := newEnv(t, 1, 1)
++	eh := ee.headOf(t0)
++	eh.Note = append(sign(t, eh, ee.all()...), bytes.Repeat([]byte{'x'}, MaxHeadNote)...)
++	ev := ee.verifier()
++	if err := ev.CheckHead(eh, nil); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "too long") {
++		t.Fatalf("Ed25519 head above MaxHeadNote: %v", err)
++	}
++}
++
++// TestHybridHeadLimitLog: the log takes the limit of heads/<n>.sig from
++// the identities it is opened with: a published hybrid head with the
++// lines of the largest head (some 77,900 bytes at this size and time) is
++// written (PublishHead), read (Head, Refresh) and kept by RepairTree;
++// the same file under an Ed25519 pin is too large.
++func TestHybridHeadLimitLog(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	tr := e.tree()
++	h, ws := bigHybridHead(t, e, tr.Size, t0)
++	h.Hash = tr.Hash
++	e.ws = ws
++	e.min = MaxWitnesses/2 + 1
++	ss := []note.Signer{e.signer}
++	for _, w := range ws {
++		ss = append(ss, w.signer)
++	}
++	opts := hServerOptions(e)
++	opts.Origin = h.Origin
++	l, err := Open(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	op := l.(Operator)
++	h.Note = sign(t, h, ss...)
++	if len(h.Note) <= MaxHeadNote {
++		t.Fatalf("head of %d bytes", len(h.Note))
++	}
++	if err := op.PublishHead(h); err != nil {
++		t.Fatalf("PublishHead of a hybrid head of %d bytes: %v", len(h.Note), err)
++	}
++	got, err := op.Head()
++	if err != nil || len(got.Sigs) != 1+MaxWitnesses {
++		t.Fatalf("Head of a hybrid head of %d bytes: %v", len(h.Note), err)
++	}
++	if _, err := op.SignHead(e.signer, e.now.Add(time.Hour)); err != nil {
++		t.Fatalf("SignHead on a hybrid head of %d bytes: %v", len(h.Note), err)
++	}
++	if err := RepairTree(opts); err != nil {
++		t.Fatalf("RepairTree with a hybrid head of %d bytes: %v", len(h.Note), err)
++	}
++	v := &Verifier{Origin: h.Origin, MinWitnesses: e.min, Identity: e.p.hids(t, 1)[0], Identities: e.p.hids(t, 1), Now: func() time.Time { return e.now }}
++	for _, w := range ws {
++		v.Witnesses = append(v.Witnesses, w.verifier)
++	}
++	c, err := Open(Options{Store: e.st, Verifier: v, IndexFile: filepath.Join(t.TempDir(), "index.json")})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := c.Refresh(e.now); err != nil || v.Last == nil || len(v.Last.Note) != len(h.Note) {
++		t.Fatalf("client refresh of a hybrid head of %d bytes: %v", len(h.Note), err)
++	}
++	// The same data directory under an Ed25519 operator: the head file
++	// is too long for the form (and has no valid log line for it).
++	l2, err := Open(Options{Store: e.st, Identities: e.p.ids(t, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l2.(Operator).Head(); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "too large") {
++		t.Fatalf("hybrid head of %d bytes under an Ed25519 pin: %v", len(h.Note), err)
++	}
++	data, err := os.ReadFile(e.path(HeadPath(h.Size)))
++	if err != nil || !bytes.Equal(data, h.Note) {
++		t.Fatal("stored hybrid head")
++	}
++	ll := &fileLog{f: &files{root: e.st.Root}, ids: e.p.ids(t, 1)}
++	if _, _, err := splitNoteMax(data, ll.maxHeadNote()); !errors.Is(err, ErrHead) {
++		t.Fatalf("splitNote of a hybrid head under an Ed25519 log: %v", err)
++	}
++	if _, err := ll.f.moveHeadAsideMax(h.Size, sha256.Sum256(data), ll.maxHeadNote()); !errors.Is(err, ErrConsistency) || !errors.Is(err, store.ErrTooLarge) && !strings.Contains(err.Error(), "too large") {
++		t.Fatalf("moveHeadAside of a hybrid head under an Ed25519 log: %v", err)
++	}
++}
++
++// TestHybridHeadVectors: the hybrid heads of testdata/ (Restpunkt P6
++// from task 60, Entwurf 4 P6): hybrid-head.note is the head of
++// TestHybridHeadVector (hybrid log signature only), hybrid-head-
++// cosigned.note the same text with the cosignatures of three hybrid
++// witnesses with fixed keys. Signatures are deterministic, so both are
++// compared byte for byte.
++func TestHybridHeadVectors(t *testing.T) {
++	seed := keys.Seed{0x60, 0x3b}
++	root := keys.DerivePlatform(&seed)
++	defer root.Zero()
++	k, err := root.HybridIngestKey(1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := NewHybridLogSigner(k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lv, err := NewHybridLogVerifier(k.Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	h := &Head{Origin: testOrigin, Size: 3, Hash: sha256.Sum256([]byte("task 60")), Time: t0}
++	plain := sign(t, h, s)
++	if sum := sha256.Sum256(plain); fmt.Sprintf("%x", sum) != "ba21a6597347e5a0c97d13f5773c795f90db2938d57f3e8641f208fd54ef303b" {
++		t.Fatal("head of TestHybridHeadVector changed")
++	}
++	ws := newHybridWitnesses(t, 3)
++	ss := []note.Signer{s}
++	vs := []note.Verifier{lv}
++	for _, w := range ws {
++		ss = append(ss, w.signer)
++		vs = append(vs, w.verifier)
++	}
++	cosigned := sign(t, h, ss...)
++	for name, want := range map[string][]byte{"hybrid-head.note": plain, "hybrid-head-cosigned.note": cosigned} {
++		p := filepath.Join("testdata", name)
++		if *writeVectors {
++			if err := os.WriteFile(p, want, 0o644); err != nil {
++				t.Fatal(err)
++			}
++			continue
++		}
++		got, err := os.ReadFile(p)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !bytes.Equal(got, want) {
++			t.Fatalf("%s differs from the head signed now", name)
++		}
++		n, err := note.Open(got, note.VerifierList(vs...))
++		if err != nil || n.Text != string(mustText(t, h)) {
++			t.Fatalf("%s: %v", name, err)
++		}
++	}
++	got, err := OpenHeadForm(cosigned, note.VerifierList(vs...), true)
++	if err != nil || len(got.Sigs) != 4 {
++		t.Fatalf("cosigned vector: %v", err)
++	}
++	if q := quorum(got.Sigs, vs[1:]); q != 3 {
++		t.Fatalf("cosigned vector counts %d witnesses", q)
++	}
++}
++
++func mustText(t testing.TB, h *Head) []byte {
++	t.Helper()
++	b, err := h.Text()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++// longSigner signs with a signature line of n bytes under a key that no
++// verifier knows: note.Open drops the line, so the note stays valid, but
++// it is long.
++type longSigner struct{ n int }
++
++func (s longSigner) Name() string                { return "unknown.example/long" }
++func (s longSigner) KeyHash() uint32             { return 0x62626262 }
++func (s longSigner) Sign([]byte) ([]byte, error) { return bytes.Repeat([]byte{0x62}, s.n), nil }
++
++// TestEd25519HeadTooLong (review 62-2 N2): under an Ed25519 pin a validly
++// signed head above MaxHeadNote (a long line of an unknown key) in
++// heads/<n>.sig is too long wherever it is read: Head (headLines), a
++// client Refresh (openHead), SignHead (headReader.read of the published
++// head; Append does not read heads/) and PublishHead (the note itself).
++// The limit comes from the pin, never from the size of the file.
++func TestEd25519HeadTooLong(t *testing.T) {
++	e := newEnv(t, 1, 1)
++	h := e.headOf(e.now.UnixMilli())
++	h.Note = sign(t, h, append(e.all(), longSigner{20 << 10})...)
++	if len(h.Note) <= MaxHeadNote || len(h.Note) > MaxHeadNoteHybrid {
++		t.Fatalf("note of %d bytes", len(h.Note))
++	}
++	if _, err := OpenHeadForm(h.Note, e.known(), true); err != nil {
++		t.Fatalf("the long note is valid in itself: %v", err)
++	}
++	tooLong := func(what string, err error) {
++		t.Helper()
++		if err == nil || !(strings.Contains(err.Error(), "too long") || strings.Contains(err.Error(), "too large")) {
++			t.Errorf("%s of a head of %d bytes under an Ed25519 pin: %v", what, len(h.Note), err)
++		}
++	}
++	op, err := Open(e.serverOptions())
++	if err != nil {
++		t.Fatal(err)
++	}
++	// PublishHead refuses the note itself.
++	err = op.(Operator).PublishHead(h)
++	tooLong("PublishHead", err)
++	if !errors.Is(err, ErrHead) {
++		t.Errorf("PublishHead: %v", err)
++	}
++	// The same note written to heads/<n>.sig by someone with write access.
++	if err := store.WriteFileAtomic(e.path(HeadPath(h.Size)), h.Note); err != nil {
++		t.Fatal(err)
++	}
++	_, err = op.Head()
++	tooLong("Head", err)
++	if !errors.Is(err, ErrHead) {
++		t.Errorf("Head: %v", err)
++	}
++	c, _ := e.client()
++	_, err = c.Refresh(e.now)
++	tooLong("client Refresh", err)
++	// Head of the client log reads the file with the limit of its pin
++	// (fileLog.openHead), before any Verifier check.
++	_, err = c.Head()
++	tooLong("client Head", err)
++	if !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "too large") {
++		t.Errorf("client Head: %v", err)
++	}
++	_, err = op.(Operator).SignHead(e.signer, e.now.Add(time.Hour))
++	tooLong("SignHead", err)
++	// Append does not read heads/: it works on.
++	if _, err := op.Append(KindAddress, e.addr(t, "a@example.org", newMbx(t), t0, 1)); err != nil {
++		t.Fatalf("Append: %v", err)
++	}
++}
++
++// TestQuorumAfterOpen (review 62-1 H2): Open keeps its own copy of
++// Options.Witnesses. A caller that puts a witness with a shared Ed25519
++// part into the slice it passed after Open changes nothing: the second
++// line is no witness of the log, the quorum of 2 is not reached. And
++// PublishHead counts each part once even with such a working copy.
++func TestQuorumAfterOpen(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	e.ws = newHybridWitnesses(t, 2)
++	e.min = 2
++	opts := hServerOptions(e)
++	wv := opts.Witnesses
++	l, err := Open(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a := hybridWitnessKey(t, "0")
++	c := hybridWitnessKey(t, "c")
++	shared := &keys.HybridPrivateKey{Ed25519: a.Ed25519, MLDSA: c.MLDSA}
++	cs, err := NewHybridWitnessSigner("witness-c", shared)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cv, err := NewHybridWitnessVerifier("witness-c", shared.Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	wv[1] = cv // changed after Open
++	h := e.headOf(e.now.UnixMilli())
++	hd := *h
++	hd.Note = sign(t, h, e.signer, e.ws[0].signer, cs)
++	if err := l.(Operator).PublishHead(&hd); !errors.Is(err, ErrWitness) {
++		t.Fatalf("witness put into Options.Witnesses after Open: %v", err)
++	}
++	// The quorum of PublishHead counts each part once even in a working
++	// copy that Open did not check (white box, defence in depth: Open
++	// refuses such a set, so only a change inside the package gets
++	// there).
++	wb, err := Open(hServerOptions(e))
++	if err != nil {
++		t.Fatal(err)
++	}
++	wb.(*operatorLog).opts.Witnesses[1] = cv
++	if err := wb.(Operator).PublishHead(&hd); !errors.Is(err, ErrWitness) {
++		t.Fatalf("shared Ed25519 part counted twice by PublishHead: %v", err)
++	}
++	// The copy still holds the witnesses checked at Open.
++	hd.Note = sign(t, h, e.signer, e.ws[0].signer, e.ws[1].signer)
++	if err := l.(Operator).PublishHead(&hd); err != nil {
++		t.Fatalf("witnesses of Open: %v", err)
++	}
++}
++
++// TestHybridHeadLimitMerge (review 62-1 N1, 62-2 N3): PublishHead merges
++// the lines of the stored hybrid head above MaxHeadNote of the same text
++// (operator.go, prev of the same size), and RepairTree moves a revoked
++// hybrid head above MaxHeadNote aside with the limit of the form.
++func TestHybridHeadLimitMerge(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	tr := e.tree()
++	h, ws := bigHybridHead(t, e, tr.Size, e.now.UnixMilli())
++	h.Hash = tr.Hash
++	e.ws = ws
++	e.min = MaxWitnesses/2 + 1
++	opts := hServerOptions(e)
++	opts.Origin = h.Origin
++	l, err := Open(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	op := l.(Operator)
++	// First the log and nine witnesses (the quorum), then the log and
++	// the other seven, below the quorum alone: the stored note (above
++	// MaxHeadNote) is merged, not dropped.
++	first := []note.Signer{e.signer}
++	for _, w := range ws[:9] {
++		first = append(first, w.signer)
++	}
++	h.Note = sign(t, h, first...)
++	if len(h.Note) <= MaxHeadNote {
++		t.Fatalf("first head of %d bytes", len(h.Note))
++	}
++	if err := op.PublishHead(h); err != nil {
++		t.Fatal(err)
++	}
++	second := []note.Signer{e.signer}
++	for _, w := range ws[9:] {
++		second = append(second, w.signer)
++	}
++	h2 := *h
++	h2.Note = sign(t, h, second...)
++	if err := op.PublishHead(&h2); err != nil {
++		t.Fatal(err)
++	}
++	got, err := op.Head()
++	if err != nil || len(got.Sigs) != 1+MaxWitnesses {
++		n := 0
++		if got != nil {
++			n = len(got.Sigs)
++		}
++		t.Fatalf("merged head keeps %d lines: %v", n, err)
++	}
++	// A revoked hybrid head above MaxHeadNote: signed at T by ingest
++	// generation 1, which the pin revokes from T on (Options.Revoked),
++	// and written to heads/ past PublishHead. RepairTree reads it with
++	// the limit of the form and moves it aside.
++	T := e.now.Add(time.Hour).UnixMilli()
++	tr = e.tree()
++	rh := &Head{Origin: h.Origin, Size: tr.Size, Hash: tr.Hash, Time: T}
++	all := []note.Signer{e.signer}
++	for _, w := range ws {
++		all = append(all, w.signer)
++	}
++	rh.Note = sign(t, rh, all...)
++	if err := store.WriteFileAtomic(e.path(HeadPath(rh.Size)), rh.Note); err != nil {
++		t.Fatal(err)
++	}
++	opts.Revoked = []Revoked{{Role: roleIngest, Gen: 1, AtSize: tr.Size, AtTime: T}}
++	res, err := RepairTreeResult(opts)
++	if err != nil || len(res.RevokedHeads) != 1 || res.RevokedHeads[0].From != HeadPath(rh.Size) {
++		t.Fatalf("RepairTree with a revoked hybrid head of %d bytes: %+v %v", len(rh.Note), res, err)
++	}
++	moved, err := os.ReadFile(e.path(res.RevokedHeads[0].To))
++	if err != nil || !bytes.Equal(moved, rh.Note) || len(moved) <= MaxHeadNote {
++		t.Fatalf("moved head: %v", err)
++	}
++}
+diff --git a/internal/translog/impl.go b/internal/translog/impl.go
+index c91dfdb..14527c5 100644
+--- a/internal/translog/impl.go
++++ b/internal/translog/impl.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"sync"
+ 	"time"
+ 
+@@ -106,6 +107,10 @@ func Open(opts Options) (Log, error) {
+ 	if opts.Store == nil {
+ 		return nil, fmt.Errorf("%w: no data directory", ErrConsistency)
+ 	}
++	// The log keeps its own copy of the witness verifiers: checkWitnessSet
++	// checks this copy, and a caller that changes the slice it passed
++	// after Open changes nothing in the log (review 62-1 H2).
++	opts.Witnesses = slices.Clone(opts.Witnesses)
+ 	l := &fileLog{st: opts.Store, f: &files{root: opts.Store.Root}, opts: opts, v: opts.Verifier, now: opts.Now}
+ 	if l.v == nil {
+ 		if len(opts.Identities) == 0 {
+@@ -125,7 +130,7 @@ func Open(opts Options) (Log, error) {
+ 			}
+ 		}
+ 		if len(opts.Witnesses) > 0 || opts.MinWitnesses != 0 {
+-			if err := checkWitnessSet(opts.Witnesses, opts.MinWitnesses); err != nil {
++			if err := checkWitnessSet(opts.Witnesses, opts.MinWitnesses, hybridAnchor(opts.Identities)); err != nil {
+ 				return nil, err
+ 			}
+ 		}
+@@ -1147,12 +1152,26 @@ func (l *fileLog) known(logKeys []LogKey) note.Verifiers {
+ 	return vs
+ }
+ 
++// hybrid reports whether the log is opened under a hybrid pin: the
++// identities of Options.Identities (operator) or Verifier.Identities
++// (client), checked at Open (CheckIdentities). It is the form every read
++// of a head takes its limit from (maxHeadNote), never the size of the
++// head.
++func (l *fileLog) hybrid() bool { return hybridAnchor(l.ids) }
++
++// Hybrid (Operator.Hybrid).
++func (l *operatorLog) Hybrid() bool { return l.hybrid() }
++
++// maxHeadNote is the read limit of heads/<n>.sig in the form of the log
++// (MaxHeadNoteFor).
++func (l *fileLog) maxHeadNote() int { return MaxHeadNoteFor(l.hybrid()) }
++
+ func (l *fileLog) openHead(size int64, known note.Verifiers) (*Head, error) {
+-	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
++	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%w: heads/%d.sig: %v", ErrHead, size, err)
+ 	}
+-	h, err := OpenHead(msg, known)
++	h, err := OpenHeadForm(msg, known, l.hybrid())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/translog/log.go b/internal/translog/log.go
+index fc4f2b8..7e3d768 100644
+--- a/internal/translog/log.go
++++ b/internal/translog/log.go
+@@ -138,6 +138,14 @@ type Operator interface {
+ 	// ingest rotation). Whether a line is by the generation that covers
+ 	// the head time is decided by PublishHead, not by this list.
+ 	LogKeys() ([]LogKey, error)
++
++	// Hybrid reports whether the log is opened under a hybrid pin
++	// (Options.Identities, checked at Open; version 1.5): its heads are
++	// read with MaxHeadNoteHybrid, the others with MaxHeadNote (Entwurf
++	// 2.14), and its witnesses are hybrid (checkWitnessSet). The log side
++	// of the server compares it with the form of its configuration
++	// (loghttp.Config.Hybrid).
++	Hybrid() bool
+ }
+ 
+ // Options configures a log on the data directory.
+@@ -230,12 +238,16 @@ type Options struct {
+ 	Origin string
+ 	// Witnesses and MinWitnesses are the server's working copy
+ 	// platform/witnesses.rec (package witness, task 11): the note
+-	// verifiers of its witnesses, each built with NewWitnessVerifier
+-	// (names unique and not LogSignerName, keys unique), and the number
+-	// of distinct cosignatures PublishHead requires. Open of an operator
+-	// log refuses a set that violates CheckQuorum (ErrWitness); without
+-	// witnesses PublishHead returns ErrWitness. Ignored for a client log,
+-	// whose witnesses come from its pin (Verifier.Witnesses).
++	// verifiers of its witnesses, each built from its complete entry
++	// (NewWitnessEntryVerifier: NewWitnessVerifier, or
++	// NewHybridWitnessVerifier for a hybrid witness), all in the form of
++	// the pin (Identities), names unique and not LogSignerName, no part
++	// of a key shared, and the number of distinct cosignatures
++	// PublishHead requires, counted per part of a key (task 62). Open of
++	// an operator log refuses a set that violates CheckQuorum or these
++	// rules (ErrWitness; a witness in the other form also keys.ErrForm);
++	// without witnesses PublishHead returns ErrWitness. Ignored for a
++	// client log, whose witnesses come from its pin (Verifier.Witnesses).
+ 	Witnesses    []note.Verifier
+ 	MinWitnesses int
+ 	// Now is the injected clock. For a client log it takes precedence
+diff --git a/internal/translog/operator.go b/internal/translog/operator.go
+index 4b8cfd4..54283b2 100644
+--- a/internal/translog/operator.go
++++ b/internal/translog/operator.go
+@@ -158,9 +158,15 @@ func verifierList(vs ...note.Verifier) note.Verifiers { return &verifierSet{list
+ 
+ // splitNote splits a signed note into its text (ending in a newline) and
+ // its signature lines (without newline), as note.Open does: the text
+-// ends at the last blank line.
+-func splitNote(msg []byte) ([]byte, [][]byte, error) {
+-	if len(msg) > MaxHeadNote {
++// ends at the last blank line. A note longer than MaxHeadNote is refused
++// before it is split; the log calls splitNoteMax with the limit of its
++// form. splitNote stays only for the existing tests (P6).
++func splitNote(msg []byte) ([]byte, [][]byte, error) { return splitNoteMax(msg, MaxHeadNote) }
++
++// splitNoteMax is splitNote with the limit max, the limit of the log's
++// form (fileLog.maxHeadNote, Entwurf 2.14).
++func splitNoteMax(msg []byte, max int) ([]byte, [][]byte, error) {
++	if len(msg) > max {
+ 		return nil, nil, fmt.Errorf("%w: signed head too long", ErrHead)
+ 	}
+ 	i := bytes.LastIndex(msg, []byte("\n\n"))
+@@ -244,11 +250,11 @@ func (l *fileLog) heads(s *state) *headReader {
+ // server cannot account for).
+ func (r *headReader) read(size int64) (*Head, error) {
+ 	l := r.l
+-	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
++	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%w: heads/%d.sig: %v", ErrConsistency, size, err)
+ 	}
+-	text, lines, err := splitNote(msg)
++	text, lines, err := splitNoteMax(msg, l.maxHeadNote())
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%w: heads/%d.sig is no signed note", ErrConsistency, size)
+ 	}
+@@ -324,11 +330,11 @@ func hasLogSig(sigs []note.Signature) bool {
+ // size with Options.Origin when that is set. Every violation wraps the
+ // error variable class.
+ func (l *fileLog) headLines(size int64, known note.Verifiers, class error) (*Head, []byte, error) {
+-	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
++	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("%w: heads/%d.sig: %v", class, size, err)
+ 	}
+-	text, lines, err := splitNote(msg)
++	text, lines, err := splitNoteMax(msg, l.maxHeadNote())
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("%w: heads/%d.sig is no signed note", class, size)
+ 	}
+@@ -631,7 +637,7 @@ func (o *operatorLog) PublishHead(h *Head) error {
+ 	if l.opts.Origin == "" {
+ 		return fmt.Errorf("%w: no origin configured", ErrHead)
+ 	}
+-	text, lines, err := splitNote(h.Note)
++	text, lines, err := splitNoteMax(h.Note, l.maxHeadNote())
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -690,7 +696,7 @@ func (o *operatorLog) PublishHead(h *Head) error {
+ 		if newest == hd.Size {
+ 			// Keep the cosignatures of the stored head when they are for
+ 			// the same text (merge, one line per key).
+-			if ptext, plines, err := splitNote(prev.Note); err == nil && bytes.Equal(ptext, text) {
++			if ptext, plines, err := splitNoteMax(prev.Note, l.maxHeadNote()); err == nil && bytes.Equal(ptext, text) {
+ 				lines = append(plines, lines...)
+ 			}
+ 		}
+@@ -712,16 +718,17 @@ func (o *operatorLog) PublishHead(h *Head) error {
+ 	if len(logSig) != 1 {
+ 		return fmt.Errorf("%w: no log signature by the generation that covers the head time", ErrHead)
+ 	}
+-	// verifyLines keeps one line per key, and Open refused one key under
+-	// two names (checkWitnessSet), so every line is another witness.
+-	if len(cos) < l.opts.MinWitnesses {
+-		return fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, len(cos), l.opts.MinWitnesses)
++	// verifyLines keeps one line per key, and Open refused a key or a
++	// part of one under two names (checkWitnessSet); quorum counts every
++	// part of a witness key once all the same (2.7, Entwurf 2.10).
++	if got := quorum(cos, l.opts.Witnesses); got < l.opts.MinWitnesses {
++		return fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, got, l.opts.MinWitnesses)
+ 	}
+ 	msg, err := note.Sign(&note.Note{Text: string(text), Sigs: append(logSig, cos...)})
+ 	if err != nil {
+ 		return fmt.Errorf("%w: %v", ErrHead, err)
+ 	}
+-	if len(msg) > MaxHeadNote {
++	if len(msg) > l.maxHeadNote() {
+ 		return fmt.Errorf("%w: signed head too long", ErrHead)
+ 	}
+ 	return logErr("head", store.WriteFileAtomic(l.f.path(HeadPath(hd.Size)), msg))
+@@ -878,7 +885,7 @@ func repairTree(opts Options, res *RepairResult) error {
+ 		}
+ 		h, err := heads.read(size)
+ 		if errors.Is(err, ErrRevokedHead) {
+-			data, rerr := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
++			data, rerr := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
+ 			if rerr != nil {
+ 				return logErr("revoked head", rerr)
+ 			}
+@@ -911,7 +918,7 @@ func repairTree(opts Options, res *RepairResult) error {
+ 	// 5. heads that do not belong to the log under the pin, tiles, keys,
+ 	// tree.rec
+ 	for _, a := range revoked {
+-		to, err := l.f.moveHeadAside(a.size, a.sum)
++		to, err := l.f.moveHeadAsideMax(a.size, a.sum, l.maxHeadNote())
+ 		if err != nil {
+ 			return err
+ 		}
+diff --git a/internal/translog/testdata/hybrid-head-cosigned.note b/internal/translog/testdata/hybrid-head-cosigned.note
+new file mode 100644
+index 0000000..eb352fb
+--- /dev/null
++++ b/internal/translog/testdata/hybrid-head-cosigned.note
+@@ -0,0 +1,9 @@
++gomail-test
++3
++gTVSaoemr8a0QmyQGSjOdHFd9eHs7bTexmAKEQ/923w=
++time 1800000000000
++
++— gomail-log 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
++— witness-0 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
++— witness-1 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
++— witness-2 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
+diff --git a/internal/translog/testdata/hybrid-head.note b/internal/translog/testdata/hybrid-head.note
+new file mode 100644
+index 0000000..08669a7
+--- /dev/null
++++ b/internal/translog/testdata/hybrid-head.note
+@@ -0,0 +1,6 @@
++gomail-test
++3
++gTVSaoemr8a0QmyQGSjOdHFd9eHs7bTexmAKEQ/923w=
++time 1800000000000
++
++— gomail-log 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
+diff --git a/internal/translog/verifier.go b/internal/translog/verifier.go
+index 2513a21..5b0ab00 100644
+--- a/internal/translog/verifier.go
++++ b/internal/translog/verifier.go
+@@ -136,13 +136,6 @@ var ErrRevoked = fmt.Errorf("%w: platform generation revoked by the pin", ErrOrd
+ // "order").
+ var ErrForm = fmt.Errorf("%w: entry not in the form of the pin", ErrOrder)
+ 
+-// ErrHybridWitness: a witness entry (of a pin or of witnesses.rec) with
+-// an ML-DSA key. Until hybrid cosignatures can be verified (task P6,
+-// Entwurf 2.10 "Zwischenstand bis P6", O13), NewWitnessEntryVerifier
+-// refuses it, so that no Ed25519 cosignature ever counts for a hybrid
+-// witness. It wraps ErrWitness.
+-var ErrHybridWitness = fmt.Errorf("%w: hybrid witnesses are not supported yet", ErrWitness)
+-
+ // ErrRevokedHead: a file heads/<size>.sig holds a head of this log and
+ // size whose log signature verifies only with an ingest generation that
+ // the pin revokes for it (field 7, D93): an ingest certificate that is
+@@ -542,12 +535,15 @@ type Verifier struct {
+ 	// audits the entries the new head covers and sets Logged, Until,
+ 	// Revoked and RevokedAt before it calls CheckHead.
+ 	LogKeys []LogKey
+-	// Witnesses are the pinned witness keys (name and Ed25519 key), each
+-	// built with NewWitnessVerifier. Names are unique and differ from
+-	// LogSignerName, and keys are unique (task 07b finding 8: one key
+-	// under two names would count twice towards MinWitnesses). A note
+-	// verifier built otherwise does not reveal its key and is refused
+-	// with ErrWitness.
++	// Witnesses are the pinned witness keys (name and Ed25519 key, and
++	// the ML-DSA-65 key of a hybrid witness), each built with
++	// NewWitnessEntryVerifier (NewWitnessVerifier or
++	// NewHybridWitnessVerifier). Names are unique and differ from
++	// LogSignerName, keys are unique (task 07b finding 8: one key under
++	// two names would count twice towards MinWitnesses), no part of a
++	// hybrid key repeats, and every witness has the form of Identities
++	// (checkWitnessSet). A note verifier built otherwise does not reveal
++	// its key and is refused with ErrWitness.
+ 	Witnesses []note.Verifier
+ 	// MinWitnesses is the number of distinct witnesses that must have
+ 	// cosigned a head (2.7: at least 1; 2 of 3 before real mail). It must
+@@ -589,7 +585,8 @@ type Verifier struct {
+ // CheckHead decides whether h becomes the new reference head. In this
+ // order, failing on the first violation:
+ //
+-//  0. CheckQuorum(MinWitnesses, len(Witnesses)) (ErrWitness),
++//  0. CheckQuorum(MinWitnesses, len(Witnesses)) and the witness rules
++//     of checkWitnessSet, form and no repeated part included (ErrWitness),
+ //     CheckIdentities(Identities, Identity) and CheckRevoked(Revoked,
+ //     Identity.Gen) (ErrPin), and h.Size and
+ //     Last.Size at most MaxTreeSize (ErrHead; ParseHeadText already
+@@ -605,7 +602,10 @@ type Verifier struct {
+ //     identity generation that issued its certificate, h.Time lies
+ //     before that revoked_at_time (D93)
+ //  3. at least MinWitnesses valid signatures by distinct keys in
+-//     Witnesses (ErrWitness); signatures by unknown keys never count
++//     Witnesses (ErrWitness), a signature counting only when no part of
++//     its witness's key counted before (quorum); signatures by unknown
++//     keys never count, and a hybrid witness has only a hybrid verifier,
++//     so its Ed25519 cosignature never counts
+ //  4. h.Time <= Now() + MaxClockSkew (ErrHead)
+ //  5. with Last set: h.Size >= Last.Size and h.Time >= Last.Time
+ //     (ErrConsistency resp. ErrHead); h.Size == Last.Size requires
+@@ -712,7 +712,9 @@ func (v *Verifier) checkSigned(h *Head) ([]note.Signature, error) {
+ 	for _, k := range v.LogKeys {
+ 		known.list = append(known.list, k.Verifier)
+ 	}
+-	if len(h.Note) > MaxHeadNote {
++	// The limit follows from the form of the pinned identities, checked
++	// by checkConfig, never from the size of the head (Entwurf 2.14).
++	if len(h.Note) > MaxHeadNoteFor(hybridAnchor(v.Identities)) {
+ 		return nil, fmt.Errorf("%w: signed head too long", ErrHead)
+ 	}
+ 	n, err := note.Open(h.Note, known)
+@@ -738,19 +740,10 @@ func (v *Verifier) checkSigned(h *Head) ([]note.Signature, error) {
+ 	if !logOK {
+ 		return nil, fmt.Errorf("%w: no log signature by a generation valid at the head's time", ErrHead)
+ 	}
+-	// 3. witness quorum, distinct keys (checkConfig refused one key
+-	// under two names; counting keys keeps it so)
+-	seen := map[string]bool{}
+-	for _, s := range n.Sigs {
+-		for _, w := range v.Witnesses {
+-			if w.Name() == s.Name && w.KeyHash() == s.Hash {
+-				k, _ := witnessKey(w)
+-				seen[string(k)] = true
+-			}
+-		}
+-	}
+-	if len(seen) < v.MinWitnesses {
+-		return nil, fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, len(seen), v.MinWitnesses)
++	// 3. witness quorum, distinct keys (checkConfig refused a key or a
++	// part of one under two names; quorum counts each part once)
++	if got := quorum(n.Sigs, v.Witnesses); got < v.MinWitnesses {
++		return nil, fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, got, v.MinWitnesses)
+ 	}
+ 	// 4. not in the future
+ 	if v.Now == nil {
+@@ -763,11 +756,13 @@ func (v *Verifier) checkSigned(h *Head) ([]note.Signature, error) {
+ }
+ 
+ // checkConfig checks the pinned anchors: the quorum (ErrWitness), the
+-// witnesses (built with NewWitnessVerifier, names unique and not the
+-// log's name, keys unique; ErrWitness), the identity list and the
++// witnesses (checkWitnessSet: built with NewWitnessVerifier or
++// NewHybridWitnessVerifier, names unique and not the log's name, in the
++// form of the identity list, no part of a key repeated; ErrWitness), the
++// identity list and the
+ // revocation list (ErrPin) and the origin (ErrHead).
+ func (v *Verifier) checkConfig() error {
+-	if err := checkWitnessSet(v.Witnesses, v.MinWitnesses); err != nil {
++	if err := checkWitnessSet(v.Witnesses, v.MinWitnesses, hybridAnchor(v.Identities)); err != nil {
+ 		return err
+ 	}
+ 	if err := CheckIdentities(v.Identities, v.Identity); err != nil {
+@@ -781,10 +776,16 @@ func (v *Verifier) checkConfig() error {
+ 
+ // checkWitnessSet checks a witness set with its quorum (ErrWitness):
+ // CheckQuorum, at most MaxWitnesses, every verifier built with
+-// NewWitnessVerifier, names unique and not LogSignerName, keys unique.
+-// The client's pinned set (Verifier) and the operator's working copy
+-// (Options.Witnesses, task 11) follow the same rules.
+-func checkWitnessSet(ws []note.Verifier, min int) error {
++// NewWitnessVerifier or NewHybridWitnessVerifier, names unique and not
++// LogSignerName, and every witness in the form of the log (hybrid for a
++// log with a hybrid pin, Ed25519 otherwise; 2.7 "Alle Zeugen eines Logs
++// haben die Form des Pins", ErrWitness with keys.ErrForm). No part of a
++// witness key repeats: neither the Ed25519 key nor, under a hybrid pin,
++// the ML-DSA-65 key of one witness is a part of another's (2.7,
++// Entwurf 2.10 "Eindeutigkeit hybrider Zeugen"). The client's pinned
++// set (Verifier) and the operator's working copy (Options.Witnesses,
++// task 11) follow the same rules.
++func checkWitnessSet(ws []note.Verifier, min int, hybrid bool) error {
+ 	if err := CheckQuorum(min, len(ws)); err != nil {
+ 		return err
+ 	}
+@@ -799,13 +800,20 @@ func checkWitnessSet(ws []note.Verifier, min int) error {
+ 		if !ok {
+ 			return fmt.Errorf("%w: witness verifier not built with NewWitnessVerifier", ErrWitness)
+ 		}
++		if k.IsHybrid() != hybrid {
++			return fmt.Errorf("%w: %w: witness not in the form of the pin", ErrWitness, keys.ErrForm)
++		}
+ 		for _, o := range ws[:i] {
+ 			if o.Name() == w.Name() {
+ 				return fmt.Errorf("%w: witness names must be unique", ErrWitness)
+ 			}
+-			if ok2, _ := witnessKey(o); bytes.Equal(ok2, k) {
++			ok2, _ := witnessKey(o)
++			if bytes.Equal(ok2.Ed25519, k.Ed25519) {
+ 				return fmt.Errorf("%w: one witness key under two names", ErrWitness)
+ 			}
++			if hybrid && ok2.MLDSA.Equal(k.MLDSA) {
++				return fmt.Errorf("%w: one part of a witness key under two names", ErrWitness)
++			}
+ 		}
+ 	}
+ 	return nil
+@@ -1078,18 +1086,38 @@ func CheckRecordProof(proof tlog.RecordProof, t int64, th tlog.Hash, n int64, le
+ // entry as a pin (field 5) or platform/witnesses.rec lists it: name,
+ // Ed25519 key and the ML-DSA-65 key of a hybrid witness (nil
+ // otherwise). Every site that builds witness verifiers from a pin or
+-// from witnesses.rec uses it (Entwurf 2.10, O13). Until hybrid
+-// cosignatures can be verified (P6) an entry with an ML-DSA key is
+-// refused with ErrHybridWitness: a verifier of its Ed25519 part alone
+-// would count Ed25519 cosignatures of a hybrid witness (3.5 rule 8).
+-// An entry without ML-DSA key gets NewWitnessVerifier.
++// from witnesses.rec uses it (Entwurf 2.10, O13). An entry with an
++// ML-DSA key gets only a hybrid verifier (NewHybridWitnessVerifier),
++// never one of its Ed25519 part alone, so an Ed25519 cosignature of a
++// hybrid witness never counts (3.5 rule 8). An entry without ML-DSA key
++// gets NewWitnessVerifier.
+ func NewWitnessEntryVerifier(name string, pub ed25519.PublicKey, pubMLDSA *mldsa.PublicKey) (note.Verifier, error) {
+ 	if pubMLDSA != nil {
+-		return nil, ErrHybridWitness
++		return NewHybridWitnessVerifier(name, &keys.HybridPublicKey{Ed25519: pub, MLDSA: pubMLDSA})
+ 	}
+ 	return NewWitnessVerifier(name, pub)
+ }
+ 
++// NewHybridWitnessVerifier returns the note verifier of a hybrid witness
++// key (name, Ed25519 and ML-DSA-65 key): the key hash over the hybrid
++// note key (NoteAlgHybrid with NoteHybridID), and only hybrid signatures
++// under keys.DomainNote verify. The verifier keeps both parts of the
++// key, so that checkWitnessSet can refuse a part under two names and the
++// quorum counts each part once (2.7, Entwurf 2.10).
++func NewHybridWitnessVerifier(name string, pub *keys.HybridPublicKey) (note.Verifier, error) {
++	if name == LogSignerName {
++		return nil, fmt.Errorf("%w: a witness cannot use the log's name", ErrWitness)
++	}
++	if pub == nil {
++		return nil, fmt.Errorf("%w: no witness key", ErrWitness)
++	}
++	v, err := newHybridNoteVerifier(name, pub)
++	if err != nil {
++		return nil, fmt.Errorf("%w: %v", ErrWitness, err)
++	}
++	return &witnessVerifier{Verifier: v, pub: append(ed25519.PublicKey(nil), pub.Ed25519...), ml: pub.MLDSA}, nil
++}
++
+ // NewWitnessVerifier returns the note verifier of a witness key (name
+ // and Ed25519 public key as in witnesses.rec and the pin) of a witness
+ // that is not hybrid; entries of a pin or of witnesses.rec go through
+@@ -1111,17 +1139,63 @@ func NewWitnessVerifier(name string, pub ed25519.PublicKey) (note.Verifier, erro
+ 	return &witnessVerifier{Verifier: v, pub: append(ed25519.PublicKey(nil), pub...)}, nil
+ }
+ 
+-// witnessVerifier is a note verifier of a witness that knows its key.
++// witnessVerifier is a note verifier of a witness that knows its key:
++// the Ed25519 key, and the ML-DSA-65 key of a hybrid witness (nil
++// otherwise, then the verifier is the Ed25519 one of note).
+ type witnessVerifier struct {
+ 	note.Verifier
+ 	pub ed25519.PublicKey
++	ml  *mldsa.PublicKey
+ }
+ 
+-// witnessKey returns the key of a verifier built with NewWitnessVerifier.
+-func witnessKey(v note.Verifier) (ed25519.PublicKey, bool) {
++// witnessKey returns the key of a verifier built with NewWitnessVerifier
++// or NewHybridWitnessVerifier, in its form: hybrid (MLDSA set) for a
++// hybrid witness, Ed25519 alone otherwise.
++func witnessKey(v note.Verifier) (keys.SignerKey, bool) {
+ 	w, ok := v.(*witnessVerifier)
+ 	if !ok || w == nil || len(w.pub) != ed25519.PublicKeySize {
+-		return nil, false
++		return keys.SignerKey{}, false
++	}
++	if w.ml != nil && len(w.ml.Bytes()) != keys.MLDSAPublicKeySize {
++		return keys.SignerKey{}, false
++	}
++	return keys.SignerKey{Ed25519: w.pub, MLDSA: w.ml}, true
++}
++
++// quorum returns the number of distinct witnesses of ws with a signature
++// in sigs (signatures verified before, matched to their witness by name
++// and key hash). A signature counts only when neither the Ed25519 nor
++// the ML-DSA-65 part of its witness's key has been counted already (2.7,
++// Entwurf 2.10 "Eindeutigkeit hybrider Zeugen"): counting the combined
++// key instead would let one Ed25519 key with two ML-DSA keys count
++// twice. checkWitnessSet refuses such a set before; quorum does not rely
++// on it. A verifier that does not reveal its key never counts.
++func quorum(sigs []note.Signature, ws []note.Verifier) int {
++	ed := map[string]bool{}
++	ml := map[string]bool{}
++	n := 0
++	for _, s := range sigs {
++		for _, w := range ws {
++			if w == nil || w.Name() != s.Name || w.KeyHash() != s.Hash {
++				continue
++			}
++			k, ok := witnessKey(w)
++			if !ok {
++				continue
++			}
++			var m string
++			if k.IsHybrid() {
++				m = string(k.MLDSA.Bytes())
++			}
++			if ed[string(k.Ed25519)] || m != "" && ml[m] {
++				continue
++			}
++			ed[string(k.Ed25519)] = true
++			if m != "" {
++				ml[m] = true
++			}
++			n++
++		}
+ 	}
+-	return w.pub, true
++	return n
+ }
+diff --git a/internal/witness/client.go b/internal/witness/client.go
+index dc5aae2..024ec49 100644
+--- a/internal/witness/client.go
++++ b/internal/witness/client.go
+@@ -32,7 +32,7 @@ func (w *Witness) Poll(ctx context.Context) error {
+ 	if st.Fork {
+ 		return w.fail("state", ErrFork)
+ 	}
+-	body, status, err := w.get(ctx, w.url(PathHead, ""), translog.MaxHeadNote)
++	body, status, err := w.get(ctx, w.url(PathHead, ""), int64(w.maxHead()))
+ 	if err != nil {
+ 		return w.fail("fetch head", err)
+ 	}
+diff --git a/internal/witness/hybrid60_test.go b/internal/witness/hybrid60_test.go
+index 4852965..8580c2e 100644
+--- a/internal/witness/hybrid60_test.go
++++ b/internal/witness/hybrid60_test.go
+@@ -14,7 +14,7 @@ import (
+ 
+ // Task 60 (P3b): witnesses.rec carries field 3 (the ML-DSA-65 key of a
+ // hybrid witness); a list is hybrid entirely or not at all, no part of a
+-// key repeats, and until P6 a hybrid key gives no verifier.
++// key repeats, and (since P6) a hybrid key gives only a hybrid verifier.
+ 
+ func mlKey(t testing.TB, label string) *mldsa.PublicKey {
+ 	t.Helper()
+@@ -91,11 +91,15 @@ func TestWitnessesHybrid(t *testing.T) {
+ 	if !a.Same(Key{Name: a.Name, Pub: bytes.Clone(a.Pub), PubMLDSA: mlKey(t, "1")}) || !ed.List[0].Same(Key{Name: "w1", Pub: edKey(1)}) {
+ 		t.Fatal("Same of equal keys")
+ 	}
+-	// Until P6 a hybrid witness has no verifier, not even of its
+-	// Ed25519 part.
+-	if _, err := a.Verifier(); !errors.Is(err, translog.ErrHybridWitness) {
++	// Since P6 a hybrid witness has a hybrid verifier only, never one of
++	// its Ed25519 part.
++	hv, err := a.Verifier()
++	if err != nil {
+ 		t.Fatalf("Verifier of a hybrid witness: %v", err)
+ 	}
++	if edv, err := translog.NewWitnessVerifier(a.Name, a.Pub); err != nil || edv.KeyHash() == hv.KeyHash() {
++		t.Fatalf("Verifier of a hybrid witness in Ed25519 form: %v", err)
++	}
+ 	v, err := ed.List[0].Verifier()
+ 	if err != nil {
+ 		t.Fatal(err)
+diff --git a/internal/witness/hybrid62_test.go b/internal/witness/hybrid62_test.go
+new file mode 100644
+index 0000000..ae9cd94
+--- /dev/null
++++ b/internal/witness/hybrid62_test.go
+@@ -0,0 +1,529 @@
++package witness
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"golang.org/x/mod/sumdb/note"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++)
++
++// Task 62 (P6): hybrid witness keys (KeygenHybrid, the private and the
++// public line with 0xff and the identifier, canonical base64, the hash
++// over the public key), one form for all --log-key equal to the form of
++// the own key, hybrid cosignatures, and the limit of heads by the form
++// of the own key.
++
++// seedReader returns 64 bytes of fixed seeds for KeygenHybrid.
++func seedReader(label string) *bytes.Reader {
++	a := sha256.Sum256([]byte("task 62 ed25519 " + label))
++	b := sha256.Sum256([]byte("task 62 mldsa65 " + label))
++	return bytes.NewReader(append(a[:], b[:]...))
++}
++
++// hybridLogKey returns a hybrid log key from fixed seeds, its signer and
++// its public line.
++func hybridLogKey(t testing.TB, label string) (*keys.HybridPrivateKey, note.Signer, string) {
++	t.Helper()
++	a := sha256.Sum256([]byte("task 62 log ed25519 " + label))
++	b := sha256.Sum256([]byte("task 62 log mldsa65 " + label))
++	ml, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), b[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	k := &keys.HybridPrivateKey{Ed25519: ed25519.NewKeyFromSeed(a[:]), MLDSA: ml}
++	s, err := translog.NewHybridLogSigner(k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	line, err := HybridVerifierKey(translog.LogSignerName, k.Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k, s, line
++}
++
++// recode returns line with its key data replaced by data (canonical
++// base64) and, with rehash, the hash computed for name over data.
++func recode(line string, data []byte, rehash bool) string {
++	p := strings.SplitN(line, "+", 3)
++	if rehash {
++		p[1] = fmt.Sprintf("%08x", translog.NoteKeyHash(p[0], data))
++	}
++	return p[0] + "+" + p[1] + "+" + base64.StdEncoding.EncodeToString(data)
++}
++
++func keyData(t testing.TB, line string) []byte {
++	t.Helper()
++	p := strings.SplitN(line, "+", 3)
++	b, err := base64.StdEncoding.DecodeString(p[2])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++func TestKeygenHybrid(t *testing.T) {
++	dir := t.TempDir()
++	p := filepath.Join(dir, "w.key")
++	vkey, err := KeygenHybrid("witness.example/h", p, seedReader("a"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	fi, err := os.Stat(p)
++	if err != nil || fi.Mode().Perm() != 0o600 {
++		t.Fatalf("mode %v", fi.Mode())
++	}
++	data := readFile(t, p)
++	line := strings.TrimSuffix(string(data), "\n")
++	if !strings.HasPrefix(line, "PRIVATE+KEY+witness.example/h+") || bytes.Count(data, []byte("\n")) != 1 || len(line) > 214 {
++		t.Fatalf("key file %q", data)
++	}
++	priv := keyData(t, strings.TrimPrefix(line, "PRIVATE+KEY+"))
++	sa := sha256.Sum256([]byte("task 62 ed25519 a"))
++	sb := sha256.Sum256([]byte("task 62 mldsa65 a"))
++	want := append(append(append([]byte{0xff}, translog.NoteHybridID...), sa[:]...), sb[:]...)
++	if len(priv) != 95 || !bytes.Equal(priv, want) {
++		t.Fatal("private key data: 0xff, identifier, Ed25519 seed, ML-DSA seed")
++	}
++	name, pub, err := ParseHybridVerifierKey(vkey)
++	if err != nil || name != "witness.example/h" {
++		t.Fatalf("public line: %v", err)
++	}
++	pd := keyData(t, vkey)
++	if len(pd) != 2015 || pd[0] != 0xff || string(pd[1:31]) != translog.NoteHybridID || !bytes.Equal(pd, translog.HybridNoteKey(pub)) {
++		t.Fatal("public key data")
++	}
++	// The hash of both lines is the key hash over the public key.
++	h := fmt.Sprintf("%08x", translog.NoteKeyHash(name, pd))
++	if strings.Split(vkey, "+")[1] != h || strings.Split(line, "+")[3] != h {
++		t.Fatal("hash of the lines is not over the public key")
++	}
++	signer, own, hybrid, err := loadKeyForm(p)
++	if err != nil || !hybrid {
++		t.Fatalf("loadKeyForm: %v", err)
++	}
++	v, err := translog.NewHybridWitnessVerifier(name, pub)
++	if err != nil || own.KeyHash() != v.KeyHash() || signer.KeyHash() != v.KeyHash() || own.Name() != name {
++		t.Fatal("loaded key differs from the printed line")
++	}
++	msg, err := note.Sign(&note.Note{Text: "x\n"}, signer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := note.Open(msg, note.VerifierList(v)); err != nil {
++		t.Fatal(err)
++	}
++	// Line lengths of Entwurf 2.10: 2,699 to 2,762 characters for names of
++	// 1 to 64 bytes.
++	for _, n := range []string{"a", strings.Repeat("n", MaxName)} {
++		l, err := HybridVerifierKey(n, pub)
++		if err != nil || len(l) != len(n)+2+8+2688 {
++			t.Fatalf("line of a name of %d bytes: %d (%v)", len(n), len(l), err)
++		}
++	}
++	// Deterministic with a given reader, never replaced, names as Keygen.
++	again, err := KeygenHybrid("witness.example/h", filepath.Join(dir, "w2.key"), seedReader("a"))
++	if err != nil || again != vkey {
++		t.Fatal("reader not used")
++	}
++	if _, err := KeygenHybrid("other", p, nil); !errors.Is(err, ErrKey) || !errors.Is(err, store.ErrExists) {
++		t.Fatalf("replaced: %v", err)
++	}
++	for _, n := range []string{"", "a b", "a+b", translog.LogSignerName, strings.Repeat("n", MaxName+1)} {
++		if _, err := KeygenHybrid(n, filepath.Join(dir, "n.key"), nil); !errors.Is(err, ErrKey) {
++			t.Fatalf("name %q: %v", n, err)
++		}
++	}
++	if _, err := KeygenHybrid("a", filepath.Join(dir, "short.key"), bytes.NewReader(make([]byte, 63))); !errors.Is(err, ErrKey) {
++		t.Fatal("short randomness")
++	}
++	// Keygen stays Ed25519 (algorithm byte 1).
++	ev, err := Keygen("e", filepath.Join(dir, "e.key"), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if d := keyData(t, ev); len(d) != 33 || d[0] != 1 {
++		t.Fatal("Keygen is not Ed25519")
++	}
++	if _, _, hybrid, err := loadKeyForm(filepath.Join(dir, "e.key")); err != nil || hybrid {
++		t.Fatalf("Ed25519 key file: %v", err)
++	}
++}
++
++// TestHybridKeyLines: public and private lines with non-canonical
++// base64, a wrong hash, a wrong identifier, a wrong algorithm byte or a
++// wrong length are refused (ErrKey; the algorithm byte with
++// keys.ErrForm).
++func TestHybridKeyLines(t *testing.T) {
++	dir := t.TempDir()
++	kf := filepath.Join(dir, "w.key")
++	vkey, err := KeygenHybrid("w", kf, seedReader("b"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	pd := keyData(t, vkey)
++	// 2,015 bytes end with one "="; the two bits before it are unused.
++	b64 := strings.SplitN(vkey, "+", 3)[2]
++	if !strings.HasSuffix(b64, "=") || strings.HasSuffix(b64, "==") {
++		t.Fatal("padding of the public line")
++	}
++	last := strings.IndexByte(base64Alphabet, b64[len(b64)-2])
++	nonCanon := vkey[:len(vkey)-2] + string(base64Alphabet[last|1]) + "="
++	if last&1 != 0 {
++		nonCanon = vkey[:len(vkey)-2] + string(base64Alphabet[last&^1]) + "="
++	}
++	if dec := keyData(t, nonCanon); !bytes.Equal(dec, pd) {
++		t.Fatal("test line does not decode to the same key")
++	}
++	otherID := bytes.Clone(pd)
++	otherID[5] ^= 1
++	lastID := bytes.Clone(pd)
++	lastID[len(translog.NoteHybridID)] ^= 1 // the last byte of the identifier
++	parts := strings.SplitN(vkey, "+", 3)
++	rehashed := func(name string) string {
++		return fmt.Sprintf("%s+%08x+%s", name, translog.NoteKeyHash(name, pd), parts[2])
++	}
++	edLine, err := note.NewEd25519VerifierKey("w", pd[31:63])
++	if err != nil {
++		t.Fatal(err)
++	}
++	for name, c := range map[string]struct {
++		line string
++		form bool
++	}{
++		"non-canonical base64":   {nonCanon, false},
++		"no padding":             {strings.TrimSuffix(vkey, "="), false},
++		"wrong hash":             {parts[0] + "+00000000+" + parts[2], false},
++		"upper-case hash":        {parts[0] + "+" + strings.ToUpper(parts[1]) + "+" + parts[2], false},
++		"short hash":             {parts[0] + "+" + parts[1][:7] + "+" + parts[2], false},
++		"other identifier":       {recode(vkey, otherID, true), false},
++		"other identifier, hash": {recode(vkey, otherID, false), false},
++		"one byte more":          {recode(vkey, append(bytes.Clone(pd), 0), true), false},
++		"one byte less":          {recode(vkey, pd[:len(pd)-1], true), false},
++		"algorithm byte 1":       {edLine, true},
++		"hybrid alg, Ed25519":    {recode(vkey, append([]byte{0xff}, pd[31:63]...), true), false},
++		"name with space":        {"a b+" + parts[1] + "+" + parts[2], false},
++		"name with space, hash":  {rehashed("a b"), false},
++		"name too long, hash":    {rehashed(strings.Repeat("n", MaxName+1)), false},
++		"newline in base64":      {parts[0] + "+" + parts[1] + "+" + parts[2][:100] + "\n" + parts[2][100:], false},
++		"last identifier byte":   {recode(vkey, lastID, true), false},
++		"empty":                  {"", false},
++	} {
++		if strings.ToUpper(parts[1]) == parts[1] && name == "upper-case hash" {
++			continue // no letters in this hash
++		}
++		_, _, err := ParseHybridVerifierKey(c.line)
++		if !errors.Is(err, ErrKey) || errors.Is(err, keys.ErrForm) != c.form {
++			t.Errorf("public line, %s: %v", name, err)
++		}
++	}
++	if _, _, err := ParseHybridVerifierKey(vkey); err != nil {
++		t.Fatal(err)
++	}
++
++	// Private lines.
++	line := strings.TrimSuffix(string(readFile(t, kf)), "\n")
++	pp := strings.SplitN(line, "+", 5)
++	sd := keyData(t, strings.Join(pp[2:], "+"))
++	priv := func(hash string, data []byte) string {
++		return "PRIVATE+KEY+w+" + hash + "+" + base64.StdEncoding.EncodeToString(data)
++	}
++	seedHash := fmt.Sprintf("%08x", translog.NoteKeyHash("w", sd))
++	otherSeedID := bytes.Clone(sd)
++	otherSeedID[1] ^= 1
++	lastSeedID := bytes.Clone(sd)
++	lastSeedID[len(translog.NoteHybridID)] ^= 1
++	_, hpub, err := ParseHybridVerifierKey(vkey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pubHash := func(name string) string {
++		return fmt.Sprintf("%08x", translog.NoteKeyHash(name, translog.HybridNoteKey(hpub)))
++	}
++	privB64 := pp[4]
++	lastP := strings.IndexByte(base64Alphabet, privB64[len(privB64)-2])
++	nonCanonPriv := line[:len(line)-2] + string(base64Alphabet[lastP^1]) + "="
++	for name, content := range map[string]string{
++		"hash over the seeds":   priv(seedHash, sd),
++		"wrong hash":            priv("00000000", sd),
++		"other identifier":      priv(pp[3], otherSeedID),
++		"one byte more":         priv(pp[3], append(bytes.Clone(sd), 0)),
++		"one byte less":         priv(pp[3], sd[:len(sd)-1]),
++		"non-canonical base64":  nonCanonPriv,
++		"log name":              "PRIVATE+KEY+" + translog.LogSignerName + "+" + pp[3] + "+" + pp[4],
++		"upper-case hash":       "PRIVATE+KEY+w+" + strings.ToUpper(pp[3]) + "+" + pp[4],
++		"name with space, hash": "PRIVATE+KEY+a b+" + pubHash("a b") + "+" + pp[4],
++		"newline in base64":     "PRIVATE+KEY+w+" + pp[3] + "+" + pp[4][:50] + "\n" + pp[4][50:],
++		"last identifier byte":  priv(pp[3], lastSeedID),
++	} {
++		if name == "upper-case hash" && strings.ToUpper(pp[3]) == pp[3] {
++			continue
++		}
++		if name == "non-canonical base64" && !bytes.Equal(keyData(t, strings.Join(strings.SplitN(content, "+", 5)[2:], "+")), sd) {
++			t.Fatal("test line does not decode to the same seeds")
++		}
++		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "_"))
++		if err := os.WriteFile(p, []byte(content+"\n"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if _, _, _, err := loadKeyForm(p); !errors.Is(err, ErrKey) {
++			t.Errorf("private line, %s: %v", name, err)
++		}
++	}
++}
++
++const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
++
++// TestLogKeyForm: all --log-key in one form, the form of the witness's
++// own key (Entwurf 2.10 "Eine Form je Log"); a hybrid --log-key is read
++// as a hybrid line and verifies only in hybrid form.
++func TestLogKeyForm(t *testing.T) {
++	_, _, hline := hybridLogKey(t, "1")
++	_, _, hline2 := hybridLogKey(t, "2")
++	edLog := newTestLog(t, "e")
++	if _, _, err := logVerifiers([]string{hline, edLog.vkey}); !errors.Is(err, ErrKey) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("hybrid and Ed25519 log keys: %v", err)
++	}
++	if _, _, err := logVerifiers([]string{edLog.vkey, hline}); !errors.Is(err, ErrKey) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("Ed25519 and hybrid log keys: %v", err)
++	}
++	vs, hybrid, err := logVerifiers([]string{hline, hline2})
++	if err != nil || !hybrid {
++		t.Fatalf("two hybrid log keys: %v", err)
++	}
++	if _, _, err := logVerifiers([]string{hline, hline}); !errors.Is(err, ErrKey) {
++		t.Fatalf("hybrid log key given twice: %v", err)
++	}
++	if _, hybrid, err := logVerifiers([]string{edLog.vkey}); err != nil || hybrid {
++		t.Fatalf("Ed25519 log key: %v", err)
++	}
++	// A hybrid line with a witness name is no log key.
++	wl, err := KeygenHybrid("w", filepath.Join(t.TempDir(), "w.key"), seedReader("c"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := logVerifiers([]string{wl}); !errors.Is(err, ErrKey) {
++		t.Fatalf("hybrid line of a witness as log key: %v", err)
++	}
++	// The hybrid log verifier is that of translog.
++	k, _, _ := hybridLogKey(t, "1")
++	ref, err := translog.NewHybridLogVerifier(k.Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if v, err := vs.Verifier(translog.LogSignerName, ref.KeyHash()); err != nil || v.KeyHash() != ref.KeyHash() {
++		t.Fatalf("hybrid log verifier: %v", err)
++	}
++
++	// New: the form of every --log-key equals the form of the own key.
++	f := newFixture(t) // Ed25519 witness
++	cfg := f.config()
++	f.w.Close()
++	cfg.LogKeys = []string{hline}
++	if _, err := New(cfg); !errors.Is(err, ErrKey) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("Ed25519 witness with a hybrid log key: %v", err)
++	}
++	cfg.LogKeys = []string{f.log.vkey, hline}
++	if _, err := New(cfg); !errors.Is(err, ErrKey) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("log keys in two forms: %v", err)
++	}
++	hk := filepath.Join(f.dir, "hybrid.key")
++	if _, err := KeygenHybrid("witness.test", hk, seedReader("d")); err != nil {
++		t.Fatal(err)
++	}
++	cfg.KeyFile = hk
++	cfg.LogKeys = []string{f.log.vkey}
++	if _, err := New(cfg); !errors.Is(err, ErrKey) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("hybrid witness with an Ed25519 log key: %v", err)
++	}
++	cfg.LogKeys = []string{hline, hline2}
++	w, err := New(cfg)
++	if err != nil {
++		t.Fatalf("hybrid witness with hybrid log keys: %v", err)
++	}
++	w.Close()
++}
++
++// hybridFixture is newFixture with a hybrid log key and a hybrid witness
++// key.
++func hybridFixture(t testing.TB) *fixture {
++	t.Helper()
++	f := newFixture(t)
++	f.w.Close()
++	_, s, line := hybridLogKey(t, "fixture")
++	f.log.signer, f.log.vkey = s, line
++	f.key = filepath.Join(f.dir, "hybrid.key")
++	vkey, err := KeygenHybrid("witness.test", f.key, seedReader("fixture"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.vkey = vkey
++	f.state = filepath.Join(f.dir, "hstate")
++	f.w = f.open()
++	return f
++}
++
++// TestHybridCosign: a hybrid witness cosigns a hybrid head with a hybrid
++// cosignature, keeps it across a restart, refuses a head signed by the
++// Ed25519 part of the log key, and reads heads up to MaxHeadNoteHybrid;
++// an Ed25519 witness keeps MaxHeadNote.
++func TestHybridCosign(t *testing.T) {
++	f := hybridFixture(t)
++	f.log.add(t, 3)
++	head := f.log.head(t, 3, f.clk.ms())
++	out, err := f.w.Cosign(head, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	name, pub, err := ParseHybridVerifierKey(f.vkey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	wv, err := translog.NewHybridWitnessVerifier(name, pub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	k, _, _ := hybridLogKey(t, "fixture")
++	lv, err := translog.NewHybridLogVerifier(k.Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	n, err := note.Open(out, note.VerifierList(lv, wv))
++	if err != nil || len(n.Sigs) != 2 || n.Sigs[1].Name != name {
++		t.Fatalf("hybrid cosignature: %v", err)
++	}
++	raw, _ := base64.StdEncoding.DecodeString(n.Sigs[1].Base64)
++	if len(raw) != 4+keys.HybridSignatureSize || binary.BigEndian.Uint32(raw) != wv.KeyHash() {
++		t.Fatal("cosignature line: key hash and hybrid signature")
++	}
++	// Deterministic: the same head gives the same body.
++	if again, err := f.w.Cosign(head, nil); err != nil || !bytes.Equal(again, out) {
++		t.Fatalf("cosignature of the same head: %v", err)
++	}
++	f.restart()
++	if st := f.st(); st.Head == nil || st.Head.Size != 3 {
++		t.Fatal("stored hybrid head not read back")
++	}
++	// The Ed25519 part of the log key signs nothing for the witness.
++	edSigner, err := translog.NewLogSigner(k.Ed25519)
++	if err != nil {
++		t.Fatal(err)
++	}
++	edHead, err := note.Sign(&note.Note{Text: f.log.text(t, 3, f.clk.ms())}, edSigner)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := f.w.Cosign(edHead, nil); !errors.Is(err, ErrSignature) {
++		t.Fatalf("head signed by the Ed25519 part of the log key: %v", err)
++	}
++	// A candidate with 16 hybrid cosignatures of witnesses with names of
++	// 64 bytes, above MaxHeadNote: read by the hybrid witness.
++	var extra []note.Signer
++	for i := 0; i < MaxWitnesses; i++ {
++		a := sha256.Sum256([]byte(fmt.Sprint("big ed ", i)))
++		b := sha256.Sum256([]byte(fmt.Sprint("big ml ", i)))
++		ml, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), b[:])
++		if err != nil {
++			t.Fatal(err)
++		}
++		s, err := translog.NewHybridWitnessSigner(fmt.Sprintf("%02d", i)+strings.Repeat("w", 62),
++			&keys.HybridPrivateKey{Ed25519: ed25519.NewKeyFromSeed(a[:]), MLDSA: ml})
++		if err != nil {
++			t.Fatal(err)
++		}
++		extra = append(extra, s)
++	}
++	f.log.add(t, 1)
++	big := f.log.sign(t, f.log.text(t, 4, f.clk.ms()), extra...)
++	if len(big) <= translog.MaxHeadNote || len(big) > translog.MaxHeadNoteHybrid {
++		t.Fatalf("candidate of %d bytes", len(big))
++	}
++	if _, err := f.w.Cosign(big, f.log.proof(t, 3, 4)); err != nil {
++		t.Fatalf("hybrid candidate of %d bytes: %v", len(big), err)
++	}
++	tooBig := append(bytes.Clone(big), bytes.Repeat([]byte{'x'}, translog.MaxHeadNoteHybrid)...)
++	if _, err := f.w.Cosign(tooBig, nil); !errors.Is(err, ErrProtocol) {
++		t.Fatalf("candidate above MaxHeadNoteHybrid: %v", err)
++	}
++	// Polled over HTTP: the hybrid witness fetches the large candidate
++	// (GET /head with the limit of its form) and posts its cosignature
++	// (the test server accepts the post without verifying it).
++	f.srv.setCandidate(big)
++	f.srv.with(func(s *testServer) {
++		s.cosignHook = func(w http.ResponseWriter) bool { plain(w, http.StatusOK, "stored\n"); return true }
++	})
++	if err := f.w.Poll(t.Context()); err != nil {
++		t.Fatalf("poll of a hybrid candidate of %d bytes: %v", len(big), err)
++	}
++	if f.srv.postCount() != 1 || !bytes.HasPrefix(f.srv.lastPost(), []byte(f.log.text(t, 4, f.clk.ms()))) {
++		t.Fatal("cosignature of the large candidate not posted")
++	}
++
++	// An Ed25519 witness refuses a head above MaxHeadNote for its size.
++	e := newFixture(t)
++	e.log.add(t, 1)
++	eh := append(e.log.head(t, 1, e.clk.ms()), bytes.Repeat([]byte{'x'}, translog.MaxHeadNote)...)
++	if _, err := e.w.Cosign(eh, nil); !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "too long") {
++		t.Fatalf("Ed25519 witness, head above MaxHeadNote: %v", err)
++	}
++}
++
++// longStoredHead appends a valid signature line of an unknown key of n
++// bytes to the stored head of w: note.Open drops the line, so the note
++// stays valid, but it is long.
++func longStoredHead(t testing.TB, w *Witness, n int) {
++	t.Helper()
++	p := w.path(headExt)
++	data := readFile(t, p)
++	line := "— unknown.example/long " + base64.StdEncoding.EncodeToString(append([]byte{0x62, 0x62, 0x62, 0x62}, bytes.Repeat([]byte{0x62}, n)...)) + "\n"
++	if err := os.WriteFile(p, append(data, line...), 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// TestStoredHeadLimit (review 62-2 N4): the stored head is read with the
++// limit of the form of the own key. A valid stored head above
++// MaxHeadNote is ErrState for an Ed25519 witness (fail closed, the
++// limit never comes from the size of the file) and is read back by a
++// hybrid witness.
++func TestStoredHeadLimit(t *testing.T) {
++	f := newFixture(t)
++	f.log.add(t, 3)
++	if _, err := f.w.Cosign(f.log.head(t, 3, f.clk.ms()), nil); err != nil {
++		t.Fatal(err)
++	}
++	longStoredHead(t, f.w, 20<<10)
++	if n := len(readFile(t, f.w.path(headExt))); n <= translog.MaxHeadNote || n > translog.MaxHeadNoteHybrid {
++		t.Fatalf("stored head of %d bytes", n)
++	}
++	f.w.Close()
++	if _, err := New(f.config()); !errors.Is(err, ErrState) {
++		t.Fatalf("Ed25519 witness, stored head above MaxHeadNote: %v", err)
++	}
++
++	h := hybridFixture(t)
++	h.log.add(t, 3)
++	if _, err := h.w.Cosign(h.log.head(t, 3, h.clk.ms()), nil); err != nil {
++		t.Fatal(err)
++	}
++	longStoredHead(t, h.w, 20<<10)
++	h.restart()
++	if st := h.st(); st.Head == nil || st.Head.Size != 3 {
++		t.Fatal("hybrid witness: stored head above MaxHeadNote not read back")
++	}
++}
+diff --git a/internal/witness/key.go b/internal/witness/key.go
+index fd44a5b..23f9331 100644
+--- a/internal/witness/key.go
++++ b/internal/witness/key.go
+@@ -1,7 +1,9 @@
+ package witness
+ 
+ import (
++	"bytes"
+ 	"crypto/ed25519"
++	"crypto/mldsa"
+ 	"crypto/rand"
+ 	"encoding/base64"
+ 	"fmt"
+@@ -46,44 +48,317 @@ func Keygen(name, keyFile string, r io.Reader) (vkey string, err error) {
+ 	return vkey, nil
+ }
+ 
+-// loadKey reads a key file written by Keygen: owner-only rights, at most
+-// MaxKeyFile bytes, exactly one signer key line with a valid witness
+-// name. It returns the signer and the verifier of the same key.
++// Hybrid witness keys (version 1.5, PLAN 2.7, Entwurf 2.10). The key
++// data of a hybrid key line starts with translog.NoteAlgHybrid (0xff),
++// directly followed by the identifier translog.NoteHybridID (30 bytes,
++// compared byte for byte), then
++//
++//	public:  Ed25519 key (32 B) || ML-DSA-65 key (1,952 B)   2,015 bytes in all
++//	private: Ed25519 seed (32 B) || ML-DSA-65 seed (32 B)    95 bytes in all
++//
++// The public line is "<name>+<hash>+<base64>", the private line
++// "PRIVATE+KEY+<name>+<hash>+<base64>". <hash> is in both the key hash of
++// note over the public key (translog.NoteKeyHash with
++// translog.HybridNoteKey), eight lower-case hex digits, never a hash over
++// the seeds. Base64 is the standard encoding with padding; a line is
++// decoded strictly, encoded again and compared with the input, so that
++// there is exactly one spelling of every key, and the hash is computed
++// again and compared. The form of a line is its algorithm byte (the
++// statement of 3.8, last paragraph), never its length.
++const (
++	// hybridPublicKeyData and hybridPrivateKeyData are the sizes of the
++	// key data of a hybrid line.
++	hybridPublicKeyData  = translog.NoteHybridKeySize
++	hybridPrivateKeyData = 1 + len(translog.NoteHybridID) + ed25519.SeedSize + mldsa.PrivateKeySize
++)
++
++// KeygenHybrid creates a hybrid witness key named name (CheckName): an
++// Ed25519 seed and an ML-DSA-65 seed of 32 bytes each, read in this order
++// from r (crypto/rand if nil). It writes the private line
++// "PRIVATE+KEY+<name>+<hash>+<base64(0xff || identifier || Ed25519 seed
++// || ML-DSA seed)>" and one newline to keyFile (0600, exclusive, never
++// replaced: ErrKey wrapping store.ErrExists) and returns the public line
++// (HybridVerifierKey). Keygen stays Ed25519; gomail-witness keygen calls
++// Keygen until P8.
++func KeygenHybrid(name, keyFile string, r io.Reader) (vkey string, err error) {
++	if err := CheckName(name); err != nil {
++		return "", fmt.Errorf("%w: %w", ErrKey, err)
++	}
++	if keyFile == "" {
++		return "", fmt.Errorf("%w: no key file", ErrKey)
++	}
++	if r == nil {
++		r = rand.Reader
++	}
++	data := make([]byte, 0, hybridPrivateKeyData)
++	data = append(data, translog.NoteAlgHybrid)
++	data = append(data, translog.NoteHybridID...)
++	seeds := make([]byte, ed25519.SeedSize+mldsa.PrivateKeySize)
++	defer keys.Wipe(seeds)
++	if _, err := io.ReadFull(r, seeds); err != nil {
++		return "", fmt.Errorf("%w: %v", ErrKey, err)
++	}
++	data = append(data, seeds...)
++	defer keys.Wipe(data)
++	priv, err := hybridKeyFromSeeds(seeds[:ed25519.SeedSize], seeds[ed25519.SeedSize:])
++	if err != nil {
++		return "", err
++	}
++	defer priv.Zero()
++	vkey, err = HybridVerifierKey(name, priv.Public())
++	if err != nil {
++		return "", err
++	}
++	hash := vkey[len(name)+1 : len(name)+9]
++	line := []byte(signerKeyPrefix + name + "+" + hash + "+")
++	line = base64.StdEncoding.AppendEncode(line, data)
++	line = append(line, '\n')
++	defer keys.Wipe(line)
++	if err := store.CreatePrivateFileAtomic(keyFile, line); err != nil {
++		return "", fmt.Errorf("%w: %w", ErrKey, err)
++	}
++	return vkey, nil
++}
++
++// hybridKeyFromSeeds returns the hybrid key of an Ed25519 seed and an
++// ML-DSA-65 seed (the seed xi of FIPS 204).
++func hybridKeyFromSeeds(ed, ml []byte) (*keys.HybridPrivateKey, error) {
++	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), ml)
++	if err != nil {
++		return nil, fmt.Errorf("%w: ML-DSA-65 seed", ErrKey)
++	}
++	return &keys.HybridPrivateKey{Ed25519: ed25519.NewKeyFromSeed(ed), MLDSA: sk}, nil
++}
++
++// HybridVerifierKey returns the public line "<name>+<hash>+<base64>" of
++// the hybrid key pub (see "Hybrid witness keys"): the output of
++// KeygenHybrid and the value of gomail-witness serve --log-key (name
++// translog.LogSignerName) or of a --witness line (P8). name follows
++// note's rule for names; witnesses use CheckName.
++func HybridVerifierKey(name string, pub *keys.HybridPublicKey) (string, error) {
++	if err := checkKeyName(name); err != nil {
++		return "", err
++	}
++	k := translog.HybridNoteKey(pub)
++	if k == nil {
++		return "", fmt.Errorf("%w: not a hybrid key", ErrKey)
++	}
++	return fmt.Sprintf("%s+%08x+%s", name, translog.NoteKeyHash(name, k), base64.StdEncoding.EncodeToString(k)), nil
++}
++
++// checkKeyName reports whether name may stand in a hybrid key line: 1 to
++// MaxName bytes of printable ASCII (0x21 to 0x7e) without "+", the rule
++// of CheckName without its exclusion of translog.LogSignerName (the log
++// key line uses that name).
++func checkKeyName(name string) error {
++	if name == translog.LogSignerName {
++		return nil
++	}
++	if err := CheckName(name); err != nil {
++		return fmt.Errorf("%w: %w", ErrKey, err)
++	}
++	return nil
++}
++
++// splitKeyLine splits "<name>+<hash>+<base64>" into its three fields.
++// The name contains no "+" (checkKeyName), the hash is exactly eight
++// lower-case hex digits; base64 may contain "+".
++func splitKeyLine(line string) (name, hash, b64 string, ok bool) {
++	parts := strings.SplitN(line, "+", 3)
++	if len(parts) != 3 || len(parts[1]) != 8 {
++		return "", "", "", false
++	}
++	for _, c := range parts[1] {
++		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
++			return "", "", "", false
++		}
++	}
++	return parts[0], parts[1], parts[2], true
++}
++
++// decodeKeyData decodes the base64 field of a key line strictly and
++// canonically: standard base64 with padding, no other spelling (the two
++// unused bits of the last group must be zero, Entwurf 2.10).
++func decodeKeyData(b64 string) ([]byte, bool) {
++	raw, err := base64.StdEncoding.Strict().DecodeString(b64)
++	if err != nil || base64.StdEncoding.EncodeToString(raw) != b64 {
++		keys.Wipe(raw)
++		return nil, false
++	}
++	return raw, true
++}
++
++// isHybridLine reports whether the key data of the line "<name>+<hash>+
++// <base64>" starts with the algorithm byte of the hybrid form
++// (translog.NoteAlgHybrid). A line it cannot read is not hybrid; the
++// reader of the Ed25519 form (note) then refuses it as before.
++func isHybridLine(line string) bool {
++	parts := strings.SplitN(line, "+", 3)
++	if len(parts) != 3 {
++		return false
++	}
++	raw, err := base64.StdEncoding.DecodeString(parts[2])
++	defer keys.Wipe(raw)
++	return err == nil && len(raw) > 0 && raw[0] == translog.NoteAlgHybrid
++}
++
++// hybridKeyData checks the algorithm byte and the identifier of the key
++// data raw and returns the bytes after them, which must be exactly size
++// bytes; keys.ErrForm when the algorithm byte is not that of the hybrid
++// form.
++func hybridKeyData(raw []byte, size int) ([]byte, error) {
++	if len(raw) == 0 || raw[0] != translog.NoteAlgHybrid {
++		return nil, fmt.Errorf("%w: %w: not a hybrid key", ErrKey, keys.ErrForm)
++	}
++	id := raw[1:]
++	if len(id) < len(translog.NoteHybridID) || !bytes.Equal(id[:len(translog.NoteHybridID)], []byte(translog.NoteHybridID)) {
++		return nil, fmt.Errorf("%w: unknown identifier of a hybrid key", ErrKey)
++	}
++	rest := id[len(translog.NoteHybridID):]
++	if len(rest) != size {
++		return nil, fmt.Errorf("%w: hybrid key has wrong length", ErrKey)
++	}
++	return rest, nil
++}
++
++// ParseHybridVerifierKey reads a public line of a hybrid key (see
++// "Hybrid witness keys"): "<name>+<hash>+<base64>" with a name of 1 to
++// MaxName bytes of printable ASCII without "+", the hash as eight
++// lower-case hex digits, the key data in canonical base64 (decoded
++// strictly and compared after encoding it again), the algorithm byte
++// 0xff (keys.ErrForm otherwise), the identifier compared byte for byte,
++// then exactly 32 + 1,952 bytes, and the hash computed again. Errors wrap
++// ErrKey. It returns the name and the key; the caller checks the name
++// (CheckName for a witness, translog.LogSignerName for the log key).
++func ParseHybridVerifierKey(vkey string) (string, *keys.HybridPublicKey, error) {
++	name, hash, b64, ok := splitKeyLine(vkey)
++	if !ok {
++		return "", nil, fmt.Errorf("%w: malformed key line", ErrKey)
++	}
++	if err := checkKeyName(name); err != nil {
++		return "", nil, err
++	}
++	raw, ok := decodeKeyData(b64)
++	if !ok {
++		return "", nil, fmt.Errorf("%w: key line not in canonical base64", ErrKey)
++	}
++	rest, err := hybridKeyData(raw, hybridPublicKeyData-1-len(translog.NoteHybridID))
++	if err != nil {
++		return "", nil, err
++	}
++	pub, err := keys.NewHybridPublicKey(rest[:ed25519.PublicKeySize], rest[ed25519.PublicKeySize:])
++	if err != nil {
++		return "", nil, fmt.Errorf("%w: %v", ErrKey, err)
++	}
++	if fmt.Sprintf("%08x", translog.NoteKeyHash(name, raw)) != hash {
++		return "", nil, fmt.Errorf("%w: key hash does not match the key", ErrKey)
++	}
++	return name, pub, nil
++}
++
++// loadHybridKey reads the private line of a hybrid key (see "Hybrid
++// witness keys"): the name a witness name (CheckName), the key data in
++// canonical base64 with the algorithm byte, the identifier and exactly
++// the two seeds, and the hash that of the public key. It returns the
++// hybrid signer and verifier of the key.
++func loadHybridKey(line string) (note.Signer, note.Verifier, error) {
++	name, hash, b64, ok := splitKeyLine(strings.TrimPrefix(line, signerKeyPrefix))
++	if !ok {
++		return nil, nil, fmt.Errorf("%w: malformed signer key", ErrKey)
++	}
++	if err := CheckName(name); err != nil {
++		return nil, nil, fmt.Errorf("%w: %w", ErrKey, err)
++	}
++	raw, ok := decodeKeyData(b64)
++	if !ok {
++		return nil, nil, fmt.Errorf("%w: signer key not in canonical base64", ErrKey)
++	}
++	defer keys.Wipe(raw)
++	seeds, err := hybridKeyData(raw, ed25519.SeedSize+mldsa.PrivateKeySize)
++	if err != nil {
++		return nil, nil, err
++	}
++	priv, err := hybridKeyFromSeeds(seeds[:ed25519.SeedSize], seeds[ed25519.SeedSize:])
++	if err != nil {
++		return nil, nil, err
++	}
++	pub := priv.Public()
++	if fmt.Sprintf("%08x", translog.NoteKeyHash(name, translog.HybridNoteKey(pub))) != hash {
++		priv.Zero()
++		return nil, nil, fmt.Errorf("%w: key hash does not match the key", ErrKey)
++	}
++	signer, err := translog.NewHybridWitnessSigner(name, priv)
++	if err != nil {
++		priv.Zero()
++		return nil, nil, fmt.Errorf("%w: %v", ErrKey, err)
++	}
++	v, err := translog.NewHybridWitnessVerifier(name, pub)
++	if err != nil {
++		priv.Zero()
++		return nil, nil, fmt.Errorf("%w: %v", ErrKey, err)
++	}
++	if v.KeyHash() != signer.KeyHash() {
++		priv.Zero()
++		return nil, nil, fmt.Errorf("%w: key hash does not match the key", ErrKey)
++	}
++	return signer, v, nil
++}
++
++// loadKey is loadKeyForm without the form. New calls loadKeyForm;
++// loadKey stays only for the existing tests (P6).
+ func loadKey(path string) (note.Signer, note.Verifier, error) {
++	signer, v, _, err := loadKeyForm(path)
++	return signer, v, err
++}
++
++// loadKeyForm reads a key file written by Keygen or KeygenHybrid:
++// owner-only rights, at most MaxKeyFile bytes, exactly one signer key
++// line with a valid witness name. It returns the signer and the verifier
++// of the same key and its form: hybrid when the key data of the line
++// starts with the algorithm byte 0xff (loadHybridKey), Ed25519 otherwise
++// (note.NewSigner, as before version 1.5).
++func loadKeyForm(path string) (note.Signer, note.Verifier, bool, error) {
+ 	fi, err := os.Stat(path)
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("%w: %w", ErrKey, err)
++		return nil, nil, false, fmt.Errorf("%w: %w", ErrKey, err)
+ 	}
+ 	if fi.Mode().Perm()&0o077 != 0 {
+-		return nil, nil, fmt.Errorf("%w: rights %04o, the key file must be 0600", ErrKey, fi.Mode().Perm())
++		return nil, nil, false, fmt.Errorf("%w: rights %04o, the key file must be 0600", ErrKey, fi.Mode().Perm())
+ 	}
+ 	data, err := store.ReadFileLimited(path, MaxKeyFile)
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("%w: %w", ErrKey, err)
++		return nil, nil, false, fmt.Errorf("%w: %w", ErrKey, err)
+ 	}
+ 	defer keys.Wipe(data)
+ 	line, ok := strings.CutSuffix(string(data), "\n")
+ 	if !ok || strings.ContainsAny(line, "\r\n") || !strings.HasPrefix(line, signerKeyPrefix) {
+-		return nil, nil, fmt.Errorf("%w: not a note signer key line", ErrKey)
++		return nil, nil, false, fmt.Errorf("%w: not a note signer key line", ErrKey)
++	}
++	if isHybridLine(strings.TrimPrefix(line, signerKeyPrefix)) {
++		signer, v, err := loadHybridKey(line)
++		if err != nil {
++			return nil, nil, false, err
++		}
++		return signer, v, true, nil
+ 	}
+ 	signer, err := note.NewSigner(line)
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("%w: malformed signer key", ErrKey)
++		return nil, nil, false, fmt.Errorf("%w: malformed signer key", ErrKey)
+ 	}
+ 	if err := CheckName(signer.Name()); err != nil {
+-		return nil, nil, fmt.Errorf("%w: %w", ErrKey, err)
++		return nil, nil, false, fmt.Errorf("%w: %w", ErrKey, err)
+ 	}
+ 	// note.NewSigner has checked the form "<name>+<hash>+<data>" and the
+ 	// hash; the name contains no "+" (CheckName), so the key data is the
+ 	// third field. It is the algorithm byte 1 and the Ed25519 seed.
+ 	parts := strings.SplitN(strings.TrimPrefix(line, signerKeyPrefix), "+", 3)
+ 	if len(parts) != 3 {
+-		return nil, nil, fmt.Errorf("%w: malformed signer key", ErrKey)
++		return nil, nil, false, fmt.Errorf("%w: malformed signer key", ErrKey)
+ 	}
+ 	raw, err := base64.StdEncoding.DecodeString(parts[2])
+ 	if err != nil || len(raw) != 1+ed25519.SeedSize || raw[0] != 1 {
+ 		keys.Wipe(raw)
+-		return nil, nil, fmt.Errorf("%w: malformed signer key", ErrKey)
++		return nil, nil, false, fmt.Errorf("%w: malformed signer key", ErrKey)
+ 	}
+ 	priv := ed25519.NewKeyFromSeed(raw[1:])
+ 	pub := priv.Public().(ed25519.PublicKey)
+@@ -91,10 +366,10 @@ func loadKey(path string) (note.Signer, note.Verifier, error) {
+ 	keys.Wipe(priv)
+ 	v, err := translog.NewWitnessVerifier(signer.Name(), pub)
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("%w: %v", ErrKey, err)
++		return nil, nil, false, fmt.Errorf("%w: %v", ErrKey, err)
+ 	}
+ 	if v.KeyHash() != signer.KeyHash() {
+-		return nil, nil, fmt.Errorf("%w: key hash does not match the key", ErrKey)
++		return nil, nil, false, fmt.Errorf("%w: key hash does not match the key", ErrKey)
+ 	}
+-	return signer, v, nil
++	return signer, v, false, nil
+ }
+diff --git a/internal/witness/witness.go b/internal/witness/witness.go
+index c51e217..ac367c4 100644
+--- a/internal/witness/witness.go
++++ b/internal/witness/witness.go
+@@ -25,7 +25,22 @@
+ // key, Q4) and is repeated during an ingest rotation, because the
+ // witness cannot verify ingest certificates itself (Reading: the witness
+ // operator adds the new key after "gomail-ceremony ingest-rotate").
+-// --origin pins the origin. Additions to 9.2, proposed by task 03: 9.2
++// --origin pins the origin.
++//
++// Hybrid witnesses (version 1.5, PLAN 2.7, Entwurf 2.10, task P6): a key
++// file written by KeygenHybrid holds the hybrid private line (0xff, the
++// identifier translog.NoteHybridID, the Ed25519 seed and the ML-DSA-65
++// seed; key.go "Hybrid witness keys"), and the witness cosigns in hybrid
++// form (translog.NewHybridWitnessSigner). A witness cosigns only logs in
++// the form of its own key: every --log-key has that form (a hybrid line
++// "gomail-log+<hash>+<base64(0xff || identifier || Ed25519 || ML-DSA-65)>"
++// for a hybrid witness, an Ed25519 line otherwise), else New fails
++// (ErrKey with keys.ErrForm). The form of the own key also gives the
++// limit of every head the witness reads: translog.MaxHeadNoteHybrid for
++// a hybrid witness, translog.MaxHeadNote otherwise. gomail-witness keygen
++// writes Ed25519 keys (Keygen) until P8; no command or flag changes.
++//
++// Additions to 9.2, proposed by task 03: 9.2
+ // names only "gomail-witness serve --log <url> --key <file>"; the
+ // command "gomail-witness keygen" and the flags --log-key, --origin,
+ // --state and --interval are additions.
+@@ -164,8 +179,9 @@
+ //     cosign body has exactly two lines (translog.MaxSignatures). The log
+ //     signature is forwarded only in its canonical base64 encoding
+ //     (ErrProtocol otherwise).
+-//   - Repetition: Ed25519 signatures are deterministic, so the
+-//     cosignature of an unchanged head is the same line. Poll does not
++//   - Repetition: Ed25519 signatures are deterministic, and hybrid ones
++//     too (keys.SignHybrid signs ML-DSA-65 with SignDeterministic), so
++//     the cosignature of an unchanged head is the same line. Poll does not
+ //     post it again when the candidate already carries that exact line,
+ //     and Cosign rewrites the state only when the stored note changes.
+ //   - POST answers: 200 and 409 end the round without error (409: the
+@@ -174,7 +190,7 @@
+ //   - HTTP: every request, from sending it to reading the whole
+ //     response, ends after Config.Timeout (RequestTimeout by default;
+ //     ErrUnavailable). A body is read at most up to its limit plus one
+-//     byte (MaxHeadNote, MaxProofBody, MaxErrorBody), then the
++//     byte (maxHead, MaxProofBody, MaxErrorBody), then the
+ //     connection is dropped. The protocol knows no redirects: New uses
+ //     a copy of a client given in Config.HTTP whose CheckRedirect
+ //     returns http.ErrUseLastResponse, so a 3xx is a status like any
+@@ -209,6 +225,7 @@ import (
+ 	"golang.org/x/mod/sumdb/note"
+ 	"golang.org/x/mod/sumdb/tlog"
+ 
++	"github.com/tim-riep/go-mail/internal/keys"
+ 	"github.com/tim-riep/go-mail/internal/store"
+ 	"github.com/tim-riep/go-mail/internal/translog"
+ )
+@@ -306,6 +323,10 @@ type Witness struct {
+ 	signer note.Signer
+ 	known  note.Verifiers // the configured log keys
+ 	own    note.Verifiers // the witness's own key
++	// hybrid is the form of the witness's own key (loadKey), which is
++	// the form of every configured log key (logVerifiers); it gives the
++	// limit of every head the witness reads (maxHead).
++	hybrid bool
+ 	base   *url.URL
+ 	client *http.Client
+ 	log    *slog.Logger
+@@ -358,7 +379,8 @@ func New(cfg Config) (*Witness, error) {
+ 		return nil, err
+ 	}
+ 	w.base = base
+-	if w.known, err = logVerifiers(cfg.LogKeys); err != nil {
++	var logHybrid bool
++	if w.known, logHybrid, err = logVerifiers(cfg.LogKeys); err != nil {
+ 		return nil, err
+ 	}
+ 	if cfg.StateDir == "" || cfg.KeyFile == "" {
+@@ -370,11 +392,16 @@ func New(cfg Config) (*Witness, error) {
+ 	if inside(cfg.KeyFile, cfg.StateDir) {
+ 		return nil, fmt.Errorf("%w: the key file must not lie in the state directory", ErrKey)
+ 	}
+-	signer, own, err := loadKey(cfg.KeyFile)
++	signer, own, hybrid, err := loadKeyForm(cfg.KeyFile)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	w.signer, w.own = signer, note.VerifierList(own)
++	// A witness cosigns only logs in the form of its own key (2.7, Entwurf
++	// 2.10 "Eine Form je Log"): every --log-key has that form.
++	if logHybrid != hybrid {
++		return nil, fmt.Errorf("%w: %w: the log keys are not in the form of the witness key", ErrKey, keys.ErrForm)
++	}
++	w.signer, w.own, w.hybrid = signer, note.VerifierList(own), hybrid
+ 	release, err := store.LockFile(filepath.Join(cfg.StateDir, lockFile))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%w: lock: %w", ErrState, err)
+@@ -398,30 +425,61 @@ func parseBase(s string) (*url.URL, error) {
+ 	return u, nil
+ }
+ 
+-// logVerifiers parses the configured verifier keys of the log signer.
+-func logVerifiers(vkeys []string) (note.Verifiers, error) {
++// logVerifiers parses the configured verifier keys of the log signer
++// and returns their form. The form of a line is its algorithm byte: 0xff
++// gives a hybrid key, read with ParseHybridVerifierKey (identifier
++// compared byte for byte, canonical base64, hash computed again) and
++// verified only in hybrid form (translog.NewHybridLogVerifier); every
++// other line is read by note as before version 1.5 (algorithm 1,
++// Ed25519). All lines must have one form (ErrKey with keys.ErrForm
++// otherwise): a witness cosigns only logs in the form of its own key,
++// which New compares with the form returned here (2.7, Entwurf 2.10).
++func logVerifiers(vkeys []string) (note.Verifiers, bool, error) {
+ 	if len(vkeys) == 0 {
+-		return nil, fmt.Errorf("%w: no log key", ErrKey)
++		return nil, false, fmt.Errorf("%w: no log key", ErrKey)
+ 	}
+ 	var list []note.Verifier
++	hybrid := isHybridLine(vkeys[0])
+ 	for _, k := range vkeys {
+-		v, err := note.NewVerifier(k)
+-		if err != nil {
+-			return nil, fmt.Errorf("%w: log key: %v", ErrKey, err)
++		if isHybridLine(k) != hybrid {
++			return nil, false, fmt.Errorf("%w: %w: log keys in two forms", ErrKey, keys.ErrForm)
++		}
++		var v note.Verifier
++		if hybrid {
++			name, pub, err := ParseHybridVerifierKey(k)
++			if err != nil {
++				return nil, false, fmt.Errorf("%w: log key: %w", ErrKey, err)
++			}
++			if name != translog.LogSignerName {
++				return nil, false, fmt.Errorf("%w: a log key must have the name %s", ErrKey, translog.LogSignerName)
++			}
++			if v, err = translog.NewHybridLogVerifier(pub); err != nil {
++				return nil, false, fmt.Errorf("%w: log key: %v", ErrKey, err)
++			}
++		} else {
++			var err error
++			if v, err = note.NewVerifier(k); err != nil {
++				return nil, false, fmt.Errorf("%w: log key: %v", ErrKey, err)
++			}
+ 		}
+ 		if v.Name() != translog.LogSignerName {
+-			return nil, fmt.Errorf("%w: a log key must have the name %s", ErrKey, translog.LogSignerName)
++			return nil, false, fmt.Errorf("%w: a log key must have the name %s", ErrKey, translog.LogSignerName)
+ 		}
+ 		for _, o := range list {
+ 			if o.KeyHash() == v.KeyHash() {
+-				return nil, fmt.Errorf("%w: log key given twice", ErrKey)
++				return nil, false, fmt.Errorf("%w: log key given twice", ErrKey)
+ 			}
+ 		}
+ 		list = append(list, v)
+ 	}
+-	return note.VerifierList(list...), nil
++	return note.VerifierList(list...), hybrid, nil
+ }
+ 
++// maxHead is the read limit of a signed head in the form of the
++// witness's own key (translog.MaxHeadNoteFor): MaxHeadNoteHybrid for a
++// hybrid witness, MaxHeadNote otherwise (Entwurf 2.14).
++func (w *Witness) maxHead() int { return translog.MaxHeadNoteFor(w.hybrid) }
++
+ // inside reports whether path lies in dir, after resolving symbolic
+ // links where possible.
+ func inside(path, dir string) bool {
+@@ -474,15 +532,16 @@ func (w *Witness) Close() error {
+ }
+ 
+ // openHead applies rule 1 to a signed head from the server: at most
+-// translog.MaxHeadNote bytes, exactly one valid signature by a
++// maxHead bytes (translog.MaxHeadNote, or translog.MaxHeadNoteHybrid for
++// a hybrid witness), exactly one valid signature by a
+ // configured log key (ErrSignature without one, ErrProtocol with two or
+ // a non-canonical encoding of it), a strict head text (ErrProtocol) and
+ // the configured origin (ErrOrigin).
+ func (w *Witness) openHead(msg []byte) (*translog.Head, error) {
+-	if len(msg) > translog.MaxHeadNote {
++	if len(msg) > w.maxHead() {
+ 		return nil, fmt.Errorf("%w: signed head too long", ErrProtocol)
+ 	}
+-	h, err := translog.OpenHead(msg, w.known)
++	h, err := translog.OpenHeadForm(msg, w.known, w.hybrid)
+ 	if err != nil {
+ 		var unverified *note.UnverifiedNoteError
+ 		var invalid *note.InvalidSignatureError
+@@ -634,14 +693,14 @@ func (w *Witness) load() error {
+ 	} else if !errors.Is(err, fs.ErrNotExist) {
+ 		return fmt.Errorf("%w: %w", ErrState, err)
+ 	}
+-	data, err := store.ReadFileLimited(w.path(headExt), translog.MaxHeadNote)
++	data, err := store.ReadFileLimited(w.path(headExt), int64(w.maxHead()))
+ 	if errors.Is(err, store.ErrNotFound) {
+ 		return nil
+ 	}
+ 	if err != nil {
+ 		return fmt.Errorf("%w: %w", ErrState, err)
+ 	}
+-	h, err := translog.OpenHead(data, w.own)
++	h, err := translog.OpenHeadForm(data, w.own, w.hybrid)
+ 	if err != nil {
+ 		return fmt.Errorf("%w: stored head: %v", ErrState, err)
+ 	}
+diff --git a/internal/witness/witnesses.go b/internal/witness/witnesses.go
+index 6e13f76..397d5a7 100644
+--- a/internal/witness/witnesses.go
++++ b/internal/witness/witnesses.go
+@@ -20,8 +20,8 @@ var ErrWitnesses = errors.New("witness: invalid witness list")
+ 
+ // WitnessSchema is one witness: its note name and Ed25519 public key,
+ // and since version 1.5 (3.8) field 3, the ML-DSA-65 key of a hybrid
+-// witness. The verifier key line is derived (note.NewEd25519VerifierKey),
+-// so the key hash is never stored and cannot disagree with the key. The
++// witness. The verifier key line is derived (note.NewEd25519VerifierKey,
++// for a hybrid witness HybridVerifierKey), so the key hash is never stored and cannot disagree with the key. The
+ // element is shared with the client pin (field 5, translog doc.go "Pin")
+ // and is defined in store (store.WitnessSchema, task 07); MaxName equals
+ // store.MaxWitnessName.
+@@ -53,9 +53,9 @@ type Key struct {
+ }
+ 
+ // Verifier returns the note verifier of the key, built from the complete
+-// entry (translog.NewWitnessEntryVerifier): until hybrid cosignatures
+-// can be verified (P6) a hybrid key is refused with
+-// translog.ErrHybridWitness.
++// entry (translog.NewWitnessEntryVerifier): a hybrid key gets only a
++// hybrid verifier, never one of its Ed25519 part, so an Ed25519
++// cosignature of a hybrid witness never counts (3.5 rule 8).
+ func (k Key) Verifier() (note.Verifier, error) {
+ 	if err := CheckName(k.Name); err != nil {
+ 		return nil, err
+-- 
+2.43.0
+
