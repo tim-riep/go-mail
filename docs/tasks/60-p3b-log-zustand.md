@@ -66,6 +66,10 @@ Der Umfang ist genau Entwurf 4, Zeile P3b, mit Spalten „Inhalt“, „betroffe
    - 50e-2 H4: `ingest.New` lehnt ein hybrides Zertifikat schon jetzt ab.
    - 57-1 N4: `IdentityKey` liefert für einen hybriden Eintrag `ok = false`, der volle Schlüssel kommt über eine neue Funktion. Dazu ein Test.
 9. **Szenarien:** alle aus Entwurf 4, Zeile P3b, jeweils mit Prüfung des Fehlerwerts.
+10. **Restpunkte aus den Prüfungen von 59** (alle Zeilen P3b in `50-restpunkte.md`):
+   - Rev-59-1 H1, Teil P3b: `admitAddress` und jede Prüfung einer Adresszuordnung unter hybridem Pin prüfen mit dem vollen hybriden Schlüssel; die alte Ed25519-Prüfung darf eine Signatur nur vom Ed25519-Teil eines hybriden Unterzeichners nicht annehmen. Test dazu.
+   - Rev-59-1 H2/H3: `%w` statt `%v` in `store/chain.go:118` und `translog/state.go:606`; Klassenreihenfolge gegenüber dem Eintrag.
+   - Rev-59-2 N1–N3, N5: Testschliff in `internal/store/*_test.go` (erlaubt).
 
 ## Grenzen
 

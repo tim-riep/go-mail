@@ -967,3 +967,6 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
 - 02:47 UTC: Check-in: up 2 hours, 5 minutes (kein Neustart seit 00:42), `fr-m58` läuft, 2/67, rot: keiner; frei 44G. Aktiv: zwei Prüfer 59 (P3). Wartend: 60 (P3b).
 - 02:48 UTC: Auftrag 61 (Doku-Nachzug: Hinweise 48g–58, P1/P2 in AUDIT/HANDOFF) angelegt und gestartet, ein Prüfer; läuft parallel zu den Prüfungen von 59, berührt nur `docs/*.md`.
 - 02:55 UTC: Prüfung 59-1: abnahmefähig, nur Hinweise (eigene Herabstufungsangriffe alle abgelehnt; Durchsicht fail closed bestätigt). H1 (alte Ed25519-Prüfungen nehmen den Ed25519-Teil eines hybriden Unterzeichners an, Entwurf 2.15), H2/H3 und H6 als Restpunkte P3b/P7b/P5. Prüfer 2 läuft.
+- 03:04 UTC: Prüfung 59-2: abnahmefähig, ein Fund niedrig (N1: `User.Encode` ohne hybride Prüfung überlebt unter `-short`) und Hinweise N2–N6; als Restpunkt P3b eingetragen und in Auftrag 60 Punkt 10 aufgenommen, zusammen mit Rev-59-1 H1–H3.
+- 03:06 UTC: **59 (P3) zusammengeführt** als 7c6c525 (aus 0d589e4). Vektoren byte-gleich (nur die zwei Generatoren). Nachprüfung: `gofmt` leer, `vet` mit und ohne Tags sauber, store, translog, envelope, keys mit Tags grün. Patch in `docs/tasks/patches/59-0d589e4.patch`.
+- 03:06 UTC: 61 (Doku-Nachzug) fertig: 1b6cbda, DECISIONS/HANDOFF/AUDIT +139/−18. Ein Prüfer gestartet. Auftrag 60 (P3b) gestartet auf 7c6c525+.
