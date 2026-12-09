@@ -65,22 +65,24 @@ func TestEpochStructure(t *testing.T) {
 		many[i] = uint32(i + 1)
 	}
 	bad := map[string]func(e *Epoch){
-		"zero mailbox":      func(e *Epoch) { e.MailboxID = ID{} },
-		"epoch 0":           func(e *Epoch) { e.Number = 0 },
-		"reason 0":          func(e *Epoch) { e.Reason = 0 },
-		"reason 7":          func(e *Epoch) { e.Reason = 7 },
-		"suite 2":           func(e *Epoch) { e.Suite = 2 },
-		"no content key":    func(e *Epoch) { e.ContentPub = nil },
-		"no members":        func(e *Epoch) { e.Members = nil },
-		"no signer":         func(e *Epoch) { e.SignerGen = 0 },
-		"epoch 3 no prev":   func(e *Epoch) { e.PrevHash = [32]byte{} },
-		"epoch 1 with prev": func(e *Epoch) { e.Number = 1; e.Discards = nil },
-		"member gen 0":      func(e *Epoch) { e.Members = append(e.Members, Member{Kind: MemberUser, ID: ID{1}}) },
-		"member kind 0":     func(e *Epoch) { e.Members = append(e.Members, Member{Kind: 0, ID: ID{1}, Gen: 1}) },
-		"member kind 4":     func(e *Epoch) { e.Members = append(e.Members, Member{Kind: 4, ID: ID{1}, Gen: 1}) },
-		"zero member id":    func(e *Epoch) { e.Members = append(e.Members, Member{Kind: MemberUser, Gen: 1}) },
-		"duplicate member":  func(e *Epoch) { e.Members = append(e.Members, e.Members[0]) },
-		"id in two kinds":   func(e *Epoch) { e.Members = append(e.Members, Member{MemberDelegate, tu.user.ID, 2}) },
+		"zero mailbox":             func(e *Epoch) { e.MailboxID = ID{} },
+		"epoch 0":                  func(e *Epoch) { e.Number = 0 },
+		"reason 0":                 func(e *Epoch) { e.Reason = 0 },
+		"reason 7":                 func(e *Epoch) { e.Reason = 7 },
+		"suite 2 with X25519 keys": func(e *Epoch) { e.Suite = 2 },
+		"suite 3":                  func(e *Epoch) { e.Suite = 3 },
+		"suite 0":                  func(e *Epoch) { e.Suite = 0 },
+		"no content key":           func(e *Epoch) { e.ContentPub = nil },
+		"no members":               func(e *Epoch) { e.Members = nil },
+		"no signer":                func(e *Epoch) { e.SignerGen = 0 },
+		"epoch 3 no prev":          func(e *Epoch) { e.PrevHash = [32]byte{} },
+		"epoch 1 with prev":        func(e *Epoch) { e.Number = 1; e.Discards = nil },
+		"member gen 0":             func(e *Epoch) { e.Members = append(e.Members, Member{Kind: MemberUser, ID: ID{1}}) },
+		"member kind 0":            func(e *Epoch) { e.Members = append(e.Members, Member{Kind: 0, ID: ID{1}, Gen: 1}) },
+		"member kind 4":            func(e *Epoch) { e.Members = append(e.Members, Member{Kind: 4, ID: ID{1}, Gen: 1}) },
+		"zero member id":           func(e *Epoch) { e.Members = append(e.Members, Member{Kind: MemberUser, Gen: 1}) },
+		"duplicate member":         func(e *Epoch) { e.Members = append(e.Members, e.Members[0]) },
+		"id in two kinds":          func(e *Epoch) { e.Members = append(e.Members, Member{MemberDelegate, tu.user.ID, 2}) },
 		"two recovery": func(e *Epoch) {
 			e.Members = append(e.Members, Member{MemberRecovery, ID{1}, 1}, Member{MemberRecovery, ID{2}, 1})
 		},
@@ -400,8 +402,10 @@ func TestChain(t *testing.T) {
 	if err := ch.Add(es[0], ds[0]); err != nil {
 		t.Fatal(err)
 	}
-	// Suite backwards: the PoC knows only suite 1, so the predecessor
-	// is given a newer suite after it was added.
+	// Suite backwards: the predecessor is given a newer suite after it
+	// was added, without the keys of that suite, so that only rule 3 of
+	// 3.5 can fail (chains with real epochs of suite 2:
+	// TestChainSuiteBackwards in hybrid59_test.go).
 	ch.epochs[0].Suite = 2
 	if err := ch.Add(es[1], ds[1]); !errors.Is(err, ErrChain) {
 		t.Fatal("older suite accepted")

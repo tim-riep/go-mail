@@ -1,6 +1,7 @@
 package client_test
 
 import (
+	"crypto"
 	"crypto/ecdh"
 	"crypto/rand"
 	"errors"
@@ -333,6 +334,51 @@ func TestInspectRecoveryPub(t *testing.T) {
 	out, err := client.Inspect(data)
 	if err != nil || !strings.Contains(string(out), "recovery_id") || !strings.Contains(string(out), "unwrap_pub") {
 		t.Fatalf("%s %v", out, err)
+	}
+}
+
+// TestRecoveryKeygenHybrid (task 59): RecoveryKeygen writes field 4 of
+// recovery-pub, the hybrid unwrap key of generation 1 of the shown
+// seed (2.4, 3.8); the keys of suite 1 stay those of the seed as well.
+func TestRecoveryKeygenHybrid(t *testing.T) {
+	pub, words := recoveryKey(t)
+	seed, err := keys.SeedFromWords(words)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := keys.DeriveUser(seed)
+	defer d.Zero()
+	uh, err := d.UnwrapKeyHybrid(store.RecoveryGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uw, _ := d.UnwrapKey(store.RecoveryGen)
+	identity, _ := d.IdentityKey(store.RecoveryGen)
+	if pub.UnwrapHybridPub == nil || string(pub.UnwrapHybridPub.Bytes()) != string(uh.PublicKey().Bytes()) {
+		t.Fatal("field 4 is not the hybrid unwrap key of the seed")
+	}
+	if !pub.UnwrapPub.Equal(uw.PublicKey()) || !identity.Public().(interface{ Equal(crypto.PublicKey) bool }).Equal(pub.IdentityPub) {
+		t.Fatal("keys of suite 1")
+	}
+	data, err := pub.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 1343 {
+		t.Fatalf("recovery-pub of %d bytes", len(data))
+	}
+	back, err := store.DecodeRecoveryPub(data)
+	if err != nil || string(back.UnwrapHybridPub.Bytes()) != string(uh.PublicKey().Bytes()) {
+		t.Fatal(err)
+	}
+	out, err := client.Inspect(data)
+	if err != nil || !strings.Contains(string(out), "unwrap_hybrid_pub") {
+		t.Fatalf("%s %v", out, err)
+	}
+	// Two runs give two seeds.
+	other, _ := recoveryKey(t)
+	if string(other.UnwrapHybridPub.Bytes()) == string(pub.UnwrapHybridPub.Bytes()) {
+		t.Fatal("same hybrid key twice")
 	}
 }
 

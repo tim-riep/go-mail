@@ -1592,7 +1592,7 @@ func (c *Client) openOwnWrap(e *store.Epoch) (*store.EpochKeys, []byte, error) {
 	if h.Kind != envelope.KindWrap || h.MailboxID != e.MailboxID || h.Epoch != e.Number || h.FileID != key.ID {
 		return nil, nil, fmt.Errorf("%w: wrap header does not match its location", ErrMismatch)
 	}
-	k, err := store.DecodeEpochKeys(plain)
+	k, err := store.DecodeEpochKeys(plain, e.Suite)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrWrap, err)
 	}

@@ -28,6 +28,10 @@ const MaxCheckpointSize int64 = 1 << 40
 // device, origin of the log, tree size, root hash, time of the head in
 // milliseconds, generation of the identity. What the fields mean for the
 // log is fixed by task 03; store fixes format and bounds only.
+//
+// Version 1.5 (3.8): field 8 has the form of the identity key of the
+// user, Ed25519 (64 bytes) or hybrid (3373 bytes); the verifier takes the
+// form from the verified user.rec (VerifyBy), never from the length.
 var CheckpointSchema = rec.MustSchema("gomail/v1/rec/checkpoint",
 	id16(1, "user_id", true),
 	id16(2, "device_id", true),
@@ -36,7 +40,7 @@ var CheckpointSchema = rec.MustSchema("gomail/v1/rec/checkpoint",
 	bytes32(5, "root_hash", true),
 	rec.Field{Num: 6, Name: "head_time", Kind: rec.I64, Required: true},
 	rec.Field{Num: 7, Name: "user_gen", Kind: rec.U32, Required: true},
-	rec.Field{Num: 8, Name: "sig", Kind: rec.Bytes, Size: ed25519.SignatureSize},
+	sigField(8),
 )
 
 // Checkpoint is a decoded client checkpoint.
@@ -87,8 +91,44 @@ func (c *Checkpoint) Sign(identity ed25519.PrivateKey) error {
 	return err
 }
 
-// Verify checks the signature with the identity key of the user (UserID,
-// UserGen); finding that key is the caller's task.
+// SignHybrid signs the checkpoint in hybrid form with the hybrid
+// identity key of generation UserGen (3.7).
+func (c *Checkpoint) SignHybrid(identity *keys.HybridPrivateKey) error {
+	if err := c.check(); err != nil {
+		return err
+	}
+	tbs, err := c.record(false).Encode()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrRecord, err)
+	}
+	c.Signature, err = keys.SignHybrid(identity, keys.DomainCheckpoint, tbs)
+	return err
+}
+
+// VerifyBy checks the signature with identity, the identity key of the
+// user (UserID, UserGen) in its form, from the verified user.rec (3.5
+// rule 8): a hybrid key accepts only a hybrid signature, an Ed25519 key
+// only an Ed25519 signature (keys.ErrForm otherwise).
+func (c *Checkpoint) VerifyBy(identity keys.SignerKey) error {
+	if err := c.check(); err != nil {
+		return err
+	}
+	if err := checkSignerForm(c.Signature, identity, "checkpoint"); err != nil {
+		return err
+	}
+	tbs, err := c.record(false).Encode()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrRecord, err)
+	}
+	if !keys.VerifyAs(identity, keys.DomainCheckpoint, tbs, c.Signature) {
+		return fmt.Errorf("%w: checkpoint", keys.ErrSignature)
+	}
+	return nil
+}
+
+// Verify checks the Ed25519 signature with the identity key of the user
+// (UserID, UserGen); finding that key is the caller's task. It sees only
+// an Ed25519 key: a hybrid signature never verifies here (VerifyBy).
 func (c *Checkpoint) Verify(identity ed25519.PublicKey) error {
 	if err := c.check(); err != nil {
 		return err
@@ -108,8 +148,8 @@ func (c *Checkpoint) Encode() ([]byte, error) {
 	if err := c.check(); err != nil {
 		return nil, err
 	}
-	if len(c.Signature) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("%w: checkpoint is not signed", ErrRecord)
+	if err := checkSigLen(c.Signature, "checkpoint"); err != nil {
+		return nil, err
 	}
 	return c.record(true).Encode()
 }
@@ -123,6 +163,9 @@ func DecodeCheckpoint(data []byte) (*Checkpoint, error) {
 	}
 	if !r.Has(8) {
 		return nil, fmt.Errorf("%w: checkpoint is not signed", ErrRecord)
+	}
+	if err := checkSigLen(r.Bytes(8), "checkpoint"); err != nil {
+		return nil, err
 	}
 	c := &Checkpoint{UserID: idFromBytes(r.Bytes(1)), DeviceID: idFromBytes(r.Bytes(2)), Origin: r.String(3),
 		Size: r.I64(4), HeadTime: r.I64(6), UserGen: r.U32(7), Signature: r.Bytes(8)}

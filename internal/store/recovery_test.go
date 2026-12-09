@@ -15,7 +15,7 @@ import (
 	"github.com/tim-riep/go-mail/internal/rec"
 )
 
-func testRecoveryPub(t *testing.T, b byte) *RecoveryPub {
+func testRecoveryPub(t testing.TB, b byte) *RecoveryPub {
 	t.Helper()
 	seed := keys.Seed{b}
 	d := keys.DeriveUser(&seed)
@@ -28,7 +28,13 @@ func testRecoveryPub(t *testing.T, b byte) *RecoveryPub {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &RecoveryPub{ID: ID{b, 9}, UnwrapPub: uw.PublicKey(), IdentityPub: id.Public().(ed25519.PublicKey)}
+	// Field 4 is required since version 1.5 (2.4, 3.8): the hybrid
+	// unwrap key, derived like that of a user of generation 1.
+	uh, err := d.UnwrapKeyHybrid(RecoveryGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &RecoveryPub{ID: ID{b, 9}, UnwrapPub: uw.PublicKey(), IdentityPub: id.Public().(ed25519.PublicKey), UnwrapHybridPub: uh.PublicKey()}
 }
 
 func TestRecoveryPubRoundTrip(t *testing.T) {
@@ -42,7 +48,8 @@ func TestRecoveryPubRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	again, _ := q.Encode()
-	if !bytes.Equal(data, again) || q.ID != p.ID || !q.UnwrapPub.Equal(p.UnwrapPub) || !q.IdentityPub.Equal(p.IdentityPub) {
+	if !bytes.Equal(data, again) || q.ID != p.ID || !q.UnwrapPub.Equal(p.UnwrapPub) || !q.IdentityPub.Equal(p.IdentityPub) ||
+		!bytes.Equal(q.UnwrapHybridPub.Bytes(), p.UnwrapHybridPub.Bytes()) {
 		t.Fatal("round trip")
 	}
 	if !bytes.HasPrefix(data, []byte("gomail/v1/rec/recovery-pub\x00")) {
@@ -82,9 +89,10 @@ func TestRecoveryPubRejected(t *testing.T) {
 			t.Fatalf("%s: fingerprint", name)
 		}
 	}
-	// Decoding: zero keys, wrong lengths, unknown fields.
+	// Decoding: zero keys, wrong lengths, unknown fields. enc writes the
+	// valid field 4 of p (required since version 1.5).
 	enc := func(id, uw, ident []byte) []byte {
-		b, _ := rec.New(RecoveryPubSchema).SetBytes(1, id).SetBytes(2, uw).SetBytes(3, ident).Encode()
+		b, _ := rec.New(RecoveryPubSchema).SetBytes(1, id).SetBytes(2, uw).SetBytes(3, ident).SetBytes(4, p.UnwrapHybridPub.Bytes()).Encode()
 		return b
 	}
 	cases := map[string][]byte{

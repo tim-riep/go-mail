@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"testing"
+
+	"github.com/tim-riep/go-mail/internal/envelope"
+	"github.com/tim-riep/go-mail/internal/keys"
 )
 
 // roundTrip decodes with one decoder of store and encodes the result
@@ -36,7 +39,7 @@ func FuzzDecodeRecords(f *testing.F) {
 			NewChain().Add(e, out)
 			return out, err
 		}),
-		encodeAfter(DecodeEpochKeys, (*EpochKeys).Encode),
+		encodeAfter(func(b []byte) (*EpochKeys, error) { return DecodeEpochKeys(b, envelope.Suite1) }, (*EpochKeys).Encode),
 		encodeAfter(DecodeMailMeta, func(m *MailMeta) ([]byte, error) {
 			m.SignedExtra(ID{1}, 1)
 			return m.Encode()
@@ -63,6 +66,17 @@ func FuzzDecodeRecords(f *testing.F) {
 			return c.Encode()
 		}),
 		encodeAfter(func(b []byte) (*IndexSegment, error) { return DecodeIndexSegment(ID{1}, 2, b) }, EncodeIndexSegment),
+		// Task 59: the hybrid forms (appended, so that the selector
+		// bytes of the decoders above stay the same).
+		encodeAfter(func(b []byte) (*EpochKeys, error) { return DecodeEpochKeys(b, envelope.Suite2) }, (*EpochKeys).Encode),
+		func(in []byte) ([]byte, error) {
+			role, gen, priv, err := DecodeHybridPlatformKey(in)
+			if err != nil {
+				return nil, err
+			}
+			return EncodeHybridPlatformKey(role, gen, priv)
+		},
+		encodeAfter(DecodeRecoveryPub, (*RecoveryPub).Encode),
 	}
 
 	// Seed corpus: one valid record per decoder, and variants.
@@ -101,6 +115,27 @@ func FuzzDecodeRecords(f *testing.F) {
 	add(13, must(testCheckpoint(f, tu, ID{5}).Encode()))
 	add(14, must(EncodeIndexSegment(&IndexSegment{MailboxID: ID{1}, Epoch: 2, Postings: []Posting{
 		{Mark: mark(0), MailIDs: mailIDs(3, 0)}, {Mark: mark(1), MailIDs: mailIDs(1, 9)}}})))
+	// Hybrid seeds (task 59).
+	hu := newHybridUser(f, 2, 2)
+	add(0, must(hu.user.Encode()))
+	_, h1 := signEpoch2(f, hu, unsignedEpoch2(f, hu, ID{9}, 1, 5, ReasonRegular, nil))
+	add(2, h1)
+	add(15, must((&EpochKeys{MailboxID: ID{9}, Epoch: 1, ContentHybrid: hybridKEM(f, 1), MetaHybrid: hybridKEM(f, 2), Index: [32]byte{3}}).Encode()))
+	add(15, seeds[3][0])
+	add(3, seeds[15][0])
+	add(16, must(EncodeHybridPlatformKey(KeyRoleAdmin, 1, &keys.HybridPrivateKey{Ed25519: k, MLDSA: hu.root.MLDSA})))
+	add(8, seeds[16][0])
+	add(16, seeds[8][0])
+	add(17, must(testRecoveryPub(f, 1).Encode()))
+	ha := &WrapAccept{MailboxID: ID{1}, Epoch: 2, UserID: hu.user.ID, WrapHash: [32]byte{3}, UserGen: 2}
+	ha.SignHybrid(hu.identity)
+	add(12, must(ha.Encode()))
+	hc := &Checkpoint{UserID: hu.user.ID, DeviceID: ID{5}, Origin: "o", Size: 3, RootHash: [32]byte{1}, HeadTime: 9, UserGen: 2}
+	hc.SignHybrid(hu.identity)
+	add(13, must(hc.Encode()))
+	ha2 := &AddressAssignment{Address: "a@b.c", MailboxID: ID{1}, ValidFrom: 1, AdminGen: 1}
+	ha2.SignHybrid(&keys.HybridPrivateKey{Ed25519: k, MLDSA: hu.root.MLDSA})
+	add(10, must(ha2.Encode()))
 	for i, list := range seeds {
 		for _, s := range list {
 			f.Add(append([]byte{byte(i)}, s...))

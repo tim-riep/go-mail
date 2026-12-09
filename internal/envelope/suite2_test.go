@@ -238,6 +238,22 @@ func TestSuite2TrailerLimit(t *testing.T) {
 		{"suite 1, 1025 bytes", p1.with(func(p *parts) { p.trailer = make([]byte, MaxTrailerSize+1) }).build(), ErrTrailerSize},
 		{"suite 1, hybrid trailer", p1.with(func(p *parts) { p.trailer = p2.trailer }).build(), ErrTrailerSize},
 		{"suite 2, 4097 bytes", p2.with(func(p *parts) { p.trailer = make([]byte, MaxTrailerSizeSuite2+1) }).build(), ErrTrailerSize},
+		// Task 59: exactly at the limit of suite 1 the length is no
+		// error of size either (kills a limit of 1023 for suite 1).
+		{"suite 1, 1024 bytes of garbage", p1.with(func(p *parts) { p.trailer = make([]byte, MaxTrailerSize) }).build(), ErrTrailer},
+		{"suite 1, 1023 bytes of garbage", p1.with(func(p *parts) { p.trailer = make([]byte, MaxTrailerSize-1) }).build(), ErrTrailer},
+		// An unknown suite is rejected before anything after the
+		// preamble is read, whatever follows.
+		{"suite 3 with a broken header", p1.with(func(p *parts) {
+			p.preamble = append([]byte(nil), p.preamble...)
+			p.preamble[5] = 3
+			p.header = []byte{0xff, 0xff, 0xff}
+		}).build(), ErrSuite},
+		{"suite 3 with 4097 bytes of trailer", p2.with(func(p *parts) {
+			p.preamble = append([]byte(nil), p.preamble...)
+			p.preamble[5] = 3
+			p.trailer = make([]byte, MaxTrailerSizeSuite2+1)
+		}).build(), ErrSuite},
 		// Within the limit of suite 2 the length is no error of size:
 		// the record is decoded and rejected as a record.
 		{"suite 2, 1025 bytes of garbage", p2.with(func(p *parts) { p.trailer = make([]byte, MaxTrailerSize+1) }).build(), ErrTrailer},
@@ -916,7 +932,11 @@ func TestSuite2Transition(t *testing.T) {
 	for _, c := range []struct {
 		prev, next Suite
 		ok         bool
-	}{{Suite1, Suite2, true}, {Suite2, Suite2, true}, {Suite2, Suite1, false}, {Suite2, 0, false}, {0, Suite2, false}} {
+	}{{Suite1, Suite2, true}, {Suite2, Suite2, true}, {Suite2, Suite1, false}, {Suite2, 0, false}, {0, Suite2, false},
+		// Task 59: unknown suites are rejected in both places, also
+		// "upwards" (3.5 rule 1).
+		{Suite1, Suite1, true}, {Suite1, 3, false}, {3, Suite1, false}, {Suite2, 3, false}, {3, 3, false},
+		{3, Suite2, false}, {Suite1, 255, false}, {255, 255, false}, {0, 0, false}, {Suite1, 0, false}} {
 		err := CheckSuiteTransition(c.prev, c.next)
 		if (err == nil) != c.ok || (err != nil && !errors.Is(err, ErrSuite)) {
 			t.Fatalf("%d -> %d: %v", c.prev, c.next, err)

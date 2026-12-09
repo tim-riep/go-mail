@@ -33,9 +33,12 @@ type recoveryKey struct {
 
 // RecoveryKeygen creates a recovery key (K3 point 1, Q1): a seed from
 // crypto/rand, shown as 24 words through p, three of them asked back;
-// then identity and unwrap key of generation 1 are derived like those of
-// a user (keys.DeriveUser) and a random ID is drawn. The seed and the
-// private keys are wiped; only the public record is returned. Splitting
+// then identity and unwrap keys of generation 1 are derived like those of
+// a user (keys.DeriveUser): the X25519 unwrap key (field 2) and, on every
+// platform, the MLKEM768-X25519 unwrap key (field 4, 2.4: every recovery
+// recipient is hybrid), and a random ID is drawn. The seed and the
+// private keys are wiped as far as their APIs allow (the hybrid key
+// cannot be wiped, D04); only the public record is returned. Splitting
 // the seed into shares is not part of this function.
 func RecoveryKeygen(p Prompter) (*store.RecoveryPub, error) {
 	seed, err := keys.NewSeed(nil)
@@ -57,11 +60,16 @@ func RecoveryKeygen(p Prompter) (*store.RecoveryPub, error) {
 	if err != nil {
 		return nil, err
 	}
+	unwrapHybrid, err := u.UnwrapKeyHybrid(store.RecoveryGen)
+	if err != nil {
+		return nil, err
+	}
 	id, err := store.NewID(nil)
 	if err != nil {
 		return nil, err
 	}
-	return &store.RecoveryPub{ID: id, UnwrapPub: unwrap.PublicKey(), IdentityPub: identity.Public().(ed25519.PublicKey)}, nil
+	return &store.RecoveryPub{ID: id, UnwrapPub: unwrap.PublicKey(), IdentityPub: identity.Public().(ed25519.PublicKey),
+		UnwrapHybridPub: unwrapHybrid.PublicKey()}, nil
 }
 
 // recordHash is what the local state remembers of a confirmed record.

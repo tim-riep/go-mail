@@ -151,7 +151,7 @@ func TestWrapKeysMustMatchEpoch(t *testing.T) {
 	f := newFixture(t)
 	a := f.deliver(t, "a", "x")
 	plain1 := ownEpochKeys(t, f.env, f.u, f.mbx, 1)
-	k2, err := store.DecodeEpochKeys(ownEpochKeys(t, f.env, f.u, f.mbx, 2))
+	k2, err := store.DecodeEpochKeys(ownEpochKeys(t, f.env, f.u, f.mbx, 2), envelope.Suite1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestWrapKeysMustMatchEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k1, err := store.DecodeEpochKeys(plain1)
+	k1, err := store.DecodeEpochKeys(plain1, envelope.Suite1)
 	if err != nil {
 		t.Fatal(err)
 	}

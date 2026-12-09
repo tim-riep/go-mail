@@ -207,10 +207,11 @@ func (s Suite) maxFileSize() int {
 }
 
 // CheckSuiteTransition reports whether an epoch with suite next may follow
-// an epoch with suite prev: suites never go backwards (3.5, rule 3).
+// an epoch with suite prev: both are known suites (3.5 rule 1: 1 or 2,
+// every other number is rejected) and suites never go backwards (rule 3).
 func CheckSuiteTransition(prev, next Suite) error {
-	if prev == 0 || next == 0 {
-		return fmt.Errorf("%w: suite 0", ErrSuite)
+	if !prev.valid() || !next.valid() {
+		return fmt.Errorf("%w: suite %d after suite %d", ErrSuite, next, prev)
 	}
 	if next < prev {
 		return fmt.Errorf("%w: suite %d after suite %d", ErrSuite, next, prev)

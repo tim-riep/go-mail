@@ -327,7 +327,7 @@ func TestEpochKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := DecodeEpochKeys(data)
+	d, err := DecodeEpochKeys(data, envelope.Suite1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,10 +352,10 @@ func TestEpochKeys(t *testing.T) {
 		t.Fatal("empty keys encoded")
 	}
 	zero, _ := rec.New(EpochKeysSchema).SetBytes(1, make([]byte, 16)).SetU32(2, 1).SetBytes(3, bytes.Repeat([]byte{1}, 32)).SetBytes(4, bytes.Repeat([]byte{1}, 32)).SetBytes(5, make([]byte, 32)).Encode()
-	if _, err := DecodeEpochKeys(zero); !errors.Is(err, ErrRecord) {
+	if _, err := DecodeEpochKeys(zero, envelope.Suite1); !errors.Is(err, ErrRecord) {
 		t.Fatal("zero mailbox")
 	}
-	if _, err := DecodeEpochKeys(data[:10]); err == nil {
+	if _, err := DecodeEpochKeys(data[:10], envelope.Suite1); err == nil {
 		t.Fatal("truncated")
 	}
 }

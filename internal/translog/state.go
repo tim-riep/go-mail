@@ -494,7 +494,19 @@ func (s *state) replay(index int64, data []byte) error {
 	return err
 }
 
+// errHybridUser is the text of the rejection of a hybrid user.rec.
+const errHybridUser = "hybrid users are not supported yet"
+
 func (s *state) admitUser(u *store.User) (func(int64), error) {
+	// store.DecodeUser reads hybrid user.rec (field 5, PLAN 2.2, 3.8)
+	// since task 59 (P3), but the log does not yet bind field 5 to the
+	// pin and to the first entry of the user (3.5 rule 9) and keeps only
+	// the Ed25519 identity keys. Until task P3b builds that, every
+	// user.rec with field 5 is invalid (fail closed in every
+	// intermediate state, PLAN 17 Vorgabe 4). P3b replaces this check.
+	if u.IsHybrid() {
+		return nil, fmt.Errorf("%w: %s", ErrEntry, errHybridUser)
+	}
 	id := u.ID.String()
 	n := len(u.Generations)
 	have := 0

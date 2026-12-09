@@ -374,9 +374,42 @@ func (s *Store) ReadPlatformFile(name string) ([]byte, error) {
 	return data, err
 }
 
+// PlatformPubBytes returns the contents of a platform file
+// <role>-<gen>.pub for the key k (section 4, 3.8): the 32 bytes of the
+// Ed25519 key, and for a hybrid key the 1952 bytes of the ML-DSA-65 key
+// after them (1984 bytes).
+func PlatformPubBytes(k keys.SignerKey) []byte {
+	out := append([]byte(nil), k.Ed25519...)
+	if k.IsHybrid() {
+		out = append(out, k.MLDSA.Bytes()...)
+	}
+	return out
+}
+
+// PlatformPubMatches reports whether data, the contents of a platform
+// file <role>-<gen>.pub, holds exactly the key k in its form: 32 bytes
+// equal to the Ed25519 key for an Ed25519 key, 1984 bytes equal to the
+// Ed25519 key followed by the ML-DSA-65 key for a hybrid key. The form
+// comes from k, which the caller has from a certificate or a pin, never
+// from the length of data.
+func PlatformPubMatches(data []byte, k keys.SignerKey) bool {
+	if len(k.Ed25519) != ed25519.PublicKeySize {
+		return false
+	}
+	if !k.IsHybrid() {
+		return len(data) == ed25519.PublicKeySize && ed25519.PublicKey(data).Equal(k.Ed25519)
+	}
+	if !validMLDSAPub(k.MLDSA) || len(data) != ed25519.PublicKeySize+keys.MLDSAPublicKeySize {
+		return false
+	}
+	return ed25519.PublicKey(data[:ed25519.PublicKeySize]).Equal(k.Ed25519) &&
+		bytes.Equal(data[ed25519.PublicKeySize:], k.MLDSA.Bytes())
+}
+
 // ReadPlatformCert reads and decodes <role>-<gen>.cert and checks that it
 // is a certificate of that role and generation and that <role>-<gen>.pub
-// holds the same key (ReadPlatformCertRaw). The signature is checked by
+// holds the same key (ReadPlatformCertRaw): for a certificate of a
+// hybrid key both parts (1984 bytes), otherwise the 32-byte Ed25519 key. The signature is checked by
 // the caller with the trusted identity.
 func (s *Store) ReadPlatformCert(role keys.Role, gen uint32) (*keys.PlatformCert, error) {
 	c, _, err := s.ReadPlatformCertRaw(role, gen)
@@ -410,7 +443,9 @@ func (s *Store) ReadPlatformCertRaw(role keys.Role, gen uint32) (*keys.PlatformC
 	if err != nil {
 		return nil, nil, err
 	}
-	if !ed25519.PublicKey(pub).Equal(c.Pub) {
+	// The form follows from the certificate (field 7), never from the
+	// length of the .pub file (3.8).
+	if !PlatformPubMatches(pub, c.Key()) {
 		return nil, nil, fmt.Errorf("%w: %s-%d.pub differs from its certificate", ErrRecord, name, gen)
 	}
 	return c, data, nil
@@ -534,16 +569,21 @@ func (s *Store) EnsureEpoch(e *Epoch) ([]byte, error) {
 // writeEpochKeys writes content.pub and meta.pub of e. The public key
 // files are copies for readers of section 4; the signed epoch.rec is
 // authoritative. They are written before epoch.rec so that a visible
-// epoch.rec always has them.
+// epoch.rec always has them. They hold fields 6 and 7 in the length of
+// the suite: 32 bytes X25519 for suite 1, 1216 bytes MLKEM768-X25519 for
+// suite 2 (3.8).
 func (s *Store) writeEpochKeys(e *Epoch) error {
+	if err := e.checkKeys(); err != nil {
+		return err
+	}
 	dir := s.EpochDir(e.MailboxID, e.Number)
 	if err := MkdirAll(filepath.Join(dir, "members")); err != nil {
 		return err
 	}
-	if err := WriteFileAtomic(filepath.Join(dir, "content.pub"), e.ContentPub.Bytes()); err != nil {
+	if err := WriteFileAtomic(filepath.Join(dir, "content.pub"), e.contentBytes()); err != nil {
 		return err
 	}
-	return WriteFileAtomic(filepath.Join(dir, "meta.pub"), e.MetaPub.Bytes())
+	return WriteFileAtomic(filepath.Join(dir, "meta.pub"), e.metaBytes())
 }
 
 // ReplaceEpoch replaces epochs/<number>/epoch.rec of mailbox by next

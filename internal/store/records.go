@@ -1,8 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hpke"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"strings"
@@ -41,6 +44,68 @@ func bytes32(n uint8, name string, required bool) rec.Field {
 	return rec.Field{Num: n, Name: name, Kind: rec.Bytes, Size: 32, Required: required}
 }
 
+// sigField is a signature field of version 1.5 (3.8): Ed25519 (64 bytes)
+// or hybrid (3373 bytes, 3.7), bounded in the schema by the larger
+// length. Which length is right follows from the signer or the suite,
+// never from the length itself; the decoders below only reject a length
+// that is neither (checkSigLen).
+func sigField(n uint8) rec.Field {
+	return rec.Field{Num: n, Name: "sig", Kind: rec.Bytes, MaxLen: keys.HybridSignatureSize}
+}
+
+// checkSigLen rejects a signature that has neither the Ed25519 nor the
+// hybrid length. It decides no form: the verifier checks the exact
+// length of the form it expects (VerifyBy).
+func checkSigLen(sig []byte, what string) error {
+	if len(sig) != ed25519.SignatureSize && len(sig) != keys.HybridSignatureSize {
+		return fmt.Errorf("%w: %s is not signed", ErrRecord, what)
+	}
+	return nil
+}
+
+// checkSignerForm checks that sig has the length of the form of signer
+// (3.5 rule 8) before the signature is verified.
+func checkSignerForm(sig []byte, signer keys.SignerKey, what string) error {
+	if len(sig) != signer.SignatureSize() {
+		return fmt.Errorf("%w: %s: signature not in the form of %s signer", keys.ErrForm, what, formName(signer.IsHybrid()))
+	}
+	return nil
+}
+
+// formName names the form of a signer for messages.
+func formName(hybrid bool) string {
+	if hybrid {
+		return "a hybrid"
+	}
+	return "an Ed25519"
+}
+
+// validHybridKEMPub reports whether pk is an MLKEM768-X25519 public key
+// (HPKE KEM 0x647a, 1216 bytes).
+func validHybridKEMPub(pk hpke.PublicKey) bool {
+	return pk != nil && pk.KEM().ID() == keys.HybridKEMID && len(pk.Bytes()) == keys.HybridKEMPublicKeySize
+}
+
+// newHybridKEMPub parses an MLKEM768-X25519 public key of exactly 1216
+// bytes.
+func newHybridKEMPub(b []byte) (hpke.PublicKey, error) {
+	if len(b) != keys.HybridKEMPublicKeySize {
+		return nil, fmt.Errorf("MLKEM768-X25519 key has %d bytes", len(b))
+	}
+	return hpke.MLKEM768X25519().NewPublicKey(b)
+}
+
+// sameHybridKEMPub reports whether a and b are the same MLKEM768-X25519
+// public key.
+func sameHybridKEMPub(a, b hpke.PublicKey) bool {
+	return validHybridKEMPub(a) && validHybridKEMPub(b) && bytes.Equal(a.Bytes(), b.Bytes())
+}
+
+// validMLDSAPub reports whether pk is an ML-DSA-65 public key.
+func validMLDSAPub(pk *mldsa.PublicKey) bool {
+	return pk != nil && len(pk.Bytes()) == keys.MLDSAPublicKeySize && pk.Parameters() == mldsa.MLDSA65()
+}
+
 // ------------------------------------------------------- wrap (epoch keys)
 
 // EpochKeysSchema is the plaintext of members/<user-id>.wrap (2.4): the
@@ -53,28 +118,97 @@ var EpochKeysSchema = rec.MustSchema("gomail/v1/rec/epoch-keys",
 	bytes32(5, "index", true),
 )
 
-// EpochKeys are the private keys of one epoch.
+// EpochKeys are the private keys of one epoch, in the fields of its
+// suite (2.4, 3.8): Content and Meta (X25519) for suite 1, ContentHybrid
+// and MetaHybrid (MLKEM768-X25519, from their 32-byte seeds) for suite 2;
+// the fields of the other suite are nil. The record is the same for both
+// suites, three values of 32 bytes; DecodeEpochKeys reads them in the
+// suite of the epoch, and Matches binds that reading to the public keys
+// in epoch.rec.
 type EpochKeys struct {
-	MailboxID ID
-	Epoch     uint32
-	Content   *ecdh.PrivateKey
-	Meta      *ecdh.PrivateKey
-	Index     [32]byte
+	MailboxID     ID
+	Epoch         uint32
+	Content       *ecdh.PrivateKey // suite 1
+	Meta          *ecdh.PrivateKey // suite 1
+	ContentHybrid hpke.PrivateKey  // suite 2
+	MetaHybrid    hpke.PrivateKey  // suite 2
+	Index         [32]byte
+}
+
+// suite returns the suite whose fields k uses; 0 if the fields are
+// incomplete or of both suites.
+func (k *EpochKeys) suite() envelope.Suite {
+	x := k.Content != nil && k.Meta != nil
+	h := k.ContentHybrid != nil && k.MetaHybrid != nil
+	none := k.Content == nil && k.Meta == nil && k.ContentHybrid == nil && k.MetaHybrid == nil
+	switch {
+	case none:
+		return 0
+	case x && k.ContentHybrid == nil && k.MetaHybrid == nil:
+		return envelope.Suite1
+	case h && k.Content == nil && k.Meta == nil:
+		return envelope.Suite2
+	}
+	return 0
+}
+
+// hybridSeed returns a copy of the 32-byte seed of an MLKEM768-X25519
+// private key. Bytes of a hybrid hpke.PrivateKey returns the seed held
+// by the key itself, not a copy (PQ-ENTWURF 2.3, D04 Nachtrag 56); it is
+// therefore cloned at once and never overwritten. The caller wipes the
+// copy.
+func hybridSeed(k hpke.PrivateKey) ([]byte, error) {
+	if k == nil || k.KEM().ID() != keys.HybridKEMID {
+		return nil, fmt.Errorf("%w: not an MLKEM768-X25519 key", ErrRecord)
+	}
+	b, err := k.Bytes()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRecord, err)
+	}
+	if len(b) != 32 {
+		return nil, fmt.Errorf("%w: MLKEM768-X25519 seed has %d bytes", ErrRecord, len(b))
+	}
+	return bytes.Clone(b), nil
 }
 
 // Encode returns the canonical encoding. The caller wipes the result.
+// For suite 2 the seeds are copied before they are encoded and only the
+// copies are wiped, so encoding the same keys again gives the same bytes
+// (PQ-ENTWURF 2.3).
 func (k *EpochKeys) Encode() ([]byte, error) {
-	if k.MailboxID.IsZero() || k.Epoch == 0 || k.Content == nil || k.Meta == nil {
+	if k.MailboxID.IsZero() || k.Epoch == 0 {
 		return nil, fmt.Errorf("%w: incomplete epoch keys", ErrRecord)
 	}
-	c, m := k.Content.Bytes(), k.Meta.Bytes()
+	var c, m []byte
+	var err error
+	switch k.suite() {
+	case envelope.Suite1:
+		c, m = k.Content.Bytes(), k.Meta.Bytes() // copies (crypto/ecdh)
+	case envelope.Suite2:
+		if c, err = hybridSeed(k.ContentHybrid); err != nil {
+			return nil, err
+		}
+		if m, err = hybridSeed(k.MetaHybrid); err != nil {
+			keys.Wipe(c)
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: incomplete epoch keys", ErrRecord)
+	}
 	defer keys.Wipe(c)
 	defer keys.Wipe(m)
 	return rec.New(EpochKeysSchema).SetBytes(1, k.MailboxID[:]).SetU32(2, k.Epoch).SetBytes(3, c).SetBytes(4, m).SetBytes(5, k.Index[:]).Encode()
 }
 
-// DecodeEpochKeys decodes the plaintext of a wrap.
-func DecodeEpochKeys(data []byte) (*EpochKeys, error) {
+// DecodeEpochKeys decodes the plaintext of a wrap of an epoch of suite
+// suite: content and meta are X25519 keys for suite 1 and seeds of
+// MLKEM768-X25519 keys for suite 2 (3.8). Any other suite is rejected.
+// The caller passes the suite of the epoch the wrap belongs to and
+// checks the keys against it with Matches.
+func DecodeEpochKeys(data []byte, suite envelope.Suite) (*EpochKeys, error) {
+	if suite != envelope.Suite1 && suite != envelope.Suite2 {
+		return nil, fmt.Errorf("%w: unknown suite %d", ErrRecord, suite)
+	}
 	r, err := rec.Decode(EpochKeysSchema, data)
 	if err != nil {
 		return nil, err
@@ -84,11 +218,21 @@ func DecodeEpochKeys(data []byte) (*EpochKeys, error) {
 	defer keys.Wipe(c)
 	defer keys.Wipe(m)
 	defer keys.Wipe(ix)
-	if k.Content, err = ecdh.X25519().NewPrivateKey(c); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRecord, err)
-	}
-	if k.Meta, err = ecdh.X25519().NewPrivateKey(m); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRecord, err)
+	if suite == envelope.Suite2 {
+		// NewPrivateKey copies the seed, so c and m may be wiped.
+		if k.ContentHybrid, err = hpke.MLKEM768X25519().NewPrivateKey(c); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRecord, err)
+		}
+		if k.MetaHybrid, err = hpke.MLKEM768X25519().NewPrivateKey(m); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRecord, err)
+		}
+	} else {
+		if k.Content, err = ecdh.X25519().NewPrivateKey(c); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRecord, err)
+		}
+		if k.Meta, err = ecdh.X25519().NewPrivateKey(m); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRecord, err)
+		}
 	}
 	copy(k.Index[:], ix)
 	if k.MailboxID.IsZero() || k.Epoch == 0 {
@@ -98,7 +242,10 @@ func DecodeEpochKeys(data []byte) (*EpochKeys, error) {
 }
 
 // Matches reports whether the keys belong to epoch e: same mailbox, same
-// number and public keys equal to those in the signed epoch.rec.
+// number, keys in the form of the suite of e, and public keys computed
+// from them equal to those in the signed epoch.rec. Keys read in the
+// other suite never match (3.8: the reading of the three values is bound
+// to the suite of the epoch).
 //
 // The index key (Index) is deliberately not bound: it is a symmetric HMAC
 // key (search marks, 6.1) without a public part, and epoch.rec carries no
@@ -116,14 +263,28 @@ func DecodeEpochKeys(data []byte) (*EpochKeys, error) {
 // epoch.rec (a hash of the index key), a format change outside the tasks
 // so far.
 func (k *EpochKeys) Matches(e *Epoch) bool {
-	return k.MailboxID == e.MailboxID && k.Epoch == e.Number &&
-		k.Content.PublicKey().Equal(e.ContentPub) && k.Meta.PublicKey().Equal(e.MetaPub)
+	if e == nil || k.MailboxID != e.MailboxID || k.Epoch != e.Number || k.suite() != e.Suite {
+		return false
+	}
+	switch e.Suite {
+	case envelope.Suite1:
+		return e.ContentPub != nil && e.MetaPub != nil &&
+			k.Content.PublicKey().Equal(e.ContentPub) && k.Meta.PublicKey().Equal(e.MetaPub)
+	case envelope.Suite2:
+		return sameHybridKEMPub(k.ContentHybrid.PublicKey(), e.ContentHybridPub) &&
+			sameHybridKEMPub(k.MetaHybrid.PublicKey(), e.MetaHybridPub)
+	}
+	return false
 }
 
-// Zero wipes the index key. ecdh keys cannot be wiped (DECISIONS D04).
+// Zero wipes the index key and drops the private keys. ecdh keys and the
+// MLKEM768-X25519 keys cannot be wiped (DECISIONS D04); the seed that
+// Bytes of a hybrid key returns belongs to the key and is never
+// overwritten here.
 func (k *EpochKeys) Zero() {
 	keys.Wipe(k.Index[:])
 	k.Content, k.Meta = nil, nil
+	k.ContentHybrid, k.MetaHybrid = nil, nil
 }
 
 // ---------------------------------------------------------------- metadata
@@ -510,11 +671,17 @@ const (
 
 // PlatformKeySchema is a private platform key file written by
 // gomail-ceremony (never into the data directory): role, generation and
-// the 32-byte Ed25519 seed.
+// the 32-byte Ed25519 seed. Version 1.5 (3.8) adds field 4 seed_mldsa,
+// the 32-byte ML-DSA-65 seed: required exactly on a platform with a
+// hybrid pin and forbidden otherwise. The file does not say which form
+// is expected; the reader is told by its caller: DecodePlatformKey reads
+// the Ed25519 form and rejects field 4, DecodeHybridPlatformKey reads
+// the hybrid form and requires it.
 var PlatformKeySchema = rec.MustSchema("gomail/v1/rec/platform-key",
 	rec.Field{Num: 1, Name: "role", Kind: rec.U8, Required: true},
 	rec.Field{Num: 2, Name: "gen", Kind: rec.U32, Required: true},
 	bytes32(3, "seed", true),
+	bytes32(4, "seed_mldsa", false),
 )
 
 // EncodePlatformKey encodes a private key file. The caller wipes the result.
@@ -525,7 +692,10 @@ func EncodePlatformKey(role uint8, gen uint32, priv ed25519.PrivateKey) ([]byte,
 	return rec.New(PlatformKeySchema).SetU8(1, role).SetU32(2, gen).SetBytes(3, priv.Seed()).Encode()
 }
 
-// DecodePlatformKey decodes a private key file.
+// DecodePlatformKey decodes a private key file of a platform with an
+// Ed25519 pin. A file with field 4 (the ML-DSA seed of a hybrid
+// platform) is rejected (keys.ErrForm): it belongs to a hybrid pin and
+// is read with DecodeHybridPlatformKey.
 func DecodePlatformKey(data []byte) (role uint8, gen uint32, priv ed25519.PrivateKey, err error) {
 	r, err := rec.Decode(PlatformKeySchema, data)
 	if err != nil {
@@ -533,10 +703,55 @@ func DecodePlatformKey(data []byte) (role uint8, gen uint32, priv ed25519.Privat
 	}
 	seed := r.Bytes(3)
 	defer keys.Wipe(seed)
+	if r.Has(4) {
+		ml := r.Bytes(4)
+		keys.Wipe(ml)
+		return 0, 0, nil, fmt.Errorf("%w: %w: key file with an ML-DSA seed on a platform without hybrid pin", ErrRecord, keys.ErrForm)
+	}
 	if r.U32(2) == 0 || r.U8(1) > KeyRoleIngest {
 		return 0, 0, nil, fmt.Errorf("%w: invalid platform key", ErrRecord)
 	}
 	return r.U8(1), r.U32(2), ed25519.NewKeyFromSeed(seed), nil
+}
+
+// EncodeHybridPlatformKey encodes a private key file of a platform with
+// a hybrid pin: both seeds of priv (Ed25519 and ML-DSA-65). The caller
+// wipes the result.
+func EncodeHybridPlatformKey(role uint8, gen uint32, priv *keys.HybridPrivateKey) ([]byte, error) {
+	if gen == 0 || priv == nil || priv.Public() == nil {
+		return nil, fmt.Errorf("%w: invalid platform key", ErrRecord)
+	}
+	ml := priv.MLDSA.Bytes() // the seed, a copy (crypto/mldsa)
+	defer keys.Wipe(ml)
+	if len(ml) != 32 {
+		return nil, fmt.Errorf("%w: invalid platform key", ErrRecord)
+	}
+	return rec.New(PlatformKeySchema).SetU8(1, role).SetU32(2, gen).SetBytes(3, priv.Ed25519.Seed()).SetBytes(4, ml).Encode()
+}
+
+// DecodeHybridPlatformKey decodes a private key file of a platform with
+// a hybrid pin. Field 4 is required (keys.ErrForm without it).
+func DecodeHybridPlatformKey(data []byte) (role uint8, gen uint32, priv *keys.HybridPrivateKey, err error) {
+	r, err := rec.Decode(PlatformKeySchema, data)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	seed := r.Bytes(3)
+	defer keys.Wipe(seed)
+	if !r.Has(4) {
+		return 0, 0, nil, fmt.Errorf("%w: %w: key file without ML-DSA seed on a platform with hybrid pin", ErrRecord, keys.ErrForm)
+	}
+	ml := r.Bytes(4)
+	defer keys.Wipe(ml)
+	if r.U32(2) == 0 || r.U8(1) > KeyRoleIngest {
+		return 0, 0, nil, fmt.Errorf("%w: invalid platform key", ErrRecord)
+	}
+	// NewPrivateKey copies the seed, so ml may be wiped.
+	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), ml)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("%w: ML-DSA seed: %v", ErrRecord, err)
+	}
+	return r.U8(1), r.U32(2), &keys.HybridPrivateKey{Ed25519: ed25519.NewKeyFromSeed(seed), MLDSA: sk}, nil
 }
 
 // Limits of the pin and of the witness list (translog doc.go "Pin"). The
@@ -975,7 +1190,7 @@ var AddressSchema = rec.MustSchema("gomail/v1/rec/address",
 	id16(2, "mailbox_id", true),
 	rec.Field{Num: 3, Name: "valid_from", Kind: rec.I64, Required: true},
 	rec.Field{Num: 4, Name: "admin_gen", Kind: rec.U32, Required: true},
-	rec.Field{Num: 5, Name: "sig", Kind: rec.Bytes, Size: ed25519.SignatureSize},
+	sigField(5),
 )
 
 // AddressAssignment is a decoded address record.
@@ -1018,18 +1233,51 @@ func (a *AddressAssignment) Sign(admin ed25519.PrivateKey) error {
 	return err
 }
 
+// SignHybrid signs the assignment in hybrid form with the hybrid admin
+// key of generation AdminGen (3.7).
+func (a *AddressAssignment) SignHybrid(admin *keys.HybridPrivateKey) error {
+	if err := a.check(); err != nil {
+		return err
+	}
+	tbs, err := a.record(false).Encode()
+	if err != nil {
+		return err
+	}
+	a.Signature, err = keys.SignHybrid(admin, keys.DomainAddress, tbs)
+	return err
+}
+
 // Encode returns the canonical encoding of a signed assignment.
 func (a *AddressAssignment) Encode() ([]byte, error) {
 	if err := a.check(); err != nil {
 		return nil, err
 	}
-	if len(a.Signature) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("%w: address assignment is not signed", ErrRecord)
+	if err := checkSigLen(a.Signature, "address assignment"); err != nil {
+		return nil, err
 	}
 	return a.record(true).Encode()
 }
 
-// Verify checks the signature with the admin key.
+// VerifyBy checks the signature with admin, the admin key of generation
+// AdminGen in its form, from its verified certificate (3.5 rule 8): a
+// hybrid admin key accepts only a hybrid signature, an Ed25519 key only
+// an Ed25519 signature (keys.ErrForm otherwise).
+func (a *AddressAssignment) VerifyBy(admin keys.SignerKey) error {
+	if err := checkSignerForm(a.Signature, admin, "address assignment"); err != nil {
+		return err
+	}
+	tbs, err := a.record(false).Encode()
+	if err != nil {
+		return err
+	}
+	if !keys.VerifyAs(admin, keys.DomainAddress, tbs, a.Signature) {
+		return keys.ErrSignature
+	}
+	return nil
+}
+
+// Verify checks the Ed25519 signature with the admin key. It sees only
+// an Ed25519 key: a hybrid signature never verifies here (VerifyBy).
 func (a *AddressAssignment) Verify(admin ed25519.PublicKey) error {
 	tbs, err := a.record(false).Encode()
 	if err != nil {
@@ -1049,6 +1297,9 @@ func DecodeAddressAssignment(data []byte) (*AddressAssignment, error) {
 	}
 	if !r.Has(5) {
 		return nil, fmt.Errorf("%w: address assignment is not signed", ErrRecord)
+	}
+	if err := checkSigLen(r.Bytes(5), "address assignment"); err != nil {
+		return nil, err
 	}
 	a := &AddressAssignment{Address: r.String(1), MailboxID: idFromBytes(r.Bytes(2)), ValidFrom: r.I64(3), AdminGen: r.U32(4), Signature: r.Bytes(5)}
 	if err := a.check(); err != nil {
