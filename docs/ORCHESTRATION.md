@@ -965,3 +965,4 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
 - 02:42 UTC: Neuer Volllauf `fr-m58` auf 1486468 (enthält P2 bce30e3).
 - 02:46 UTC: 59 nachgezogen (0d589e4 ersetzt be65884: `admitUser` lehnt Feld 5 mit `ErrEntry` ab, „hybrid users are not supported yet“; Durchsicht der übrigen Wege: alle schon geschlossen; Mutanten „Sperre entfernt“ und „falsche Klasse“ rot). Zwei Prüfer gestartet.
 - 02:47 UTC: Check-in: up 2 hours, 5 minutes (kein Neustart seit 00:42), `fr-m58` läuft, 2/67, rot: keiner; frei 44G. Aktiv: zwei Prüfer 59 (P3). Wartend: 60 (P3b).
+- 02:48 UTC: Auftrag 61 (Doku-Nachzug: Hinweise 48g–58, P1/P2 in AUDIT/HANDOFF) angelegt und gestartet, ein Prüfer; läuft parallel zu den Prüfungen von 59, berührt nur `docs/*.md`.
