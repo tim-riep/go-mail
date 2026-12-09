@@ -28,6 +28,19 @@ func hook(step string) error {
 	return nil
 }
 
+// viewHook lets tests run at the steps of view of an operator log
+// (task 64): "tree" once tree.rec was read without log/lock, where an
+// appender of another process (another fileLog, another l.mu) may commit
+// at any time, and "locked" once the recheck of a finding of refuse
+// holds log/lock (lockedView). nil outside tests.
+var viewHook func(step string)
+
+func viewStep(step string) {
+	if viewHook != nil {
+		viewHook(step)
+	}
+}
+
 // fileLog is the log on a data directory: a client log when v is set,
 // an operator log otherwise (operatorLog).
 type fileLog struct {
@@ -508,24 +521,31 @@ func (l *fileLog) appendLocked(e *Entry, obj any, enc []byte, leaf tlog.Hash) (i
 
 // refuse implements finding 03d-3: an entry beyond the next index or a
 // head beyond the committed size means that tree.rec was rolled back or
-// damaged; nothing is deleted.
+// damaged; nothing is deleted. That holds under log/lock, where Append,
+// SignHead and PublishHead call it; view, which reads without the lock,
+// judges both findings (errBeyond) again under log/lock (task 64).
 func (l *fileLog) refuse(tree treeState) error {
 	ok, err := l.f.exists(EntryPath(tree.Size + 1))
 	if err != nil {
 		return err
 	}
 	if ok {
-		return fmt.Errorf("%w: an entry beyond the committed size exists (tree.rec rolled back?)", ErrConsistency)
+		return fmt.Errorf("%w: an entry %w exists (tree.rec rolled back?)", ErrConsistency, errBeyond)
 	}
 	newest, err := l.f.newestHeadSize()
 	if err != nil {
 		return err
 	}
 	if newest > tree.Size {
-		return fmt.Errorf("%w: a head beyond the committed size exists (tree.rec rolled back?)", ErrConsistency)
+		return fmt.Errorf("%w: a head %w exists (tree.rec rolled back?)", ErrConsistency, errBeyond)
 	}
 	return nil
 }
+
+// errBeyond marks the two findings of refuse, an entry or a head beyond
+// the committed size; its text is part of their messages, which stay as
+// before task 64.
+var errBeyond = errors.New("beyond the committed size")
 
 // removeLeftovers removes what an interrupted append left at index n:
 // the entry, its key file and the tiles of tlog.NewTiles(8, n, n+1).
@@ -667,10 +687,52 @@ func (l *fileLog) addPending(index int64, leaf tlog.Hash) {
 // 15c finding 2), so that Lookup and every Check fail closed like Append
 // and SignHead; operatorCur refuses a tree smaller than the one this
 // process saw.
+//
+// view holds l.mu but not log/lock (task 63, task 64). An appender of
+// another process, or of another fileLog of this process, may commit
+// after tree.rec was read: two appends leave an entry beyond the next
+// index of the tree read, one append and a head a head beyond its size,
+// without any rollback. A finding of refuse without the lock is
+// therefore judged again under log/lock (lockedView), as Append judges;
+// view answers from the committed tree only once refuse passes, without
+// the lock or under it.
 func (l *fileLog) view() (*state, error) {
 	if l.v != nil {
 		return l.ref, nil
 	}
+	tree, err := l.f.readTree()
+	if err != nil {
+		return nil, err
+	}
+	viewStep("tree")
+	err = l.refuse(tree)
+	if errors.Is(err, errBeyond) {
+		return l.lockedView(err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return l.getCur(tree)
+}
+
+// lockedView is view under log/lock after refuse found an entry or a
+// head beyond the size read without the lock (found): it reads tree.rec
+// again and runs refuse and getCur under the lock, as appendLocked does,
+// so that the verdict rests on the lock, not on the order in which
+// appenders write, and the state is that of the tree judged. Under the
+// lock no append is half done (one crashed append leaves at most entry
+// n behind, doc.go "File format of data/log/"), so a finding there is a
+// rolled-back or damaged tree.rec and is returned. If the lock cannot be
+// taken, found is returned (fail closed). Lock order (doc.go, "Lock:"):
+// l.mu before log/lock, as in Append; view never runs under log/lock,
+// and translog takes no other lock under it.
+func (l *fileLog) lockedView(found error) (*state, error) {
+	unlock, err := store.LockPath(l.f.path(LockFile))
+	if err != nil {
+		return nil, found
+	}
+	defer unlock()
+	viewStep("locked")
 	tree, err := l.f.readTree()
 	if err != nil {
 		return nil, err

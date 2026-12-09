@@ -88,13 +88,28 @@
 // Readers read tree.rec first and never look beyond its size, so they
 // need no lock: everything below the size is immutable. On open, the
 // root hash recomputed from the tiles must equal tree.rec
-// (ErrConsistency otherwise).
+// (ErrConsistency otherwise). The one exception is the refusal above in
+// the reads of an operator log (view: Lookup, every Check, Head,
+// LogKeys, Invalid; task 15c): without the lock, an entry beyond n+1 or
+// a head beyond n is also what appenders of other processes leave that
+// committed after tree.rec was read (task 63). view therefore judges
+// such a finding again under log/lock, from tree.rec read anew, as
+// Append does; if the lock cannot be taken, the finding stands (task
+// 64).
 //
 // Lock: log/lock is a POSIX record lock as store uses for mailboxes
 // (task 02: OFD locks on Linux, fcntl elsewhere). Appends and head
-// writes hold it; readers do not. The lock is never held together with a
-// mailbox lock in the other order: a client that appends an epoch n > 1
-// takes the mailbox lock first, then log/lock (lock order mailbox, log).
+// writes hold it; readers do not, except view of an operator log for
+// that recheck. The lock is the last one taken: translog takes no other
+// lock while it holds log/lock and never reads through view under it
+// (the in-process lock registry of store would wait for itself). Lock
+// order: l.mu of a log before log/lock (Append, SignHead, PublishHead,
+// view); "gomail-server address add" takes addresses.lock before
+// log/lock (Append, Lookup under addresses.lock); the mailbox lock
+// comes before log/lock (ingest reads the log under it). The lock is
+// never held together with a mailbox lock in the other order: a client
+// that appends an epoch n > 1 takes the mailbox lock first, then
+// log/lock (lock order mailbox, log).
 // Epoch 1 is appended without any mailbox lock (finding 03d-4): before
 // its log entry the mailbox exists nowhere in the data directory, so
 // nobody else can hold its lock, and store.LockMailbox would create

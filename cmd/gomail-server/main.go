@@ -832,9 +832,16 @@ func address(args []string, stdout, stderr io.Writer) int {
 	// The certificate in the log (2.3, translog doc.go "Platform
 	// generations"), on the same bytes: Append checks the assignment
 	// against the logged certificate (admitAddress) and would refuse
-	// later with a less clear error.
+	// later with a less clear error. Only a certificate that the log does
+	// not hold as a valid entry with these bytes (ErrNotInLog,
+	// ErrMismatch, ErrEntry) is adminCertInvalid; any other error of the
+	// log (ErrConsistency, ErrIO, ...) says nothing about the certificate
+	// and is reported as it is (task 64).
 	if err := tl.CheckPlatform(store.PlatformFileName("admin", gen, "cert"), raw); err != nil {
-		return fail(stderr, fmt.Errorf("%s: %w", adminCertInvalid, err))
+		if errors.Is(err, translog.ErrNotInLog) || errors.Is(err, translog.ErrMismatch) || errors.Is(err, translog.ErrEntry) {
+			return fail(stderr, fmt.Errorf("%s: %w", adminCertInvalid, err))
+		}
+		return fail(stderr, err)
 	}
 	// The signed assignment goes into the log before the working copy
 	// addresses.json changes (2.3, translog doc.go "Who writes"). Under
