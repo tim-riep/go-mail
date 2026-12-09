@@ -841,3 +841,50 @@ Eingeordnet am Stand 3e06f23 in `docs/tasks/20-triage.md` (Auftrag 20c): jeder P
 ### Anhalten 02.12.2026, 10:00 MEZ
 
 - Keine Agenten, kein Volllauf aktiv; alle geprüften Commits zusammengeführt (zuletzt 49g als 8eaeb8e). Stand in ORCHESTRATION Abschnitt 17. Worktrees `wt48g`, `wt49g` und frühere bleiben unverändert im Scratchpad.
+
+## Fortsetzung bis 09.12.2026, 10:00 MEZ (Post-Quanten-Umstellung und Verbesserungen)
+
+Jede Zeile hat Einzelheiten in ORCHESTRATION Abschnitt 18. Die Notizen der Umsetzer liegen unter `scratchpad/impl<N>/`, die der Prüfer unter `scratchpad/rev<N>-<k>/`. Jeder Commit wurde nach Abnahme zusammengeführt. In keinem Fall blieb ein Fund über „niedrig“ offen.
+
+| Auftrag | Inhalt | Prüfung | Zusammengeführt |
+|---|---|---|---|
+| 51 | Suche in smtpd/loghttp (Befund, Grundlage für 52) | – | – |
+| 52, 52b | smtpd: Teilzeilen, Schreibfristen, `panic` in `Commit` | zwei Prüfer, je Runde | c1d52f6, 0b5dea1 |
+| 53, 53b | Werkzeugkette go1.27.5; Nacharbeit Doku und Unicode 17 (53 M1 mittel → 53b) | ein Prüfer, zwei Runden | 4d0d6f6, b61f245 |
+| 54 | JSON-Fehler ohne Dateiinhalt | zwei Prüfer | b3163b2 |
+| 55, 55b | `JSONError`, Abschalttests, Testschliff | zwei Prüfer | ae4f36a, 3940eb5 |
+| 50, 50b–50e | PQ-Entwurf Fassungen 1–5 | je zwei Prüfer | c0e4c66 … 1ff4e2b |
+| 56, 56b | P0: Spezifikation 1.5, D96–D98, S12 | zwei Prüfer | 722f041, 0b59479, d4dc6bd |
+| 57, 57b | P1 `keys` hybrid | zwei Prüfer | 85921d7, d67f3ce |
+| 58 | P2 `envelope` Suite 2 | zwei Prüfer | bce30e3 |
+| 59 | P3 `store` hybrid (59-2 N1 niedrig offen, Restpunkt) | zwei Prüfer | 7c6c525 |
+| 61 | Doku-Nachzug 1 (52–58) | ein Prüfer | 43a836a |
+| 60 | P3b `translog` Log-Zustand, Nachzug 1 | zwei Prüfer, zwei Runden | 49bb527 |
+| 63/64 | Befund 63 (Wettlauf in `view`, mittel), Behebung unter `log/lock` | zwei Prüfer | 1671db7 |
+| 65 | Doku-Nachzug 2 (P3, P3b, 64) | ein Prüfer | b935620 |
+| 66 | `identityKey` meldet Logfehler unverfälscht; Tests nach 64 | ein Prüfer | 86cb59c |
+| 62 | P6 hybride Zeugen und Köpfe; Sperre hybrider Pins in Client/Zeremonie (Nachzug 1) | zwei Prüfer, zwei Runden | fe91f67 |
+| 68 | Testschliff nach 66, `doc.go` „at or beyond n+1“ | ein Prüfer | b65fc73 |
+| 67, 67b | Doku-Nachzug 3 (P6, 66) mit Nacharbeit | ein Prüfer, zwei Runden | 6a3fa4d, 7e09b5d |
+| 69 | `translog.Open` kopiert Identitäten und Widerrufe; Kommentare | zwei Prüfer | c157f94 |
+| 69b | Testschliff nach 69 | zwei Prüfer | 7b4c78a |
+
+**Volläufe:**
+- `fr-m58`, `fr-m59` und `fr-m60` (Stand P3b, d272a54) liefen 67/67 grün.
+- In `fr-m59` war ein Schritt rot. Er lief unter doppelter Last, weil versehentlich zwei Läufer gestartet waren, und deckte Befund 63 auf.
+- `fr-m66` wurde bei 4/67 angehalten und durch `fr-m62` ersetzt.
+- `fr-m62` (44fe02f, mit P6) läuft bis zum Anhalten und lässt sich fortsetzen.
+
+**Vorfälle:**
+- **Neustart des Containers am 09.12. um 04:09 UTC.** Die Prüfer 60-1 und 60-2 wurden wieder aufgenommen. Ihre Kopien hatten sie selbst wiederhergestellt.
+- **Doppelter Volllauf-Läufer.** Ursache war `nohup … &` in einer Befehlskette. Lehre: Volläufe nur über einen Hintergrundaufruf des Werkzeugs starten und danach die Prozesse zählen.
+- **Falsche Uhrzeiten in ORCHESTRATION** (mehrfach, berichtigt). Lehre: Uhrzeiten immer mit `date -u` setzen.
+
+**Restpunkte:** stehen in `docs/tasks/50-restpunkte.md`, nach Paket P4–P9, Testschliff, Doku und Fragen.
+
+### Anhalten 09.12.2026, 10:00 MEZ
+
+- Es laufen keine Agenten. Der Volllauf `fr-m62` ist bei 22/67 angehalten, rot war keiner; er lässt sich fortsetzen.
+- Alle geprüften Commits sind zusammengeführt, zuletzt 69b als 7b4c78a.
+- Der Stand steht in ORCHESTRATION Abschnitt 19.
+- Worktrees `wt57` … `wt69b` und `orch/src-*` bleiben unverändert im Scratchpad.

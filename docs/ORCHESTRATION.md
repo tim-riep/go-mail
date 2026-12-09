@@ -1019,3 +1019,145 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
 - 08:21 UTC: 69b fertig: ec1a92d (+8/−4: Test an `ids[0]`, `c[i] = id`, Satzbau `doc.go`; Mutanten „nur i>0“ und „nur letztes Element“ sterben jetzt, auf der Basis überlebten sie). Patch abgelegt; beide Prüfer von 69 wieder aufgenommen (Frist 08:48 UTC).
 - 08:26 UTC: Prüfungen 69b: beide abnahmefähig, keine Funde (Mutanten H/I bzw. M10/M11 sterben jetzt, neue Mutanten P/Q zu `c[i] = id` getötet; Kopie bleibt tief; Satz inhaltsgleich); stilistischer Hinweis zu `doc.go`. **69b zusammengeführt** (7b4c78a aus ec1a92d). Vektoren unverändert; gofmt/vet, translog/..., cmd/gomail-server grün. Keine Agenten mehr aktiv; keine neuen Aufträge vor dem Anhalten.
 - 08:47 UTC: Check-in: up 4:38 (kein Neustart seit 04:09), Last 2,3; `fr-m62` (44fe02f, mit P6) 22/67, rot: keiner; frei 33G. Keine Agenten aktiv; kein neuer Auftrag vor dem Anhalten um 09:00 UTC.
+- 09:00 UTC: Anhalten auf Anweisung: `fr-m62` bei 22/67 angehalten (rot: keiner; fortsetzbar). Keine Agenten aktiv. Stand in Abschnitt 19.
+
+## 19. Stand beim Anhalten (09.12.2026, 10:00 Uhr MEZ, auf Anweisung des Auftraggebers)
+
+Es laufen keine Agenten mehr, der stündliche Check-in ist gelöscht. Der Volllauf `fr-m62` ist bei 22/67 angehalten (rot: keiner). Er lässt sich fortsetzen mit `cd $S/orch && FR_TOOLCHAIN=go1.27.5 FR_GOCACHE=$S/orch/gocache127 nice -n 19 ./fullrun3.sh $S/orch/src-m62 $S/orch/fr-m62`.
+
+Der Container startete einmal neu, am 09.12. um 04:09 UTC. Zwei Prüfungen wurden danach wieder aufgenommen, verloren ging nichts.
+
+Jeder geprüfte Commit ist zusammengeführt; es liegt kein geprüfter, aber nicht zusammengeführter Commit vor. Die Patches liegen unter `docs/tasks/patches/`.
+
+**M1 A–F:** unverändert. A, B, C, D und F sind erfüllt, E nur bedingt (Zwei-Maschinen-Test über NFSv4 ist hier nicht möglich).
+
+**Post-Quanten-Umstellung (Anweisung „unbedingt auch auf quanten secure crypto umstellen“):**
+
+| Paket | Inhalt | Commit |
+|---|---|---|
+| P0 | Spezifikation 1.5 (PLAN; Entwurf Fassung 5, `docs/PQ-ENTWURF.md`) | 722f041, 0b59479 |
+| P1 | `keys` hybrid (Ed25519+ML-DSA-65, Ableitungen, Zertifikate, Schlüsselspeicher v2) | 85921d7, Tests d67f3ce |
+| P2 | `envelope` Suite 2 (ML-KEM-768+X25519, hybride Signatur), additiv | bce30e3 |
+| P3 | `store`: Datensätze in hybrider Form | 7c6c525 |
+| P3b | `translog`: gemeinsamer Log-Zustand, Pin „ganz oder gar nicht“, Sperren | 49bb527 |
+| P6 | `translog`, `witness`, `loghttp`: hybride Zeugen und Köpfe; Sperre hybrider Pins in Client und Zeremonie | fe91f67 |
+
+- **Noch offen, in dieser Reihenfolge:** P7 (Zeremonie und `init`), P7b (Client), P5, P4 (Server), P8 (Aktivierung), P9 (Befehle).
+- **Bis P8 wird im Betrieb nichts hybrid erzeugt.** Jeder Zwischenstand ist fail closed (Vorgabe 4):
+  - der Client lehnt einen hybriden Pin bis P7b ab, die Zeremonie bis P7;
+  - `InitDev` lehnt hybride Zeugen ab, der Server einen hybriden Pin bis P4.
+- **Go 1.27.5** ist Pflicht, wegen `crypto/mldsa` und `crypto/mlkem`.
+- **Die Phase-0-Vektoren sind byte-gleich.** Geändert sind nur die zwei Generatoren unter `gen/`.
+
+**Seit dem letzten Bericht (02.12.) zusammengeführt** (Einzelheiten in Abschnitt 18):
+
+Werkzeugkette und Server:
+- 4d0d6f6 und b61f245: Werkzeugkette go1.27.5; Unicode 17 hingenommen.
+- c1d52f6, 0b5dea1: smtpd (Teilzeilen, Schreibfristen, Logzeile bei `panic` in `Commit`).
+- b3163b2, ae4f36a, 3940eb5: JSON-Fehler ohne Dateiinhalt, `JSONError`, Tests.
+
+Doku:
+- c0e4c66 bis 1ff4e2b: PQ-Entwurf Fassungen 1 bis 5.
+- d4dc6bd: D96–D98, S12.
+- 43a836a: Nachzug 1.
+- b935620: Nachzug 2.
+- 6a3fa4d, 7e09b5d: Nachzug 3 (P6, 66) mit Nacharbeit 67b.
+
+Post-Quanten: die Pakete aus der Tabelle oben.
+
+Befunde und Tests:
+- **Befund 63:** echter Wettlauf in `translog` `view()`, mittel, fail closed. Behoben mit 1671db7 (Nachprüfung unter `log/lock`).
+- 86cb59c: `identityKey` meldet Logfehler unverfälscht.
+- b65fc73 (68): Testschliff nach 66, Kommentare in `translog/doc.go`.
+- c157f94 (69): `translog.Open` kopiert Identitäten und Widerrufe vor der Prüfung.
+- 7b4c78a (69b): Testschliff nach 69.
+
+Volläufe:
+- `fr-m58`, `fr-m59` und `fr-m60` (Stand P3b) sind 67/67 grün.
+- In `fr-m59` war ein Schritt rot: Er lief unter doppelter Last und deckte Befund 63 auf.
+
+**Offen:**
+- Restpunkte in `docs/tasks/50-restpunkte.md`, je Paket P4–P9 sowie Testschliff, Doku und Fragen. Es gibt nur niedrige Funde und Hinweise, keinen Fund über „niedrig“.
+- Volllauf `fr-m62` fortsetzen; danach einen Volllauf auf dem Kopf (mit 67–69b; nur Tests, Kommentare und die Kopie in `Open`).
+- Aus dem Bericht vom 02.12.: das fremde Verzeichnis `/TestCheckReleaseRelativeTMPDIR4280819366` und die Entscheidungsvorlage `docs/ENTSCHEIDUNGEN-OFFEN.md` (A1–A12).
+
+**Fragen an den Auftraggeber:**
+
+1. Bestätigung der Festlegungen aus Entwurf 5.3. Die Liste aus `scratchpad/impl56b/notes.md`, Abschnitt 4, ist hier neu durchnummeriert:
+
+   Offene Punkte aus Entwurf 5.3:
+   1. HP23/PQ-Q18: Es wird nicht gegen das FIPS-Modul v1.0.0 gebaut. Ob `check-release.sh` das prüft, ist offen.
+   2. PQ-Q21: eigene hybride Signatur statt eines IETF-Composite-Entwurfs.
+   3. PQ-Q3: Es gibt keinen veröffentlichten Vektor für (0x647a, HKDF-SHA256, AES-256-GCM). Geprüft wird ein eigener fester S2-Vektor.
+   4. PQ-Q6: ML-DSA-Teil der Identität des Wiederherstellungsempfängers; keine Bindung von `recovery-pub` im Mitgliedseintrag.
+
+   Auslegungen und Festlegungen:
+   5. O8/E9: Alte Plattformen mit nicht hybridem Pin laufen ganz in Suite 1 weiter, mit Warnung.
+   6. O11: Abweichung von der Stufenfolge A1; Aktivierung erst in P8.
+   7. O12: `init` und `gomail-witness keygen` ab 1.5 nur hybrid; eine hybride Plattform ist ein neues Log.
+   8. E12: neue Labels unter `gomail/v1/`.
+   9. E13: Nicht hybride Benutzer werden auf einer hybriden Plattform abgelehnt, auch bei `mailbox share`.
+   10. O9: P3b als eigenes Paket.
+   11. Schlüsselspeicher Version 1 mit Feldern 4/5 verboten; `platform-key` Feld 4 genau bei hybridem Pin.
+   12. Die Form einer Plattform ändert sich nie; eine Identität zertifiziert nur ihre eigene Form.
+   13. `keygen` folgt dem Pin.
+   14. Feld 3 (X25519) hybrider Generationen bleibt Pflicht, ebenso Feld 2 von `recovery-pub`.
+   15. `--log-key` eines Zeugen hat die Form seines eigenen Schlüssels.
+   16. Auf Log-Ebene genügt Regel 9.
+   17. Abweichung von A2: `recovery-pub` ohne Feld 4 wird abgelehnt.
+
+   Technische Festlegungen:
+   18. Labeltexte (PQ-Q1), endgültig mit dem ersten Logeintrag.
+   19. Algorithmusbyte 0xff mit der Kennung `gomail/v1/note/ed25519-mldsa65`.
+   20. Format, Hash und kanonische Prüfung der Zeugenschlüsselzeile.
+   21. Deterministische ML-DSA-Signatur (reines ML-DSA, rnd = 32 Nullbytes).
+   22. Grenzwerte:
+       - Trailer 4 KiB;
+       - Kopf 96 KiB, nur für hybride Köpfe;
+       - Pin 640 KiB;
+       - Zeugenschlüsselzeile 4 KiB;
+       - 64 Generationen.
+   23. Plattformdateien `.pub` mit 1.984 Byte.
+   24. `anchorHash` mit dem Trenner `\x00gomail/v1/translog-anchor-mldsa\x00`.
+   25. Warnung: eine Zeile auf stderr von `gomailctl` je Befehl.
+   26. Epochenschlüssel der Suite 2 aus 32 Byte `crypto/rand`.
+   27. ML-DSA-Seed als Feld 4 der Ingest-Schlüsseldatei.
+
+2. **Q-R1:** Soll der Server nach einem `panic` in `Commit` bis zum Neustart mit 451 antworten? Das wäre neues Verhalten und ist nicht umgesetzt; die Prüfer von 52b halten es für die fail-closed-Lösung.
+
+3. **Vorschläge aus 65:**
+   - soll `view` nur begrenzt auf `log/lock` warten (heute wartet es unbegrenzt, etwa während `log repair`)?
+   - die Klassenregel aus P3b als eigener D-Eintrag;
+   - darf ein Leser `log/lock` anlegen?
+
+4. **Eigentum am `*Verifier`** (aus Auftrag 69):
+   - Im Client-Zweig von `translog.Open` teilt das Log den Verifier absichtlich mit dem Aufrufer (`v.Now`, `v.Last`).
+   - Ihn zu kopieren wäre eine neue Festlegung.
+   - Empfehlung beider Prüfer: nicht kopieren, sondern in `Options.Verifier` festhalten, dass der Aufrufer `Identities`, `Revoked` und `Witnesses` nach `Open` nicht ändern darf.
+
+**Entscheidungen des Orchestrators in dieser Nacht (zur Prüfung):**
+- Unicode 17 unter Go 1.27 hingenommen; als DECISIONS-Eintrag festgehalten.
+- Schlüsselspeicher Version 1 mit Feldern 4/5 verboten (siehe Frage 1, Nr. 11).
+- P3 trotz Fund 59-2 N1 (niedrig) zusammengeführt.
+- P3b:
+  - `MaxHeadNoteHybrid` auf P6 verschoben, inzwischen erledigt;
+  - Klassenregel: Form- und Signaturfehler fallen in Klasse „order“. Beide Prüfer sahen darin keinen Haltepunkt.
+  - `InitDev` lehnt hybride Zeugen bis P7 ab.
+- Befund 63:
+  - behoben durch Nachprüfung unter `log/lock` statt durch Wiederholung; Testhaken zulässig;
+  - `address add` meldet Logfehler unverfälscht;
+  - `ErrEntry` gilt als „kein gültiger Eintrag“;
+  - `identityKey` getrennt behandelt (66).
+- P6:
+  - Abweichungen angenommen: der größte Kopf als Schranke, die Pin-Form für Operator-Zeugen, `loghttp` `Config.Hybrid`;
+  - **Sperre hybrider Pins im Client bis P7b und in der Zeremonie bis P7** nach Vorgabe 4. Das ist eine neue Ablehnung im Zwischenstand, keine geänderte Prüfregel für Ed25519.
+- Kleine Test- und Kommentaraufträge mit einem Prüfer, auch wenn sie Kommentare in `translog` ändern (68).
+- Kurze Aufträge mit Fristen (67–69b) in der letzten Stunde, damit sie vor dem Anhalten fertig geprüft sind; Nacharbeiten (67b, 69b) als neuer Commit nach dem Merge, geprüft von denselben Prüfern.
+
+**Wie es weitergeht:**
+1. Antworten auf die Fragen oben und auf `docs/ENTSCHEIDUNGEN-OFFEN.md`.
+2. `fr-m62` fortsetzen.
+3. P7: Zeremonie und `init` hybrid, Zeugenschlüssel ungleich Plattformschlüssel, Sperre aufheben.
+4. P7b: Client, Sperre nur auf die Wege aus Vorgabe 4 umstellen.
+5. Danach P5, P4, P8 (Aktivierung, Größen), P9.
+6. Doku-Nachzug je Paket.
