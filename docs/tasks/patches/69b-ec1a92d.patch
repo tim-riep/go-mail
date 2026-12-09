@@ -1,0 +1,67 @@
+From ec1a92da75c8e19b3546236d0026ff6db4dbe8e8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 08:21:11 +0000
+Subject: [PATCH] translog: test polish after 69
+
+TestPinAfterOpen also changes Pub and PubMLDSA of the first identity,
+so that cloning only some elements no longer passes. cloneIdentities
+copies the whole identity and replaces the two keys, so a future field
+is not lost. doc.go: "that appended after tree.rec was read" now stands
+next to "appenders"; same content.
+
+Task: docs/tasks/69b-testschliff-69.md
+---
+ internal/translog/doc.go           | 4 ++--
+ internal/translog/hybrid62_test.go | 5 ++++-
+ internal/translog/impl.go          | 3 ++-
+ 3 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/internal/translog/doc.go b/internal/translog/doc.go
+index 154020f..229b713 100644
+--- a/internal/translog/doc.go
++++ b/internal/translog/doc.go
+@@ -94,8 +94,8 @@
+ // the reads of an operator log (view: Lookup, every Check, Head,
+ // LogKeys, Invalid; task 15c): without the lock, the entry at n+1
+ // (entries/<n+1>.rec) or a head beyond n that refuse finds is also what
+-// appenders of other processes or of another fileLog of this process
+-// leave that appended after tree.rec was read (task 63): two appends
++// appenders that appended after tree.rec was read leave, of other
++// processes or of another fileLog of this process (task 63): two appends
+ // write entries/<n>.rec and entries/<n+1>.rec, one append and a head
+ // write a head of size n+1.
+ // view therefore judges such a finding again under log/lock, from
+diff --git a/internal/translog/hybrid62_test.go b/internal/translog/hybrid62_test.go
+index e83ecea..027185c 100644
+--- a/internal/translog/hybrid62_test.go
++++ b/internal/translog/hybrid62_test.go
+@@ -701,8 +701,11 @@ func TestPinAfterOpen(t *testing.T) {
+ 	op := l.(*operatorLog)
+ 	anchor := anchorHash(op.ids, op.rev)
+ 	// Changed after Open: a generation, a byte of an Ed25519 key, the
+-	// ML-DSA key behind a pointer and an element of the revocation list.
++	// ML-DSA key behind a pointer (both keys at the first and at the
++	// last identity) and an element of the revocation list.
+ 	opts.Identities[0].Gen = 7
++	opts.Identities[0].Pub[0] ^= 1
++	*opts.Identities[0].PubMLDSA = *hybridWitnessKey(t, "d").Public().MLDSA
+ 	opts.Identities[1].Pub[0] ^= 1
+ 	*opts.Identities[1].PubMLDSA = *hybridWitnessKey(t, "c").Public().MLDSA
+ 	opts.Revoked[0].AtSize = 2
+diff --git a/internal/translog/impl.go b/internal/translog/impl.go
+index 2409dab..bd41aaf 100644
+--- a/internal/translog/impl.go
++++ b/internal/translog/impl.go
+@@ -213,7 +213,8 @@ func cloneIdentities(ids []Identity) []Identity {
+ 	}
+ 	c := make([]Identity, len(ids))
+ 	for i, id := range ids {
+-		c[i] = Identity{Gen: id.Gen, Pub: slices.Clone(id.Pub)}
++		c[i] = id
++		c[i].Pub = slices.Clone(id.Pub)
+ 		if id.PubMLDSA != nil {
+ 			k := *id.PubMLDSA
+ 			c[i].PubMLDSA = &k
+-- 
+2.43.0
+
