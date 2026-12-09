@@ -733,6 +733,11 @@ func (l *fileLog) lockedView(found error) (*state, error) {
 	}
 	defer unlock()
 	viewStep("locked")
+	// tree.rec is read only now, once log/lock is held, on purpose: the
+	// tree view read without the lock is not passed in, and neither its
+	// verdict nor its state is reused. Only a tree read under the lock
+	// is free of appends half done, and refuse and getCur below must
+	// judge and answer from that same tree (TestOperatorLockedViewState).
 	tree, err := l.f.readTree()
 	if err != nil {
 		return nil, err

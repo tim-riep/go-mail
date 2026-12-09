@@ -197,3 +197,46 @@ func TestOperatorViewLockUnavailable(t *testing.T) {
 		t.Fatalf("CheckPlatform with log/lock usable again: %v", err)
 	}
 }
+
+// TestOperatorLockedViewState (Rev-64-1 N1): the state lockedView answers
+// from is that of the tree read under log/lock, not that of the tree
+// read without it. tree.rec is rolled back below two entries; after view
+// read it without the lock, the hook writes the full tree back (as a
+// "log repair" of another process would), so the recheck under the lock
+// passes, and Lookup must see both entries of the full tree. A recheck
+// that passes but answers from the tree read without the lock (getCur
+// with the old tree) gives none.
+func TestOperatorLockedViewState(t *testing.T) {
+	x := newShrinkFixture(t)
+	e := x.e
+	n := e.tree().Size
+	reader := e.openOp()
+	e.addresses(2)
+	full := e.tree()
+	x.rollBack(t, n)
+	fired, locked := false, false
+	setViewHook(t, func(step string) {
+		switch step {
+		case "tree":
+			if fired {
+				return
+			}
+			fired = true
+			if err := (&files{root: e.st.Root}).writeTree(full); err != nil {
+				t.Fatal(err)
+			}
+		case "locked":
+			locked = true
+		}
+	})
+	es, err := reader.Lookup(KindAddress, []byte("grow@example.org"))
+	if !fired || !locked {
+		t.Fatalf("viewHook: tree %v, locked %v", fired, locked)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(es) != 2 {
+		t.Fatalf("Lookup: %d entries, want 2 (state of the tree read without the lock?)", len(es))
+	}
+}

@@ -323,6 +323,24 @@ const adminRevoked = "der Admin-Schlüssel gehört zu einer Generation, die der 
 // addendum 23, AUDIT R48).
 const adminCertInvalid = "admin-<gen>.cert ist nicht von der Plattformidentität seiner identity_gen signiert oder kein gültiger Eintrag des Logs"
 
+// notValidEntry reports whether err of the log says that the log does
+// not hold a platform file as a valid entry with these bytes
+// (ErrNotInLog, ErrMismatch, ErrEntry): for admin-<gen>.cert and for an
+// identity-<g>.succ above the pin that is adminCertInvalid in "address
+// add". Any other error of the log (ErrConsistency, ErrIO, ...) says
+// nothing about either file (task 64, decision 3; task 66).
+func notValidEntry(err error) bool {
+	return errors.Is(err, translog.ErrNotInLog) || errors.Is(err, translog.ErrMismatch) || errors.Is(err, translog.ErrEntry)
+}
+
+// logError is an error of the log that identityKey met and that says
+// nothing about the succession it looked up (not notValidEntry); "address
+// add" reports err as it is.
+type logError struct{ err error }
+
+func (e logError) Error() string { return e.err.Error() }
+func (e logError) Unwrap() error { return e.err }
+
 // adminKeyMismatch is the message of "address add" when admin-<gen>.cert
 // of the admin key's generation cannot be read, together with
 // admin-<gen>.pub, or certifies another key; a failed read adds its cause.
@@ -340,6 +358,14 @@ const adminKeyMismatch = "der Admin-Schlüssel passt nicht zu admin-<gen>.cert"
 // is refused (keys.ErrForm): its Ed25519 part alone must never verify
 // anything (3.5 rule 8). Until the hybrid delivery (P4) the server
 // refuses every hybrid pin anyway (readPinFile, errHybridPin).
+//
+// An error of the log's Lookup that says the succession is missing or
+// invalid (notValidEntry) is returned as it is; any other error of the
+// log (ErrConsistency, ErrIO, ...) says nothing about the succession and
+// is returned as a logError, which "address add" reports as it is, not
+// under adminCertInvalid (task 66, as decision 3 of task 64). Its own
+// findings (generation unknown, succession not in the log, of another
+// form, generation or signature) are not log errors.
 func identityKey(tl translog.Log, ids []translog.Identity, gen uint32) (ed25519.PublicKey, error) {
 	if len(ids) > 0 && ids[len(ids)-1].PubMLDSA != nil {
 		return nil, fmt.Errorf("%w: hybrid platform identity", keys.ErrForm)
@@ -354,7 +380,10 @@ func identityKey(tl translog.Log, ids []translog.Identity, gen uint32) (ed25519.
 	for g := uint32(len(ids)) + 1; g <= gen; g++ {
 		ents, err := tl.Lookup(translog.KindPlatform, []byte(store.PlatformFileName("identity", g, "succ")))
 		if err != nil {
-			return nil, err
+			if notValidEntry(err) {
+				return nil, err
+			}
+			return nil, logError{err}
 		}
 		if len(ents) == 0 {
 			return nil, fmt.Errorf("succession to identity generation %d not in the log", g)
@@ -815,11 +844,17 @@ func address(args []string, stdout, stderr io.Writer) int {
 	// identityKey): before it, identity_gen is not authenticated and the
 	// cascade check below could be bypassed by a forged identity_gen.
 	// The cause follows the fixed message (backlog item 63, rework F3).
+	// An error of the log that says nothing about the succession
+	// (logError) is reported as it is (task 66).
 	idKey, err := identityKey(tl, ids, cert.IdentityGen)
 	if err == nil {
 		err = cert.Verify(idKey)
 	}
 	if err != nil {
+		var le logError
+		if errors.As(err, &le) {
+			return fail(stderr, le.err)
+		}
 		return fail(stderr, fmt.Errorf("%s: %w", adminCertInvalid, err))
 	}
 	// The cascade (D93, addendum on task 21a): an assignment logged from
@@ -833,12 +868,12 @@ func address(args []string, stdout, stderr io.Writer) int {
 	// generations"), on the same bytes: Append checks the assignment
 	// against the logged certificate (admitAddress) and would refuse
 	// later with a less clear error. Only a certificate that the log does
-	// not hold as a valid entry with these bytes (ErrNotInLog,
-	// ErrMismatch, ErrEntry) is adminCertInvalid; any other error of the
-	// log (ErrConsistency, ErrIO, ...) says nothing about the certificate
-	// and is reported as it is (task 64).
+	// not hold as a valid entry with these bytes (notValidEntry:
+	// ErrNotInLog, ErrMismatch, ErrEntry) is adminCertInvalid; any other
+	// error of the log (ErrConsistency, ErrIO, ...) says nothing about the
+	// certificate and is reported as it is (task 64).
 	if err := tl.CheckPlatform(store.PlatformFileName("admin", gen, "cert"), raw); err != nil {
-		if errors.Is(err, translog.ErrNotInLog) || errors.Is(err, translog.ErrMismatch) || errors.Is(err, translog.ErrEntry) {
+		if notValidEntry(err) {
 			return fail(stderr, fmt.Errorf("%s: %w", adminCertInvalid, err))
 		}
 		return fail(stderr, err)
