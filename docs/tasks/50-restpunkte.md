@@ -38,3 +38,5 @@ Beide Prüfer haben Fassung 5 als abnahmefähig bewertet (kein Fund über niedri
 | P7 | `Init`/Zeremonie: Zeugenschlüssel darf keinem Plattformschlüssel (Identität, Ingest) gleichen (optional) | Rev-62-1 H4 |
 | P7b | Sperre „Client öffnet keinen hybriden Pin“ aus dem Nachzug zu 62 aufheben, wenn Postfach- und Generationswege die Form des Pins prüfen; `ceremony`-Sperre entsprechend in P7 | Rev-62-1 H3, Entscheidung 62 |
 | Testschliff | `TestHybridHeadLimitLog` (`translog/hybrid62_test.go:454-458`) Ed25519-Teil unbedingt und mit Fehlerwert prüfen; `loghttp.New` prüft Form von `LogKey`/`Signer`/`Witnesses` gegen `Config.Hybrid` nicht (fail closed, Hinweis) | Rev-62-1 H5, H6 |
+| translog | `doc.go:93` „at n+1“ statt „beyond n+1“ (Go-Datei, beim nächsten Code-Auftrag in translog) | Rev-64-2 H, Umsetzung 65 |
+| Fragen | Vorschläge aus 65 für DECISIONS/SPEC-ISSUES: begrenztes Warten von `view` auf `log/lock`; Klassenregel aus P3b als D-Eintrag (Folge im Client); Meldung von `identityKey`; darf ein Leser `log/lock` anlegen | Umsetzung 65 |
