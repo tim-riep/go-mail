@@ -971,3 +971,4 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
 - 03:06 UTC: **59 (P3) zusammengeführt** als 7c6c525 (aus 0d589e4). Vektoren byte-gleich (nur die zwei Generatoren). Nachprüfung: `gofmt` leer, `vet` mit und ohne Tags sauber, store, translog, envelope, keys mit Tags grün. Patch in `docs/tasks/patches/59-0d589e4.patch`.
 - 03:06 UTC: 61 (Doku-Nachzug) fertig: 1b6cbda, DECISIONS/HANDOFF/AUDIT +139/−18. Ein Prüfer gestartet. Auftrag 60 (P3b) gestartet auf 7c6c525+.
 - 03:12 UTC: Prüfung 61-1: abnahmefähig (102 Testnamen, Konstanten, Unicode-Zahlen nachgeprüft), ein Fund niedrig (Vektorbefehl in HANDOFF:300 sieht vor dem Commit nichts) und Hinweise H1–H8; als Restpunkte „Doku“ eingetragen. **61 zusammengeführt** (aus 1b6cbda).
+- 03:48 UTC: Check-in: up 3 hours, 5 minutes (kein Neustart), `fr-m58` läuft, 22/67, rot: keiner; frei 42G. Aktiv: Umsetzung 60 (P3b), Zwischenstand 3 (Tests). Wartend: zwei Prüfer 60.
