@@ -25,11 +25,19 @@ func formName(hybrid bool) string {
 	return "Ed25519"
 }
 
+// signerName is formName with its indefinite article, for messages.
+func signerName(hybrid bool) string {
+	if hybrid {
+		return "a hybrid"
+	}
+	return "an Ed25519"
+}
+
 // checkForm checks that a record of form recHybrid with signature sig
 // fits signer.
 func checkForm(what string, recHybrid bool, sig []byte, signer SignerKey) error {
 	if recHybrid != signer.IsHybrid() {
-		return fmt.Errorf("%w: %s %s under an %s signer", ErrForm, formName(recHybrid), what, formName(signer.IsHybrid()))
+		return fmt.Errorf("%w: %s %s under %s signer", ErrForm, formName(recHybrid), what, signerName(signer.IsHybrid()))
 	}
 	if len(sig) != signer.SignatureSize() {
 		return fmt.Errorf("%w: %s signature is not in the form of the %s signer", ErrForm, what, formName(signer.IsHybrid()))

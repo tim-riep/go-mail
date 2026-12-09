@@ -6,6 +6,7 @@ import (
 	"crypto/hpke"
 	"crypto/mldsa"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/tim-riep/go-mail/internal/rec"
@@ -625,5 +626,74 @@ func TestHybridSchemasKeepPhase0Encoding(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestVerifyGenerationChainByPositions: VerifyGenerationChainBy accepts
+// only the complete, contiguous generations 1..n in order (as
+// VerifyGenerationChain does), in both forms of the root. Every
+// certificate below verifies on its own, so only the position check of
+// the chain rejects these chains (review 57, N1).
+func TestVerifyGenerationChainByPositions(t *testing.T) {
+	u, root := hybridUser(t, 24)
+	h1, h2, h3 := hybridGenCert(t, u, root, 1), hybridGenCert(t, u, root, 2), hybridGenCert(t, u, root, 3)
+	eu, eroot := testUser(t, 25)
+	e1, e2, e3 := genCert(t, eu, eroot, 1), genCert(t, eu, eroot, 2), genCert(t, eu, eroot, 3)
+	forms := []struct {
+		name       string
+		root       SignerKey
+		g1, g2, g3 *GenerationCert
+	}{
+		{"hybrid", signerOf(root), h1, h2, h3},
+		{"Ed25519", SignerKey{Ed25519: eroot.Public().(ed25519.PublicKey)}, e1, e2, e3},
+	}
+	for _, f := range forms {
+		for _, c := range []*GenerationCert{f.g1, f.g2, f.g3} {
+			if err := c.VerifyBy(f.root); err != nil {
+				t.Fatalf("%s generation %d alone: %v", f.name, c.Gen, err)
+			}
+		}
+		if err := VerifyGenerationChainBy(f.root, []*GenerationCert{f.g1, f.g2, f.g3}); err != nil {
+			t.Fatalf("%s chain 1..3: %v", f.name, err)
+		}
+		chains := []struct {
+			name  string
+			chain []*GenerationCert
+		}{
+			{"empty", []*GenerationCert{}},
+			{"duplicate [g1,g1]", []*GenerationCert{f.g1, f.g1}},
+			{"gap [g1,g3]", []*GenerationCert{f.g1, f.g3}},
+			{"descending [g2,g1]", []*GenerationCert{f.g2, f.g1}},
+			{"starts at 2 [g2,g3]", []*GenerationCert{f.g2, f.g3}},
+			{"duplicate at the end [g1,g2,g2]", []*GenerationCert{f.g1, f.g2, f.g2}},
+		}
+		for _, c := range chains {
+			err := VerifyGenerationChainBy(f.root, c.chain)
+			if !errors.Is(err, ErrGeneration) || errors.Is(err, ErrSignature) || errors.Is(err, ErrForm) {
+				t.Errorf("%s chain %s: %v, want ErrGeneration", f.name, c.name, err)
+			}
+			// The old function agrees for the Ed25519 form.
+			if f.name == "Ed25519" {
+				if err := VerifyGenerationChain(eroot.Public().(ed25519.PublicKey), c.chain); !errors.Is(err, ErrGeneration) {
+					t.Errorf("VerifyGenerationChain %s: %v, want ErrGeneration", c.name, err)
+				}
+			}
+		}
+	}
+}
+
+// TestCheckFormMessage: the form error names the signer with the right
+// article.
+func TestCheckFormMessage(t *testing.T) {
+	u, root := hybridUser(t, 26)
+	hc := hybridGenCert(t, u, root, 1)
+	ec := genCert(t, u, root.Ed25519, 1)
+	err := ec.VerifyBy(signerOf(root))
+	if !errors.Is(err, ErrForm) || !strings.Contains(err.Error(), "Ed25519 generation certificate under a hybrid signer") {
+		t.Fatalf("Ed25519 record under a hybrid signer: %v", err)
+	}
+	err = hc.VerifyBy(edSigner(root))
+	if !errors.Is(err, ErrForm) || !strings.Contains(err.Error(), "hybrid generation certificate under an Ed25519 signer") {
+		t.Fatalf("hybrid record under an Ed25519 signer: %v", err)
 	}
 }

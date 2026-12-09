@@ -334,3 +334,50 @@ func mustMLKEM(t *testing.T) *mlkem.DecapsulationKey768 {
 	}
 	return dk
 }
+
+// TestZeroKeepsHybridSeed: HybridKeystore.Zero drops the hybrid unwrap
+// key but never overwrites the slice returned by its Bytes method, which
+// is the key's own seed (PLAN 2.2, PQ-ENTWURF 2.3, D04 Nachtrag). A caller
+// that holds another reference to the same hpke.PrivateKey, such as the
+// client with the derived key, keeps a working key with its seed after
+// sealing the key store and zeroing it (review 57, N2). The same holds
+// for a key store opened from its file.
+func TestZeroKeepsHybridSeed(t *testing.T) {
+	k := testHybridKeystore(t)
+	data, err := k.seal([]byte("pw"), fixedRandom(), DefaultKDFParams, fastKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := openHybridKeystore(data, []byte("pw"), fastKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ks := range map[string]*HybridKeystore{"sealed": k, "opened": opened} {
+		held := ks.UnwrapHybrid // another reference to the same key
+		own, err := held.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed := bytes.Clone(own)
+		pub := held.PublicKey().Bytes()
+		ks.Zero()
+		if ks.UnwrapHybrid != nil {
+			t.Fatalf("%s: Zero must drop the hybrid unwrap key", name)
+		}
+		after, err := held.Bytes()
+		if err != nil || !bytes.Equal(after, seed) || bytes.Equal(after, make([]byte, len(after))) {
+			t.Fatalf("%s: Zero overwrote the seed of the hybrid unwrap key", name)
+		}
+		re, err := hpke.MLKEM768X25519().NewPrivateKey(after)
+		if err != nil || !bytes.Equal(re.PublicKey().Bytes(), pub) {
+			t.Fatalf("%s: seed no longer fits the public key", name)
+		}
+		ct, err := hpke.Seal(held.PublicKey(), hpke.HKDFSHA256(), hpke.AES256GCM(), []byte("info"), []byte("pt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pt, err := hpke.Open(held, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte("info"), ct); err != nil || string(pt) != "pt" {
+			t.Fatalf("%s: held key no longer opens: %v", name, err)
+		}
+	}
+}

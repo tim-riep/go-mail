@@ -237,7 +237,11 @@ func TestHybridDerivedKeysAreDistinct(t *testing.T) {
 // hpke.MLKEM768X25519().NewPrivateKey against the HPKE vectors of the
 // toolchain (KEM 0x647a, skRm -> pkRm). The cases are kept in
 // testdata/hpke_pq_mlkem768x25519.json with their source; if the
-// toolchain's file is present, the copy is compared with it.
+// toolchain's file is present, the copy is compared with it. The comment
+// of that file says "taken unchanged": of the 17 fields of each case of
+// hpke-pq.json only 7 are taken (mode, kem_id, kdf_id, aead_id, ikmR,
+// skRm, pkRm), their values unchanged; the vector file itself stays as it
+// is (review 57, N5).
 func TestHybridKEMVectorFromGoroot(t *testing.T) {
 	raw, err := os.ReadFile("testdata/hpke_pq_mlkem768x25519.json")
 	if err != nil {
