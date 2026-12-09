@@ -28,3 +28,6 @@ Beide Prüfer haben Fassung 5 als abnahmefähig bewertet (kein Fund über niedri
 | Doku | HANDOFF:300 Vektorbefehl: „nach dem Commit“ bzw. ohne `HEAD` vor dem Commit, Kriterium `--diff-filter=M` nur `gen/`-Quelltext; 526cb21 gilt seit Auftrag 34; 38626a9 fehlt nur im flachen Checkout | Rev-61-1 N1, H1 |
 | Doku | HANDOFF:539/AUDIT:507 „signierte Datei“ bei `ErrSignaturePolicy`; HANDOFF:587/:681 Quelle von Q-R1 (ORCHESTRATION 18, 22:24 UTC); AUDIT:368 „höchstens bis `SlotWait`“; AUDIT:61 Nachtrag-Kopf nennt 4.1; HANDOFF:190 auch smtpd; HANDOFF:334/DECISIONS:798 „manche“; AUDIT 6.4 Zahl der Fuzz-Ziele | Rev-61-1 H2–H8 |
 | P6 | `translog.MaxHeadNoteHybrid` (96 KiB, Entwurf 2.14) einführen; bis dahin gilt `MaxHeadNote` 16 KiB für alle Köpfe (strenger, Entscheidung zu 60) | Umsetzung 60, Abweichung 1 |
+| P7b/P5 | Folge der Klassenänderung aus P3b: ein hybrider `user.rec` des Unterzeichners unter Ed25519-Pin ergibt im Client `ErrOrder` (`logcheck.go:250`), die Epoche gilt als nie loggbar und darf ersetzt werden; im Auftrag ausdrücklich bewerten und testen | Rev-60-2 H1 |
+| P6 | hybriden Testkopf aus `TestHybridHeadVector` als Datei unter testdata ablegen (nicht nur SHA-256) | Rev-60-2 H4 |
+| P4 | Szenario „`witnesses.rec` behält den ML-DSA-Schlüssel“ über `init` nachholen, sobald die Sperre hybrider Pins im Server fällt | Rev-60-2 §2 |
