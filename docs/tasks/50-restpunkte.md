@@ -31,3 +31,4 @@ Beide Prüfer haben Fassung 5 als abnahmefähig bewertet (kein Fund über niedri
 | P7b/P5 | Folge der Klassenänderung aus P3b: ein hybrider `user.rec` des Unterzeichners unter Ed25519-Pin ergibt im Client `ErrOrder` (`logcheck.go:250`), die Epoche gilt als nie loggbar und darf ersetzt werden; im Auftrag ausdrücklich bewerten und testen | Rev-60-2 H1 |
 | P6 | hybriden Testkopf aus `TestHybridHeadVector` als Datei unter testdata ablegen (nicht nur SHA-256) | Rev-60-2 H4 |
 | P4 | Szenario „`witnesses.rec` behält den ML-DSA-Schlüssel“ über `init` nachholen, sobald die Sperre hybrider Pins im Server fällt | Rev-60-2 §2 |
+| Server | `identityKey` (`cmd/gomail-server/main.go`, Lookup von `identity-<g>.succ`) meldet Logfehler (Konsistenz, E/A) noch unter `adminCertInvalid`; wie Entscheidung 3 aus Auftrag 64 trennen | Umsetzung 64, TODO(ask) 1 |
