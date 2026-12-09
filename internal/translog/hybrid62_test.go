@@ -701,8 +701,11 @@ func TestPinAfterOpen(t *testing.T) {
 	op := l.(*operatorLog)
 	anchor := anchorHash(op.ids, op.rev)
 	// Changed after Open: a generation, a byte of an Ed25519 key, the
-	// ML-DSA key behind a pointer and an element of the revocation list.
+	// ML-DSA key behind a pointer (both keys at the first and at the
+	// last identity) and an element of the revocation list.
 	opts.Identities[0].Gen = 7
+	opts.Identities[0].Pub[0] ^= 1
+	*opts.Identities[0].PubMLDSA = *hybridWitnessKey(t, "d").Public().MLDSA
 	opts.Identities[1].Pub[0] ^= 1
 	*opts.Identities[1].PubMLDSA = *hybridWitnessKey(t, "c").Public().MLDSA
 	opts.Revoked[0].AtSize = 2

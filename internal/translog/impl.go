@@ -213,7 +213,8 @@ func cloneIdentities(ids []Identity) []Identity {
 	}
 	c := make([]Identity, len(ids))
 	for i, id := range ids {
-		c[i] = Identity{Gen: id.Gen, Pub: slices.Clone(id.Pub)}
+		c[i] = id
+		c[i].Pub = slices.Clone(id.Pub)
 		if id.PubMLDSA != nil {
 			k := *id.PubMLDSA
 			c[i].PubMLDSA = &k

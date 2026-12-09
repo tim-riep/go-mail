@@ -94,8 +94,8 @@
 // the reads of an operator log (view: Lookup, every Check, Head,
 // LogKeys, Invalid; task 15c): without the lock, the entry at n+1
 // (entries/<n+1>.rec) or a head beyond n that refuse finds is also what
-// appenders of other processes or of another fileLog of this process
-// leave that appended after tree.rec was read (task 63): two appends
+// appenders that appended after tree.rec was read leave, of other
+// processes or of another fileLog of this process (task 63): two appends
 // write entries/<n>.rec and entries/<n+1>.rec, one append and a head
 // write a head of size n+1.
 // view therefore judges such a finding again under log/lock, from
