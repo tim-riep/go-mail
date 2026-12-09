@@ -1,0 +1,4504 @@
+From 5a9fe870e3a00731364342212d4d77571c293cf2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 03:55:33 +0000
+Subject: [PATCH] translog: gemeinsamer Log-Zustand, Pin und Sperren (P3b)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Prüfindex: userState mit Hybrid, ML-DSA-Wurzel und ML-DSA-Identitäten,
+certState und succState mit ML-DSA-Schlüssel; checkStructure prüft
+Form und Längen gegen die Form des Pins; stateVersion 2. anchorHash
+hängt bei hybridem Pin "\x00gomail/v1/translog-anchor-mldsa\x00" und
+die ML-DSA-Schlüssel der Identitäten an (D98); nicht hybride Pins
+behalten ihren Fingerabdruck byte-gleich (Goldwerte im Test).
+
+Urteile nach 3.5 Regel 8 und 9 (ErrForm, ein ErrOrder): admitUser
+(Form des Pins, Bindung von Feld 5 nach S16), admitEpoch (Suite der
+Form des Pins, Form des Unterzeichners, Signatur in seiner Form),
+admitCert und admitSucc (Form, beide Teile gegen den Pin), admitAddress
+mit dem vollen Schlüssel. candidates, logKeysOf und revokedCerts nehmen
+nur Schlüssel in der Form des Pins; ein hybrides Zertifikat gibt nur
+einen hybriden Prüfer. CheckPlatform vergleicht beide Teile.
+
+Kopf des Logs: hybrider note-Schlüssel 0xff || "gomail/v1/note/
+ed25519-mldsa65" || Ed25519 || ML-DSA-65, NewHybridLogSigner,
+NewHybridLogVerifier, NewLogVerifierFor. NewWitnessEntryVerifier lehnt
+hybride Zeugen bis P6 ab (ErrHybridWitness), auch in
+witness.Key.Verifier und im Client.
+
+Pin: Feld 3 in Identität und Zeuge, Feld 9; ganz hybrid oder gar
+nicht (CheckPinForm), kein Teil eines Zeugenschlüssels doppelt;
+MaxPinFile 640 KiB, nicht hybrider Pin nach dem Dekodieren höchstens
+MaxPinFileEd25519 = 64 KiB. translog.Identity mit PubMLDSA,
+AnchorFromPin, CheckIdentities mit Feld 9, IdentityKey ohne hybride
+Identität, neu IdentitySignerKey.
+
+gomail-server: jeder Befehl lehnt einen hybriden Pin in readPinFile ab
+(errHybridPin, bis P4); witnesses.rec in anderer Form als der Pin
+verhindert den Start (errWitnessForm); Zeugen werden mit beiden Teilen
+verglichen; checkPlatformPin vergleicht volle Schlüssel. ceremony:
+ReadHybridKey, Pin- und Zeugenkopien mit ML-DSA. ingest.New lehnt ein
+hybrides Zertifikat ab (Rev-50e-2 H4).
+
+store/chain.go und translog/state.go reichen Fehler mit %w weiter; die
+Klasse von Form- und Signaturfehlern ist bewusst "order" (doc.go).
+Testschliff store (Rev-59-2 N1-N3, N5). Szenarien aus Zeile P3b, je mit
+Prüfung des Fehlerwerts; Testdaten eines hybriden Kopfes.
+
+Task: docs/tasks/60-p3b-log-zustand.md
+---
+ cmd/gomail-server/checks.go         |  23 +-
+ cmd/gomail-server/hybrid60_test.go  | 252 +++++++
+ cmd/gomail-server/init.go           |   7 +-
+ cmd/gomail-server/main.go           |  50 +-
+ internal/ceremony/ceremony.go       |  24 +
+ internal/ceremony/hybrid60_test.go  | 121 ++++
+ internal/ceremony/pin.go            |  33 +-
+ internal/client/hybrid60_test.go    |  76 +++
+ internal/client/log.go              |   9 +-
+ internal/client/read.go             |  13 +-
+ internal/ingest/hybrid60_test.go    |  58 ++
+ internal/ingest/ingest.go           |   8 +
+ internal/store/chain.go             |   4 +-
+ internal/store/hybrid59_test.go     |  95 ++-
+ internal/store/pin60_test.go        | 216 ++++++
+ internal/store/pin_test.go          |   2 +-
+ internal/store/records.go           | 222 ++++++-
+ internal/testenv/testenv.go         |   7 +-
+ internal/translog/anchor_test.go    |  11 +-
+ internal/translog/audit_test.go     |  11 +-
+ internal/translog/doc.go            | 114 +++-
+ internal/translog/fuzz_test.go      |   2 +-
+ internal/translog/head.go           | 136 ++++
+ internal/translog/hybrid59_test.go  |  21 +-
+ internal/translog/hybrid60_test.go  | 979 ++++++++++++++++++++++++++++
+ internal/translog/impl.go           |  66 +-
+ internal/translog/operator.go       |  17 +-
+ internal/translog/revoke21a_test.go |   9 +-
+ internal/translog/state.go          | 270 +++++++-
+ internal/translog/verifier.go       | 138 +++-
+ internal/witness/hybrid60_test.go   | 125 ++++
+ internal/witness/witnesses.go       |  72 +-
+ 32 files changed, 2958 insertions(+), 233 deletions(-)
+ create mode 100644 cmd/gomail-server/hybrid60_test.go
+ create mode 100644 internal/ceremony/hybrid60_test.go
+ create mode 100644 internal/client/hybrid60_test.go
+ create mode 100644 internal/ingest/hybrid60_test.go
+ create mode 100644 internal/store/pin60_test.go
+ create mode 100644 internal/translog/hybrid60_test.go
+ create mode 100644 internal/witness/hybrid60_test.go
+
+diff --git a/cmd/gomail-server/checks.go b/cmd/gomail-server/checks.go
+index 4c942c8..30c3ded 100644
+--- a/cmd/gomail-server/checks.go
++++ b/cmd/gomail-server/checks.go
+@@ -1,8 +1,6 @@
+ package main
+ 
+ import (
+-	"bytes"
+-	"crypto/ed25519"
+ 	"errors"
+ 	"fmt"
+ 	"io/fs"
+@@ -40,19 +38,23 @@ var platformName = regexp.MustCompile(`^(identity|admin|ingest)-([1-9][0-9]{0,9}
+ // new successions and certificates against another identity list than
+ // the clients. A file that does not decode is refused as well (fail
+ // closed). Other files of platform/ (witnesses.rec, temporary files)
+-// are not looked at.
++// are not looked at. Keys are compared in full (version 1.5): an
++// identity-<g>.pub must hold the key in the form of the pin
++// (store.PlatformPubMatches: 32 bytes Ed25519, or 1,984 bytes with the
++// ML-DSA-65 key of a hybrid pin), and a succession must name both parts
++// of the listed key.
+ func checkPlatformPin(st *store.Store, pin *store.PlatformPin) error {
+ 	entries, err := store.ReadDir(st.Path("platform"))
+ 	if err != nil {
+ 		return err
+ 	}
+-	listed := func(g uint32) ed25519.PublicKey {
++	listed := func(g uint32) (keys.SignerKey, bool) {
+ 		for _, id := range pin.Identities {
+ 			if id.Gen == g {
+-				return id.Pub
++				return id.Key(), true
+ 			}
+ 		}
+-		return nil
++		return keys.SignerKey{}, false
+ 	}
+ 	unknown := func(name string, g uint32) error {
+ 		return fmt.Errorf("%w: platform/%s nennt die Identitätsgeneration %d, der Pin (--pin) kennt nur 1 bis %d; "+
+@@ -83,9 +85,12 @@ func checkPlatformPin(st *store.Store, pin *store.PlatformPin) error {
+ 			if err != nil {
+ 				return err
+ 			}
+-			want := listed(g)
++			want, ok := listed(g)
++			if !ok {
++				return contradicts(name)
++			}
+ 			if m[3] == "pub" {
+-				if !bytes.Equal(data, want) {
++				if !store.PlatformPubMatches(data, want) {
+ 					return contradicts(name)
+ 				}
+ 				continue
+@@ -94,7 +99,7 @@ func checkPlatformPin(st *store.Store, pin *store.PlatformPin) error {
+ 			if err != nil {
+ 				return fmt.Errorf("platform/%s: %w", name, err)
+ 			}
+-			if s.Gen != g || !s.Pub.Equal(want) {
++			if s.Gen != g || !s.Pub.Equal(want.Ed25519) || !store.SameMLDSAPub(s.PubMLDSA, want.MLDSA) {
+ 				return contradicts(name)
+ 			}
+ 		case m[3] == "cert":
+diff --git a/cmd/gomail-server/hybrid60_test.go b/cmd/gomail-server/hybrid60_test.go
+new file mode 100644
+index 0000000..296542a
+--- /dev/null
++++ b/cmd/gomail-server/hybrid60_test.go
+@@ -0,0 +1,252 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"errors"
++	"log/slog"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++	"github.com/tim-riep/go-mail/internal/witness"
++)
++
++// Task 60 (P3b): until P4 every command of gomail-server refuses a
++// hybrid pin (errHybridPin, by the form of the pin); witnesses.rec must
++// have the form of the pin (errWitnessForm, the server does not start);
++// witnesses are compared with both parts of their key; platform/ is
++// compared with the full keys of the pin.
++
++func srvML(t testing.TB, label string) *mldsa.PublicKey {
++	t.Helper()
++	s := sha256.Sum256([]byte("server test mldsa65 " + label))
++	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), s[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k.PublicKey()
++}
++
++// hybridOf returns p with ML-DSA keys on every identity and witness and
++// field 9: the same Ed25519 keys in hybrid form.
++func hybridOf(t testing.TB, p *store.PlatformPin) *store.PlatformPin {
++	t.Helper()
++	h := *p
++	h.Identities = nil
++	for _, id := range p.Identities {
++		h.Identities = append(h.Identities, store.PlatformIdentity{Gen: id.Gen, Pub: id.Pub, PubMLDSA: srvML(t, "id"+string(rune('0'+id.Gen)))})
++	}
++	h.PubMLDSA = h.Identities[len(h.Identities)-1].PubMLDSA
++	h.Witnesses = nil
++	for _, w := range p.Witnesses {
++		h.Witnesses = append(h.Witnesses, store.Witness{Name: w.Name, Pub: w.Pub, PubMLDSA: srvML(t, "w-"+w.Name)})
++	}
++	if _, err := h.Encode(); err != nil {
++		t.Fatal(err)
++	}
++	return &h
++}
++
++func TestServerRefusesHybridPin(t *testing.T) {
++	s := newLogSetup(t)
++	hp := hybridOf(t, s.p)
++	b, err := hp.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := store.WriteFileAtomic(s.pin, b); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := readPinFile(s.pin); !errors.Is(err, errHybridPin) {
++		t.Fatalf("readPinFile of a hybrid pin: %v", err)
++	}
++	if _, _, _, err := readPin(s.pin, s.st.Root); !errors.Is(err, errHybridPin) {
++		t.Fatalf("readPin of a hybrid pin: %v", err)
++	}
++	// Every command that reads a pin (invite create reads none).
++	want := errHybridPin.Error()
++	s.startFails(t, "serve with a hybrid pin", want)
++	ctx := context.Background()
++	for name, args := range map[string][]string{
++		"address add": s.addArgs("a@example.org", s.mbx),
++		"log repair":  {"log", "repair", "--data", s.data, "--pin", s.pin},
++		"init":        {"init", "--data", filepath.Join(s.dir, "fresh"), "--pin", s.pin},
++	} {
++		var out, errb bytes.Buffer
++		if code := run(ctx, args, &out, &errb, nil); code == 0 || !strings.Contains(errb.String(), want) {
++			t.Fatalf("%s with a hybrid pin: %d %s", name, code, errb.String())
++		}
++	}
++	// openLogSide refuses a hybrid pin as well (defence in depth).
++	if _, _, _, err := openLogSide(s.st, hp, nil, nil, nil, time.Minute, slog.New(slog.DiscardHandler)); !errors.Is(err, errHybridPin) {
++		t.Fatalf("openLogSide with a hybrid pin: %v", err)
++	}
++	// identityKey never gives the Ed25519 part of a hybrid identity.
++	ids, _ := translog.AnchorFromPin(hp)
++	if _, err := identityKey(nil, ids, 1); !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("identityKey of a hybrid identity: %v", err)
++	}
++}
++
++// TestWitnessesRecForm: a witnesses.rec whose form is not that of the
++// pin stops the server (errWitnessForm); a list that differs only in an
++// ML-DSA key differs from the pin; a difference in the members alone
++// stays a warning.
++func TestWitnessesRecForm(t *testing.T) {
++	s := newLogSetup(t)
++	hp := hybridOf(t, s.p)
++	hw := &witness.Witnesses{Min: hp.MinWitnesses}
++	for _, w := range hp.Witnesses {
++		hw.List = append(hw.List, witness.Key{Name: w.Name, Pub: w.Pub, PubMLDSA: w.PubMLDSA})
++	}
++	hrec, err := hw.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	path := s.st.Path("platform", "witnesses.rec")
++	if err := store.WriteFileAtomic(path, hrec); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := readWitnesses(s.st, s.p); !errors.Is(err, errWitnessForm) {
++		t.Fatalf("hybrid witnesses.rec under an Ed25519 pin: %v", err)
++	}
++	s.startFails(t, "hybrid witnesses.rec", errWitnessForm.Error())
++
++	// The hybrid list read for a hybrid pin keeps its ML-DSA keys and is
++	// the same; one ML-DSA key replaced makes it differ.
++	got, differs, err := readWitnesses(s.st, hp)
++	if err != nil || differs || !got.IsHybrid() || !got.List[0].PubMLDSA.Equal(hp.Witnesses[0].PubMLDSA) {
++		t.Fatalf("hybrid witnesses.rec under a hybrid pin: %v %v", differs, err)
++	}
++	other := *hp
++	other.Witnesses = append([]store.Witness(nil), hp.Witnesses...)
++	other.Witnesses[0].PubMLDSA = srvML(t, "other")
++	if _, differs, err := readWitnesses(s.st, &other); err != nil || !differs {
++		t.Fatalf("witnesses.rec that differs only in an ML-DSA key: %v %v", differs, err)
++	}
++	// An Ed25519 witnesses.rec under a hybrid pin: also the wrong form.
++	ew := &witness.Witnesses{Min: s.p.MinWitnesses}
++	for _, w := range s.p.Witnesses {
++		ew.List = append(ew.List, witness.Key{Name: w.Name, Pub: w.Pub})
++	}
++	erec, err := ew.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := store.WriteFileAtomic(path, erec); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := readWitnesses(s.st, hp); !errors.Is(err, errWitnessForm) {
++		t.Fatalf("Ed25519 witnesses.rec under a hybrid pin: %v", err)
++	}
++	if _, differs, err := readWitnesses(s.st, s.p); err != nil || differs {
++		t.Fatalf("Ed25519 witnesses.rec under its pin: %v %v", differs, err)
++	}
++	// sameWitnessSet (init --witnesses) compares both parts.
++	if sameWitnessSet(hw, ew) || sameWitnessSet(ew, hw) || !sameWitnessSet(hw, hw) {
++		t.Fatal("sameWitnessSet ignores the ML-DSA key")
++	}
++	hw2 := &witness.Witnesses{Min: hw.Min, List: append([]witness.Key(nil), hw.List...)}
++	hw2.List[0].PubMLDSA = srvML(t, "other")
++	if sameWitnessSet(hw, hw2) {
++		t.Fatal("sameWitnessSet of lists that differ only in an ML-DSA key")
++	}
++}
++
++// TestCheckPlatformPinFullKey: platform/identity-<g>.pub and
++// identity-<g>.succ are compared with the full key of the pin's
++// identity list (store.PlatformPubMatches; both parts of a succession).
++func TestCheckPlatformPinFullKey(t *testing.T) {
++	s := newLogSetup(t)
++	hp := hybridOf(t, s.p)
++	id := hp.Identities[0]
++	pubPath := s.st.Path("platform", "identity-1.pub")
++	if err := checkPlatformPin(s.st, s.p); err != nil {
++		t.Fatal(err)
++	}
++	full := append(append([]byte(nil), id.Pub...), id.PubMLDSA.Bytes()...)
++	for name, c := range map[string]struct {
++		pin  *store.PlatformPin
++		data []byte
++		ok   bool
++	}{
++		"Ed25519 pin, Ed25519 .pub":        {s.p, id.Pub, true},
++		"Ed25519 pin, hybrid .pub":         {s.p, full, false},
++		"hybrid pin, hybrid .pub":          {hp, full, true},
++		"hybrid pin, Ed25519 .pub":         {hp, id.Pub, false},
++		"hybrid pin, other ML-DSA in .pub": {hp, append(append([]byte(nil), id.Pub...), srvML(t, "x").Bytes()...), false},
++	} {
++		if err := store.WriteFileAtomic(pubPath, c.data); err != nil {
++			t.Fatal(err)
++		}
++		err := checkPlatformPin(s.st, c.pin)
++		if c.ok != (err == nil) || (!c.ok && !errors.Is(err, translog.ErrMismatch)) {
++			t.Fatalf("%s: %v", name, err)
++		}
++	}
++	// identity-1.pub of the hybrid form for the hybrid pins below.
++	if err := store.WriteFileAtomic(pubPath, full); err != nil {
++		t.Fatal(err)
++	}
++	// A succession identity-2.succ of a pin that lists generation 2
++	// must name both parts of the listed key (the signature is the log's
++	// business; checkPlatformPin compares the named key).
++	seed, err := keys.NewSeed(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	root := keys.DerivePlatform(seed)
++	defer root.Zero()
++	prev, err := root.HybridIdentityKey(1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	next, err := root.HybridIdentityKey(2)
++	if err != nil {
++		t.Fatal(err)
++	}
++	np := next.Public()
++	hp2 := *hp
++	hp2.Gen, hp2.Pub, hp2.PubMLDSA = 2, np.Ed25519, np.MLDSA
++	hp2.Identities = append(append([]store.PlatformIdentity(nil), hp.Identities...), store.PlatformIdentity{Gen: 2, Pub: np.Ed25519, PubMLDSA: np.MLDSA})
++	edSucc, err := keys.NewPlatformSuccession(prev.Ed25519, 2, np.Ed25519, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	succPath := s.st.Path("platform", "identity-2.succ")
++	for name, c := range map[string]struct {
++		succ func() (*keys.PlatformSuccession, error)
++		ok   bool
++	}{
++		"both parts": {func() (*keys.PlatformSuccession, error) {
++			return keys.NewHybridPlatformSuccession(prev, 2, np, 0)
++		}, true},
++		"other ML-DSA": {func() (*keys.PlatformSuccession, error) {
++			return keys.NewHybridPlatformSuccession(prev, 2, &keys.HybridPublicKey{Ed25519: np.Ed25519, MLDSA: srvML(t, "y")}, 0)
++		}, false},
++		"Ed25519 only": {func() (*keys.PlatformSuccession, error) { return edSucc, nil }, false},
++	} {
++		sc, err := c.succ()
++		if err != nil {
++			t.Fatal(err)
++		}
++		data, err := sc.Encode()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := store.WriteFileAtomic(succPath, data); err != nil {
++			t.Fatal(err)
++		}
++		err = checkPlatformPin(s.st, &hp2)
++		if c.ok != (err == nil) || (!c.ok && !errors.Is(err, translog.ErrMismatch)) {
++			t.Fatalf("%s: %v", name, err)
++		}
++	}
++}
+diff --git a/cmd/gomail-server/init.go b/cmd/gomail-server/init.go
+index a0a8a31..ea9521a 100644
+--- a/cmd/gomail-server/init.go
++++ b/cmd/gomail-server/init.go
+@@ -164,7 +164,7 @@ func initWitnesses(pinFile, wFile string) (*store.PlatformPin, []byte, error) {
+ 	}
+ 	want := &witness.Witnesses{Min: pin.MinWitnesses}
+ 	for _, w := range pin.Witnesses {
+-		want.List = append(want.List, witness.Key{Name: w.Name, Pub: w.Pub})
++		want.List = append(want.List, witness.Key{Name: w.Name, Pub: w.Pub, PubMLDSA: w.PubMLDSA})
+ 	}
+ 	if wFile == "" {
+ 		b, err := want.Encode()
+@@ -191,7 +191,8 @@ func initWitnesses(pinFile, wFile string) (*store.PlatformPin, []byte, error) {
+ }
+ 
+ // sameWitnessSet reports whether a and b hold the same witnesses (name
+-// and key) with the same quorum, in any order.
++// and both parts of the key, witness.Key.Same) with the same quorum, in
++// any order: a list that differs only in an ML-DSA key is not the same.
+ func sameWitnessSet(a, b *witness.Witnesses) bool {
+ 	if a.Min != b.Min || len(a.List) != len(b.List) {
+ 		return false
+@@ -199,7 +200,7 @@ func sameWitnessSet(a, b *witness.Witnesses) bool {
+ 	for _, x := range a.List {
+ 		found := false
+ 		for _, y := range b.List {
+-			found = found || (x.Name == y.Name && x.Pub.Equal(y.Pub))
++			found = found || x.Same(y)
+ 		}
+ 		if !found {
+ 			return false
+diff --git a/cmd/gomail-server/main.go b/cmd/gomail-server/main.go
+index 34a08d3..88ccc7f 100644
+--- a/cmd/gomail-server/main.go
++++ b/cmd/gomail-server/main.go
+@@ -334,7 +334,16 @@ const adminKeyMismatch = "der Admin-Schlüssel passt nicht zu admin-<gen>.cert"
+ // of generation g-1 (translog doc.go "Validity rules", "Pin"); never from
+ // the data directory alone. It is the derivation of client/read.go
+ // identityKey.
++//
++// It returns an Ed25519 key, with which "address add" checks the Ed25519
++// certificate of its admin key. A hybrid identity (ids of a hybrid pin)
++// is refused (keys.ErrForm): its Ed25519 part alone must never verify
++// anything (3.5 rule 8). Until the hybrid delivery (P4) the server
++// refuses every hybrid pin anyway (readPinFile, errHybridPin).
+ func identityKey(tl translog.Log, ids []translog.Identity, gen uint32) (ed25519.PublicKey, error) {
++	if len(ids) > 0 && ids[len(ids)-1].PubMLDSA != nil {
++		return nil, fmt.Errorf("%w: hybrid platform identity", keys.ErrForm)
++	}
+ 	if k, ok := translog.IdentityKey(ids, gen); ok {
+ 		return k, nil
+ 	}
+@@ -376,7 +385,18 @@ func checkDevPin(pin *store.PlatformPin) error {
+ 	return nil
+ }
+ 
+-// readPinFile reads and decodes a pin file (readRegular, store.MaxPinFile).
++// errHybridPin refuses a hybrid pin (field 9, version 1.5). Every
++// command that reads a pin reads it with readPinFile (init, serve,
++// address add, log repair; invite create reads none), and until the
++// server delivers and signs in hybrid form (P4) each of them refuses a
++// hybrid pin here, by the form of the pin, not by a key file or a
++// certificate (PLAN 17 "Umsetzung", Entwurf Vorgabe 4).
++var errHybridPin = errors.New("der Pin ist hybrid (ML-DSA-Schlüssel, Version 1.5); gomail-server nimmt einen hybriden Pin noch nicht an")
++
++// readPinFile reads and decodes a pin file (readRegular, store.MaxPinFile:
++// the read limit of either form; store.DecodePlatformPin refuses a pin
++// without ML-DSA keys above store.MaxPinFileEd25519). A hybrid pin is
++// refused (errHybridPin).
+ func readPinFile(path string) (*store.PlatformPin, error) {
+ 	data, err := readRegular(path, store.MaxPinFile)
+ 	if err != nil {
+@@ -386,6 +406,9 @@ func readPinFile(path string) (*store.PlatformPin, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("Pin: %w", err)
+ 	}
++	if pin.IsHybrid() {
++		return nil, fmt.Errorf("Pin: %w", errHybridPin)
++	}
+ 	return pin, nil
+ }
+ 
+@@ -425,8 +448,17 @@ func readRegular(path string, max int64) ([]byte, error) {
+ 	return data, nil
+ }
+ 
++// errWitnessForm stops the server when platform/witnesses.rec does not
++// have the form of the pin (hybrid or not; 2.7 "Alle Zeugen eines Logs
++// haben die Form des Pins", Entwurf 2.10 "Eine Form je Log"). A
++// difference in the members alone stays a warning.
++var errWitnessForm = errors.New("platform/witnesses.rec hat nicht die Form des Pins (hybride und nicht hybride Zeugen gemischt)")
++
+ // readWitnesses reads platform/witnesses.rec, the server's working copy
+-// of the witnesses, and reports whether it differs from the pin.
++// of the witnesses, and reports whether it differs from the pin: a
++// witness counts as the same only with its name and both parts of its
++// key (witness.Key.Same), so a list that differs only in an ML-DSA key
++// differs. A list whose form is not that of the pin is errWitnessForm.
+ func readWitnesses(st *store.Store, pin *store.PlatformPin) (*witness.Witnesses, bool, error) {
+ 	data, err := st.ReadPlatformFile("witnesses.rec")
+ 	if err != nil {
+@@ -436,11 +468,14 @@ func readWitnesses(st *store.Store, pin *store.PlatformPin) (*witness.Witnesses,
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
++	if w.IsHybrid() != pin.IsHybrid() {
++		return nil, false, errWitnessForm
++	}
+ 	same := w.Min == pin.MinWitnesses && len(w.List) == len(pin.Witnesses)
+ 	for _, k := range w.List {
+ 		found := false
+ 		for _, p := range pin.Witnesses {
+-			found = found || (p.Name == k.Name && p.Pub.Equal(k.Pub))
++			found = found || k.Same(witness.Key{Name: p.Name, Pub: p.Pub, PubMLDSA: p.PubMLDSA})
+ 		}
+ 		same = same && found
+ 	}
+@@ -638,8 +673,15 @@ var logListenHook func(lln net.Listener)
+ // ids, revocation list rev) and the log
+ // side of the server (task 11) and returns the log signer of key. A
+ // development pin reaches it only in a build with the development
+-// ceremony, which warns.
++// ceremony, which warns. The log signer and verifier are those of the
++// Ed25519 key: a hybrid pin, whose heads are signed in hybrid form
++// (translog.NewHybridLogSigner), is refused here as in readPinFile
++// (errHybridPin) until P4. platform/witnesses.rec must have the form
++// of the pin (errWitnessForm, readWitnesses).
+ func openLogSide(st *store.Store, pin *store.PlatformPin, ids []translog.Identity, rev []translog.Revoked, key ed25519.PrivateKey, interval time.Duration, logger *slog.Logger) (translog.Operator, *loghttp.Server, note.Signer, error) {
++	if pin.IsHybrid() {
++		return nil, nil, nil, errHybridPin
++	}
+ 	if pin.Dev {
+ 		logger.Warn("development pin (gomail-ceremony init --dev)")
+ 	}
+diff --git a/internal/ceremony/ceremony.go b/internal/ceremony/ceremony.go
+index e16cd9b..ebd9b7b 100644
+--- a/internal/ceremony/ceremony.go
++++ b/internal/ceremony/ceremony.go
+@@ -104,5 +104,29 @@ func ReadKey(path string, role uint8) (ed25519.PrivateKey, uint32, error) {
+ 	return priv, gen, nil
+ }
+ 
++// ReadHybridKey reads a private platform key file of a platform with a
++// hybrid pin, with both seeds (Ed25519 and ML-DSA-65, field 4;
++// store.DecodeHybridPlatformKey), and checks its role. It is the
++// counterpart of ReadKey, which reads the Ed25519 form and refuses a
++// file with field 4 (Entwurf 2.11: the server reads the ML-DSA seed of
++// its ingest key for the head signature of the log). The caller zeroes
++// the key (keys.HybridPrivateKey.Zero).
++func ReadHybridKey(path string, role uint8) (*keys.HybridPrivateKey, uint32, error) {
++	data, err := store.ReadFileLimited(path, 4096)
++	if err != nil {
++		return nil, 0, err
++	}
++	defer keys.Wipe(data)
++	r, gen, priv, err := store.DecodeHybridPlatformKey(data)
++	if err != nil {
++		return nil, 0, err
++	}
++	if r != role {
++		priv.Zero()
++		return nil, 0, fmt.Errorf("ceremony: %s is not a key of the expected role", filepath.Base(path))
++	}
++	return priv, gen, nil
++}
++
+ // ReadPin reads a platform pin (read limit store.MaxPinFile).
+ func ReadPin(path string) (*store.PlatformPin, error) { return store.ReadPlatformPin(path) }
+diff --git a/internal/ceremony/hybrid60_test.go b/internal/ceremony/hybrid60_test.go
+new file mode 100644
+index 0000000..f5ec16e
+--- /dev/null
++++ b/internal/ceremony/hybrid60_test.go
+@@ -0,0 +1,121 @@
++package ceremony
++
++import (
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"errors"
++	"path/filepath"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++	"github.com/tim-riep/go-mail/internal/witness"
++)
++
++// Task 60 (P3b): the ceremony carries the ML-DSA keys of identities and
++// witnesses into the pin and compares witnesses with both parts; the
++// server can read the hybrid key file (ReadHybridKey).
++
++func ml60(t testing.TB, label string) *mldsa.PublicKey {
++	t.Helper()
++	s := sha256.Sum256([]byte("ceremony test mldsa65 " + label))
++	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), s[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k.PublicKey()
++}
++
++func ed60(t testing.TB) ed25519.PublicKey {
++	t.Helper()
++	pub, _, err := ed25519.GenerateKey(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return pub
++}
++
++func TestReadHybridKey(t *testing.T) {
++	seed, err := keys.NewSeed(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	root := keys.DerivePlatform(seed)
++	defer root.Zero()
++	k, err := root.HybridIngestKey(3)
++	if err != nil {
++		t.Fatal(err)
++	}
++	data, err := store.EncodeHybridPlatformKey(store.KeyRoleIngest, 3, k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dir := t.TempDir()
++	path := filepath.Join(dir, "ingest-3.key")
++	if err := store.WritePrivateFileAtomic(path, data); err != nil {
++		t.Fatal(err)
++	}
++	got, gen, err := ReadHybridKey(path, store.KeyRoleIngest)
++	if err != nil || gen != 3 || !got.Public().Equal(k.Public()) {
++		t.Fatalf("ReadHybridKey: %v", err)
++	}
++	if _, _, err := ReadHybridKey(path, store.KeyRoleAdmin); err == nil {
++		t.Fatal("hybrid key of another role read")
++	}
++	// The Ed25519 reader refuses the hybrid file, the hybrid reader the
++	// Ed25519 file (the form comes from the file, field 4).
++	if _, _, err := ReadKey(path, store.KeyRoleIngest); err == nil {
++		t.Fatal("ReadKey reads a hybrid key file")
++	}
++	ed, err := store.EncodePlatformKey(store.KeyRoleIngest, 3, k.Ed25519)
++	if err != nil {
++		t.Fatal(err)
++	}
++	edPath := filepath.Join(dir, "ingest-3-ed.key")
++	if err := store.WritePrivateFileAtomic(edPath, ed); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := ReadHybridKey(edPath, store.KeyRoleIngest); err == nil {
++		t.Fatal("ReadHybridKey reads an Ed25519 key file")
++	}
++}
++
++func TestPinHybridCeremony(t *testing.T) {
++	ids := []translog.Identity{{Gen: 1, Pub: ed60(t), PubMLDSA: ml60(t, "id1")}, {Gen: 2, Pub: ed60(t), PubMLDSA: ml60(t, "id2")}}
++	ws := []witness.Key{{Name: "w1", Pub: ed60(t), PubMLDSA: ml60(t, "w1")}}
++	p, b, err := newPin(&pinData{Identities: ids, Origin: "gomail.example/log", Witnesses: ws, MinWitnesses: 1})
++	if err != nil {
++		t.Fatal(err)
++	}
++	d, err := store.DecodePlatformPin(b)
++	if err != nil || !d.IsHybrid() || !d.PubMLDSA.Equal(ids[1].PubMLDSA) || !p.Witnesses[0].PubMLDSA.Equal(ws[0].PubMLDSA) {
++		t.Fatalf("hybrid pin of the ceremony: %v", err)
++	}
++	got, err := PinIdentities(d)
++	if err != nil || len(got) != 2 || !got[0].PubMLDSA.Equal(ids[0].PubMLDSA) {
++		t.Fatalf("PinIdentities of a hybrid pin: %v", err)
++	}
++	pw := pinWitnesses(d)
++	if len(pw) != 1 || !pw[0].Same(ws[0]) {
++		t.Fatal("pinWitnesses drops the ML-DSA key")
++	}
++	// Mixed forms are refused: hybrid identities with an Ed25519
++	// witness (the pin, keys.ErrForm), and mixed identities.
++	if _, _, err := newPin(&pinData{Identities: ids, Origin: "gomail.example/log", Witnesses: []witness.Key{{Name: "w1", Pub: ws[0].Pub}}, MinWitnesses: 1}); !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("hybrid identities, Ed25519 witness: %v", err)
++	}
++	mixed := []translog.Identity{{Gen: 1, Pub: ids[0].Pub}, ids[1]}
++	if _, _, err := newPin(&pinData{Identities: mixed, Origin: "gomail.example/log", Witnesses: ws, MinWitnesses: 1}); !errors.Is(err, translog.ErrPin) {
++		t.Fatalf("mixed identities: %v", err)
++	}
++	// A witness list that differs only in an ML-DSA key is not the same.
++	other := []witness.Key{{Name: "w1", Pub: ws[0].Pub, PubMLDSA: ml60(t, "other")}}
++	if sameWitnesses(ws, 1, other, 1) || sameWitnesses(ws, 1, []witness.Key{{Name: "w1", Pub: ws[0].Pub}}, 1) {
++		t.Fatal("sameWitnesses ignores the ML-DSA key")
++	}
++	if !sameWitnesses(ws, 1, pw, 1) {
++		t.Fatal("sameWitnesses of equal hybrid lists")
++	}
++}
+diff --git a/internal/ceremony/pin.go b/internal/ceremony/pin.go
+index 587251b..4f9842f 100644
+--- a/internal/ceremony/pin.go
++++ b/internal/ceremony/pin.go
+@@ -41,7 +41,10 @@ func checkTrust(origin string, ws []witness.Key, min int) ([]byte, error) {
+ 
+ // newPin checks d and returns the pin and its encoding, fields 1 to 6
+ // and 8, and 7 when d.Revoked is not empty (store.PlatformPin.Encode);
+-// it is the only place of this package that makes a pin.
++// it is the only place of this package that makes a pin. The ML-DSA keys
++// of identities and witnesses are copied with them, and field 9 is the
++// ML-DSA key of the current identity; store.PlatformPin.Encode refuses a
++// pin that mixes the forms (Entwurf 2.10, O13).
+ func newPin(d *pinData) (*store.PlatformPin, []byte, error) {
+ 	if len(d.Identities) == 0 {
+ 		return nil, nil, fmt.Errorf("%w: empty identity list", translog.ErrPin)
+@@ -53,12 +56,12 @@ func newPin(d *pinData) (*store.PlatformPin, []byte, error) {
+ 	if _, err := checkTrust(d.Origin, d.Witnesses, d.MinWitnesses); err != nil {
+ 		return nil, nil, err
+ 	}
+-	p := &store.PlatformPin{Gen: cur.Gen, Pub: bytes.Clone(cur.Pub), Origin: d.Origin, MinWitnesses: d.MinWitnesses}
++	p := &store.PlatformPin{Gen: cur.Gen, Pub: bytes.Clone(cur.Pub), PubMLDSA: cur.PubMLDSA, Origin: d.Origin, MinWitnesses: d.MinWitnesses}
+ 	for _, w := range d.Witnesses {
+-		p.Witnesses = append(p.Witnesses, store.Witness{Name: w.Name, Pub: bytes.Clone(w.Pub)})
++		p.Witnesses = append(p.Witnesses, store.Witness{Name: w.Name, Pub: bytes.Clone(w.Pub), PubMLDSA: w.PubMLDSA})
+ 	}
+ 	for _, id := range d.Identities {
+-		p.Identities = append(p.Identities, store.PlatformIdentity{Gen: id.Gen, Pub: bytes.Clone(id.Pub)})
++		p.Identities = append(p.Identities, store.PlatformIdentity{Gen: id.Gen, Pub: bytes.Clone(id.Pub), PubMLDSA: id.PubMLDSA})
+ 	}
+ 	if len(d.Revoked) > 0 {
+ 		p.Revoked = append([]store.PlatformRevoked(nil), d.Revoked...)
+@@ -74,9 +77,10 @@ func newPin(d *pinData) (*store.PlatformPin, []byte, error) {
+ }
+ 
+ // PinIdentities returns a copy of the identity list (field 8) of a pin
+-// of the real ceremony, checked against fields 1 and 2
+-// (translog.CheckIdentities). A development pin (dev = 1, InitDev) is
+-// never an anchor of the real ceremony (ErrIdentity).
++// of the real ceremony, with the ML-DSA keys of a hybrid pin, checked
++// against fields 1, 2 and 9 (translog.CheckIdentities). A development
++// pin (dev = 1, InitDev) is never an anchor of the real ceremony
++// (ErrIdentity).
+ func PinIdentities(p *store.PlatformPin) ([]translog.Identity, error) {
+ 	if p == nil || len(p.Pub) != ed25519.PublicKeySize || p.Gen == 0 {
+ 		return nil, fmt.Errorf("%w: invalid pin", ErrIdentity)
+@@ -86,25 +90,28 @@ func PinIdentities(p *store.PlatformPin) ([]translog.Identity, error) {
+ 	}
+ 	ids := make([]translog.Identity, 0, len(p.Identities))
+ 	for _, id := range p.Identities {
+-		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: bytes.Clone(id.Pub)})
++		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: bytes.Clone(id.Pub), PubMLDSA: id.PubMLDSA})
+ 	}
+-	if err := translog.CheckIdentities(ids, translog.Identity{Gen: p.Gen, Pub: p.Pub}); err != nil {
++	if err := translog.CheckIdentities(ids, translog.Identity{Gen: p.Gen, Pub: p.Pub, PubMLDSA: p.PubMLDSA}); err != nil {
+ 		return nil, fmt.Errorf("%w: %w", ErrIdentity, err)
+ 	}
+ 	return ids, nil
+ }
+ 
+-// pinWitnesses returns the witnesses of a pin (field 5).
++// pinWitnesses returns the witnesses of a pin (field 5), with the
++// ML-DSA key of a hybrid witness.
+ func pinWitnesses(p *store.PlatformPin) []witness.Key {
+ 	ws := make([]witness.Key, 0, len(p.Witnesses))
+ 	for _, w := range p.Witnesses {
+-		ws = append(ws, witness.Key{Name: w.Name, Pub: bytes.Clone(w.Pub)})
++		ws = append(ws, witness.Key{Name: w.Name, Pub: bytes.Clone(w.Pub), PubMLDSA: w.PubMLDSA})
+ 	}
+ 	return ws
+ }
+ 
+ // sameWitnesses reports whether a and b are the same witnesses with the
+-// same quorum, in any order.
++// same quorum, in any order; a witness is the same only with both parts
++// of its key (witness.Key.Same), so a list that differs only in an
++// ML-DSA key is not the same.
+ func sameWitnesses(a []witness.Key, minA int, b []witness.Key, minB int) bool {
+ 	if minA != minB || len(a) != len(b) {
+ 		return false
+@@ -112,7 +119,7 @@ func sameWitnesses(a []witness.Key, minA int, b []witness.Key, minB int) bool {
+ 	for _, x := range a {
+ 		found := false
+ 		for _, y := range b {
+-			found = found || (x.Name == y.Name && x.Pub.Equal(y.Pub))
++			found = found || x.Same(y)
+ 		}
+ 		if !found {
+ 			return false
+diff --git a/internal/client/hybrid60_test.go b/internal/client/hybrid60_test.go
+new file mode 100644
+index 0000000..5b81426
+--- /dev/null
++++ b/internal/client/hybrid60_test.go
+@@ -0,0 +1,76 @@
++package client
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"errors"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++	"github.com/tim-riep/go-mail/internal/translog"
++)
++
++// Task 60 (P3b): until hybrid cosignatures can be verified (P6) the
++// client refuses a pin with hybrid witnesses (translog.ErrHybridWitness,
++// from the constructor of witness verifiers), and its identityKey never
++// gives the Ed25519 part of a hybrid identity.
++
++func mlPub60(t testing.TB, label string) *mldsa.PublicKey {
++	t.Helper()
++	s := sha256.Sum256([]byte("client test mldsa65 " + label))
++	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), s[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k.PublicKey()
++}
++
++func edPub60(b byte) ed25519.PublicKey {
++	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
++}
++
++func hybridPin60(t testing.TB) *store.PlatformPin {
++	t.Helper()
++	id := mlPub60(t, "id1")
++	p := &store.PlatformPin{Gen: 1, Pub: edPub60(1), PubMLDSA: id, Origin: "gomail-test", MinWitnesses: 1,
++		Witnesses:  []store.Witness{{Name: "w1", Pub: edPub60(2), PubMLDSA: mlPub60(t, "w1")}},
++		Identities: []store.PlatformIdentity{{Gen: 1, Pub: edPub60(1), PubMLDSA: id}}}
++	b, err := p.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	d, err := store.DecodePlatformPin(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return d
++}
++
++func TestHybridPinRefused(t *testing.T) {
++	cfg := &Config{Pin: hybridPin60(t)}
++	if _, err := cfg.verifier(); !errors.Is(err, translog.ErrHybridWitness) {
++		t.Fatalf("pin with hybrid witnesses: %v", err)
++	}
++	if _, err := openLog(cfg, &state{}, true); !errors.Is(err, translog.ErrHybridWitness) {
++		t.Fatalf("openLog with a hybrid pin: %v", err)
++	}
++	c := &Client{cfg: *cfg}
++	if _, err := c.identityKey(1); !errors.Is(err, ErrPlatform) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("identityKey under a hybrid pin: %v", err)
++	}
++	// A pin without ML-DSA keys gives its Verifier as before.
++	ed := &store.PlatformPin{Gen: 1, Pub: edPub60(1), Origin: "gomail-test", MinWitnesses: 1,
++		Witnesses:  []store.Witness{{Name: "w1", Pub: edPub60(2)}},
++		Identities: []store.PlatformIdentity{{Gen: 1, Pub: edPub60(1)}}}
++	v, err := (&Config{Pin: ed}).verifier()
++	if err != nil || v.Identity.PubMLDSA != nil || len(v.Witnesses) != 1 {
++		t.Fatalf("verifier of an Ed25519 pin: %v", err)
++	}
++	c = &Client{cfg: Config{Pin: ed}}
++	if k, err := c.identityKey(1); err != nil || !k.Equal(edPub60(1)) {
++		t.Fatalf("identityKey under an Ed25519 pin: %v", err)
++	}
++}
+diff --git a/internal/client/log.go b/internal/client/log.go
+index 7a837f7..3fa10f8 100644
+--- a/internal/client/log.go
++++ b/internal/client/log.go
+@@ -107,11 +107,16 @@ var logHook func(translog.Log) translog.Log
+ // D93; Verifier.Revoked, empty for a pin without field 7). The Verifier
+ // checks the revocation list against the current identity
+ // (translog.CheckRevoked) when the log is opened. The clock is cfg.Now.
++// Witnesses are built from their complete entries
++// (translog.NewWitnessEntryVerifier): until hybrid cosignatures can be
++// verified (P6) a pin with hybrid witnesses is refused with
++// translog.ErrHybridWitness. The current identity carries field 9, the
++// identity list the ML-DSA keys of a hybrid pin (AnchorFromPin).
+ func (cfg *Config) verifier() (*translog.Verifier, error) {
+ 	pin := cfg.Pin
+ 	ws := make([]note.Verifier, 0, len(pin.Witnesses))
+ 	for _, w := range pin.Witnesses {
+-		v, err := translog.NewWitnessVerifier(w.Name, w.Pub)
++		v, err := translog.NewWitnessEntryVerifier(w.Name, w.Pub, w.PubMLDSA)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -119,7 +124,7 @@ func (cfg *Config) verifier() (*translog.Verifier, error) {
+ 	}
+ 	ids, rev := translog.AnchorFromPin(pin)
+ 	return &translog.Verifier{Origin: pin.Origin, Witnesses: ws, MinWitnesses: pin.MinWitnesses,
+-		Identity: translog.Identity{Gen: pin.Gen, Pub: pin.Pub}, Identities: ids, Revoked: rev, Now: cfg.Now}, nil
++		Identity: translog.Identity{Gen: pin.Gen, Pub: pin.Pub, PubMLDSA: pin.PubMLDSA}, Identities: ids, Revoked: rev, Now: cfg.Now}, nil
+ }
+ 
+ // headFromNote returns the head of a signed note kept in state.json. The
+diff --git a/internal/client/read.go b/internal/client/read.go
+index fd0e52a..a431969 100644
+--- a/internal/client/read.go
++++ b/internal/client/read.go
+@@ -152,11 +152,18 @@ func (c *Client) checkReceivedCovered(t int64) error {
+ // valid successions identity-<g>.succ in the log, each verified with the
+ // key of generation g-1 (translog doc.go "Validity rules", "Pin"); never
+ // from the data directory alone.
++//
++// It returns an Ed25519 key, with which its callers check Ed25519
++// certificates and signatures. Under a hybrid pin (field 9) every
++// identity is hybrid, and its Ed25519 part alone must never verify
++// anything (3.5 rule 8): identityKey then refuses (ErrPlatform, with
++// keys.ErrForm) until the client checks platform keys in hybrid form
++// (P5). The identity list comes with its ML-DSA keys (AnchorFromPin).
+ func (c *Client) identityKey(gen uint32) (ed25519.PublicKey, error) {
+-	ids := make([]translog.Identity, 0, len(c.cfg.Pin.Identities))
+-	for _, id := range c.cfg.Pin.Identities {
+-		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: id.Pub})
++	if c.cfg.Pin.IsHybrid() {
++		return nil, fmt.Errorf("%w: %w: hybrid platform identity", ErrPlatform, keys.ErrForm)
+ 	}
++	ids, _ := translog.AnchorFromPin(c.cfg.Pin)
+ 	if k, ok := translog.IdentityKey(ids, gen); ok {
+ 		return k, nil
+ 	}
+diff --git a/internal/ingest/hybrid60_test.go b/internal/ingest/hybrid60_test.go
+new file mode 100644
+index 0000000..8d2d207
+--- /dev/null
++++ b/internal/ingest/hybrid60_test.go
+@@ -0,0 +1,58 @@
++package ingest
++
++import (
++	"errors"
++	"path/filepath"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++)
++
++// TestNewRefusesHybridCert (task 60, Rev-50e-2 H4): until the hybrid
++// delivery (P4) New refuses a hybrid ingest-<gen>.cert by its form
++// (keys.ErrForm with ErrConfig), even when Config.IngestKey is its
++// Ed25519 part; the Ed25519 part alone never matches a hybrid
++// certificate.
++func TestNewRefusesHybridCert(t *testing.T) {
++	st, err := store.Init(filepath.Join(t.TempDir(), "data"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	seed, err := keys.NewSeed(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	root := keys.DerivePlatform(seed)
++	defer root.Zero()
++	id, err := root.HybridIdentityKey(1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ing, err := root.HybridIngestKey(7)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pub := ing.Public()
++	c, err := keys.NewHybridPlatformCert(id, 1, keys.RoleIngest, 7, pub, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cd, err := c.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := st.WritePlatformFile("ingest-7.cert", cd); err != nil {
++		t.Fatal(err)
++	}
++	if err := st.WritePlatformFile("ingest-7.pub", append(append([]byte(nil), pub.Ed25519...), pub.MLDSA.Bytes()...)); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := st.ReadPlatformCertRaw(keys.RoleIngest, 7); err != nil {
++		t.Fatalf("the hybrid certificate itself is readable: %v", err)
++	}
++	_, err = New(Config{Store: st, Log: &fakeLog{}, IngestKey: ing.Ed25519, IngestGen: 7})
++	if !errors.Is(err, ErrConfig) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("New with a hybrid ingest certificate: %v", err)
++	}
++}
+diff --git a/internal/ingest/ingest.go b/internal/ingest/ingest.go
+index 5b8e866..5b483f9 100644
+--- a/internal/ingest/ingest.go
++++ b/internal/ingest/ingest.go
+@@ -210,6 +210,14 @@ func New(cfg Config) (*Ingest, error) {
+ 	if _, ok := translog.FindRevoked(cfg.Revoked, store.KeyRoleIdentity, cert.IdentityGen); ok {
+ 		return nil, fmt.Errorf("%w: %w: generation %d, certified by the revoked identity generation %d", ErrConfig, ErrRevoked, cfg.IngestGen, cert.IdentityGen)
+ 	}
++	// Config.IngestKey is an Ed25519 key; a hybrid ingest-<gen>.cert
++	// (field 7, version 1.5) needs the hybrid key, whose ingest arrives
++	// with the hybrid delivery (P4). Until then it is refused here by the
++	// form of the certificate (keys.ErrForm), never matched by its
++	// Ed25519 part alone (3.5 rule 8).
++	if cert.IsHybrid() {
++		return nil, fmt.Errorf("%w: %w: ingest-%d.cert is hybrid, the ingest key is Ed25519", ErrConfig, keys.ErrForm, cfg.IngestGen)
++	}
+ 	if !cert.Pub.Equal(cfg.IngestKey.Public()) {
+ 		return nil, fmt.Errorf("%w: the ingest key does not match ingest-%d.cert", ErrConfig, cfg.IngestGen)
+ 	}
+diff --git a/internal/store/chain.go b/internal/store/chain.go
+index 56d0d8a..09ed9cd 100644
+--- a/internal/store/chain.go
++++ b/internal/store/chain.go
+@@ -95,7 +95,7 @@ func (c *Chain) Add(e *Epoch, data []byte) error {
+ 	}
+ 	enc, err := e.Encode()
+ 	if err != nil {
+-		return fmt.Errorf("%w: %v", ErrChain, err)
++		return fmt.Errorf("%w: %w", ErrChain, err)
+ 	}
+ 	if !bytes.Equal(enc, data) {
+ 		return fmt.Errorf("%w: epoch %d does not match its encoding", ErrChain, e.Number)
+@@ -116,7 +116,7 @@ func (c *Chain) Add(e *Epoch, data []byte) error {
+ 			return fmt.Errorf("%w: epoch %d does not name epoch %d", ErrChain, e.Number, prev.Number)
+ 		}
+ 		if err := envelope.CheckSuiteTransition(prev.Suite, e.Suite); err != nil {
+-			return fmt.Errorf("%w: %v", ErrChain, err)
++			return fmt.Errorf("%w: %w", ErrChain, err)
+ 		}
+ 		if _, ok := prev.Member(e.SignerID); !ok {
+ 			return fmt.Errorf("%w: epoch %d signed by a non-member of epoch %d", ErrChain, e.Number, prev.Number)
+diff --git a/internal/store/hybrid59_test.go b/internal/store/hybrid59_test.go
+index 6aec3e8..69ffe5c 100644
+--- a/internal/store/hybrid59_test.go
++++ b/internal/store/hybrid59_test.go
+@@ -229,25 +229,24 @@ func TestEpochLengthsBySuite(t *testing.T) {
+ 	}
+ 	junk := bytes.Repeat([]byte{0xff}, 1216)
+ 	cases := map[string][]byte{
+-		"suite 2 relabelled as 1":       rawEpoch(e2, 1, c2, m2, s2),
+-		"suite 1 relabelled as 2":       rawEpoch(e1, 2, c1, m1, s1),
+-		"suite 3 with hybrid fields":    rawEpoch(e2, 3, c2, m2, s2),
+-		"suite 3 with X25519 fields":    rawEpoch(e1, 3, c1, m1, s1),
+-		"suite 0":                       rawEpoch(e1, 0, c1, m1, s1),
+-		"suite 2 with 64-byte sig":      rawEpoch(e2, 2, c2, m2, s2[:64]),
+-		"suite 1 with 3373-byte sig":    rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), make([]byte, 3309)...)),
+-		"suite 2 sig 3372":              rawEpoch(e2, 2, c2, m2, s2[:3372]),
+-		"suite 1 sig 65":                rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), 0)),
+-		"suite 2 with X25519 content":   rawEpoch(e2, 2, c1, m2, s2),
+-		"suite 2 with X25519 meta":      rawEpoch(e2, 2, c2, m1, s2),
+-		"suite 1 with hybrid content":   rawEpoch(e1, 1, c2, m1, s1),
+-		"suite 2 content 1215":          rawEpoch(e2, 2, c2[:1215], m2, s2),
+-		"suite 2 content not a key":     rawEpoch(e2, 2, junk, m2, s2),
+-		"suite 1 content 33":            rawEpoch(e1, 1, append(append([]byte(nil), c1...), 0), m1, s1),
+-		"suite 2 meta empty":            rawEpoch(e2, 2, c2, nil, s2),
+-		"suite 2 Ed25519 part of sig":   rawEpoch(e2, 2, c2, m2, s2[:64]),
+-		"suite 2 ML-DSA part of sig":    rawEpoch(e2, 2, c2, m2, s2[64:]),
+-		"suite 1 sig of hybrid length0": rawEpoch(e1, 1, c1, m1, make([]byte, 3373)),
++		"suite 2 relabelled as 1":     rawEpoch(e2, 1, c2, m2, s2),
++		"suite 1 relabelled as 2":     rawEpoch(e1, 2, c1, m1, s1),
++		"suite 3 with hybrid fields":  rawEpoch(e2, 3, c2, m2, s2),
++		"suite 3 with X25519 fields":  rawEpoch(e1, 3, c1, m1, s1),
++		"suite 0":                     rawEpoch(e1, 0, c1, m1, s1),
++		"suite 1 with 3373-byte sig":  rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), make([]byte, 3309)...)),
++		"suite 2 sig 3372":            rawEpoch(e2, 2, c2, m2, s2[:3372]),
++		"suite 1 sig 65":              rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), 0)),
++		"suite 2 with X25519 content": rawEpoch(e2, 2, c1, m2, s2),
++		"suite 2 with X25519 meta":    rawEpoch(e2, 2, c2, m1, s2),
++		"suite 1 with hybrid content": rawEpoch(e1, 1, c2, m1, s1),
++		"suite 2 content 1215":        rawEpoch(e2, 2, c2[:1215], m2, s2),
++		"suite 2 content not a key":   rawEpoch(e2, 2, junk, m2, s2),
++		"suite 1 content 33":          rawEpoch(e1, 1, append(append([]byte(nil), c1...), 0), m1, s1),
++		"suite 2 meta empty":          rawEpoch(e2, 2, c2, nil, s2),
++		"suite 2 Ed25519 part of sig": rawEpoch(e2, 2, c2, m2, s2[:64]),
++		"suite 2 ML-DSA part of sig":  rawEpoch(e2, 2, c2, m2, s2[64:]),
++		"suite 1 sig of zeros, 3373":  rawEpoch(e1, 1, c1, m1, make([]byte, 3373)),
+ 	}
+ 	for name, data := range cases {
+ 		if data == nil {
+@@ -344,11 +343,13 @@ func TestEpochVerifySignatureRejectsSuite2(t *testing.T) {
+ 	// Unknown suites.
+ 	bad := *e1
+ 	bad.Suite = 3
+-	if err := bad.VerifySignature(tu.identity.Public().(ed25519.PublicKey)); err == nil {
+-		t.Fatal("suite 3 verified")
++	// VerifySignature checks only suite 1 (the Ed25519 form): every
++	// other suite is the other form to it, refused before any signature.
++	if err := bad.VerifySignature(tu.identity.Public().(ed25519.PublicKey)); !errors.Is(err, keys.ErrForm) || errors.Is(err, keys.ErrSignature) {
++		t.Fatalf("suite 3 by VerifySignature: %v, want keys.ErrForm before any signature", err)
+ 	}
+-	if err := bad.VerifySignatureBy(keys.SignerKey{Ed25519: tu.identity.Public().(ed25519.PublicKey)}); !errors.Is(err, ErrRecord) {
+-		t.Fatal("suite 3 verified by VerifySignatureBy")
++	if err := bad.VerifySignatureBy(keys.SignerKey{Ed25519: tu.identity.Public().(ed25519.PublicKey)}); !errors.Is(err, ErrRecord) || errors.Is(err, keys.ErrSignature) {
++		t.Fatalf("suite 3 by VerifySignatureBy: %v, want ErrRecord before any signature", err)
+ 	}
+ }
+ 
+@@ -785,6 +786,23 @@ func TestUserHybrid(t *testing.T) {
+ 	if _, err := DecodeUser(cases["generation of another root"]); !errors.Is(err, ErrRecord) || !errors.Is(err, keys.ErrSignature) {
+ 		t.Fatalf("generation of another root: %v", err)
+ 	}
++	// Rev-59-2 N1: User.Encode checks what DecodeUser checks, in every
++	// run (TestUserHybridGenerationLimit, which also encodes, is skipped
++	// with -short): a flipped bit in either part of the hybrid signature
++	// is keys.ErrSignature, an Ed25519 generation in a hybrid user is
++	// keys.ErrForm.
++	for _, pos := range []int{0, 64, keys.HybridSignatureSize - 1} {
++		f := *hu.user
++		f.Signature = bytes.Clone(hu.user.Signature)
++		f.Signature[pos] ^= 1
++		if _, err := f.Encode(); !errors.Is(err, keys.ErrSignature) {
++			t.Fatalf("Encode with signature bit %d flipped: %v, want keys.ErrSignature", pos, err)
++		}
++	}
++	edUser := withGens(hu.user, g[0], edGen(hu.root.Ed25519, d, 2))
++	if _, err := edUser.Encode(); !errors.Is(err, ErrRecord) || !errors.Is(err, keys.ErrForm) {
++		t.Fatalf("Encode of a hybrid user with an Ed25519 generation: %v, want ErrRecord and keys.ErrForm", err)
++	}
+ 	// Field 5 of the wrong length is rejected by the schema.
+ 	short := bytes.Replace(data, hu.user.RootMLDSAPub.Bytes(), hu.user.RootMLDSAPub.Bytes()[:100], 1)
+ 	if _, err := DecodeUser(short); err == nil {
+@@ -984,22 +1002,39 @@ func TestRecoveryPubField4(t *testing.T) {
+ 		}
+ 		return b
+ 	}
++	// Rev-59-2 N3: every case states where it is refused, nothing is
++	// skipped: a wrong length by the schema (rec refuses to encode it,
++	// and the decoder applies the same schema), a key of the right length
++	// that does not parse by DecodeRecoveryPub.
+ 	for name, k := range map[string][]byte{
+-		"zero key":  make([]byte, 1216),
+-		"junk key":  bytes.Repeat([]byte{0xff}, 1216),
+ 		"1215":      uh.PublicKey().Bytes()[:1215],
++		"1217":      append(uh.PublicKey().Bytes(), 0),
+ 		"X25519 32": p.UnwrapPub.Bytes(),
++	} {
++		if enc4(k) != nil {
++			t.Fatalf("%s: the schema encodes field 4 of %d bytes", name, len(k))
++		}
++	}
++	for name, k := range map[string][]byte{
++		"zero key": make([]byte, 1216),
++		"junk key": bytes.Repeat([]byte{0xff}, 1216),
+ 	} {
+ 		b := enc4(k)
+ 		if b == nil {
+-			continue // the schema refuses the length already
++			t.Fatalf("%s: not encodable", name)
+ 		}
+-		if _, err := DecodeRecoveryPub(b); err == nil {
+-			t.Fatalf("%s accepted", name)
++		if _, err := DecodeRecoveryPub(b); !errors.Is(err, ErrRecovery) {
++			t.Fatalf("%s: %v, want ErrRecovery", name, err)
+ 		}
+ 	}
+-	dh, _ := hpke.NewDHKEMPublicKey(p.UnwrapPub)
+-	zero, _ := hpke.MLKEM768X25519().NewPublicKey(make([]byte, 1216))
++	dh, err := hpke.NewDHKEMPublicKey(p.UnwrapPub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	zero, err := hpke.MLKEM768X25519().NewPublicKey(make([]byte, 1216))
++	if err != nil {
++		t.Fatal(err)
++	}
+ 	for name, k := range map[string]hpke.PublicKey{"none": nil, "DHKEM": dh, "zero": zero} {
+ 		c := *p
+ 		c.UnwrapHybridPub = k
+diff --git a/internal/store/pin60_test.go b/internal/store/pin60_test.go
+new file mode 100644
+index 0000000..fab515b
+--- /dev/null
++++ b/internal/store/pin60_test.go
+@@ -0,0 +1,216 @@
++package store
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/rec"
++)
++
++// Task 60 (P3b): the hybrid pin (version 1.5, PLAN 3.8, D96 to D98).
++
++// pinMLDSA returns a fixed ML-DSA-65 public key for label.
++func pinMLDSA(t testing.TB, label string) *mldsa.PublicKey {
++	t.Helper()
++	s := sha256.Sum256([]byte("store test pin mldsa65 " + label))
++	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), s[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k.PublicKey()
++}
++
++// hybridTestPin returns a valid hybrid pin of generation 2 with three
++// witnesses.
++func hybridTestPin(t testing.TB) *PlatformPin {
++	p := testPin(pinKey(2))
++	p.Gen, p.PubMLDSA = 2, pinMLDSA(t, "id2")
++	p.Identities = []PlatformIdentity{{Gen: 1, Pub: pinKey(1), PubMLDSA: pinMLDSA(t, "id1")}, {Gen: 2, Pub: pinKey(2), PubMLDSA: p.PubMLDSA}}
++	p.Witnesses = []Witness{
++		{Name: "w1", Pub: pinKey(201), PubMLDSA: pinMLDSA(t, "w1")},
++		{Name: "w2", Pub: pinKey(202), PubMLDSA: pinMLDSA(t, "w2")},
++		{Name: "w3", Pub: pinKey(203), PubMLDSA: pinMLDSA(t, "w3")},
++	}
++	p.MinWitnesses = 2
++	return p
++}
++
++// rawPin encodes p without any check of Encode.
++func rawPin(p *PlatformPin) []byte {
++	ws := []*rec.Record{}
++	for _, w := range p.Witnesses {
++		wr := rec.New(WitnessSchema).SetString(1, w.Name).SetBytes(2, w.Pub)
++		if w.PubMLDSA != nil {
++			wr.SetBytes(3, w.PubMLDSA.Bytes())
++		}
++		ws = append(ws, wr)
++	}
++	ids := []*rec.Record{}
++	for _, id := range p.Identities {
++		ir := rec.New(PlatformIdentitySchema).SetU32(1, id.Gen).SetBytes(2, id.Pub)
++		if id.PubMLDSA != nil {
++			ir.SetBytes(3, id.PubMLDSA.Bytes())
++		}
++		ids = append(ids, ir)
++	}
++	r := rec.New(PlatformPinSchema).SetU32(1, p.Gen).SetBytes(2, p.Pub).SetU8(3, 1).
++		SetString(4, p.Origin).SetList(5, ws).SetU32(6, uint32(p.MinWitnesses)).SetList(8, ids)
++	if p.PubMLDSA != nil {
++		r.SetBytes(9, p.PubMLDSA.Bytes())
++	}
++	b, err := r.Encode()
++	if err != nil {
++		return nil
++	}
++	return b
++}
++
++func TestPinHybrid(t *testing.T) {
++	p := hybridTestPin(t)
++	b := mustEncode(t, p)
++	if !bytes.Equal(rawPin(p), b) {
++		t.Fatal("rawPin differs from Encode")
++	}
++	d, err := DecodePlatformPin(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !d.IsHybrid() || !d.Key().IsHybrid() || !d.PubMLDSA.Equal(p.PubMLDSA) || !d.Identities[0].PubMLDSA.Equal(p.Identities[0].PubMLDSA) ||
++		!d.Witnesses[2].PubMLDSA.Equal(p.Witnesses[2].PubMLDSA) || !d.Identities[1].Key().IsHybrid() || !bytes.Equal(mustEncode(t, d), b) {
++		t.Fatal("round trip of a hybrid pin")
++	}
++	// A pin without ML-DSA keys keeps its encoding: no field 9 and no
++	// field 3 (TestPinSize in translog compares the whole encoding with
++	// the schema from before 1.5).
++	ed := testPin(pinKey(1))
++	if ed.IsHybrid() || ed.Key().IsHybrid() || bytes.Contains(mustEncode(t, ed), p.PubMLDSA.Bytes()[:16]) {
++		t.Fatal("pin without ML-DSA keys")
++	}
++
++	// All or nothing (3.8): every violation on Encode and on Decode.
++	other := pinMLDSA(t, "other")
++	for name, c := range map[string]struct {
++		f    func(x *PlatformPin)
++		form bool
++	}{
++		"field 9 missing":             {func(x *PlatformPin) { x.PubMLDSA = nil }, true},
++		"identity without field 3":    {func(x *PlatformPin) { x.Identities[0].PubMLDSA = nil }, true},
++		"current without field 3":     {func(x *PlatformPin) { x.Identities[1].PubMLDSA = nil }, true},
++		"witness without field 3":     {func(x *PlatformPin) { x.Witnesses[1].PubMLDSA = nil }, true},
++		"only field 9":                {func(x *PlatformPin) { *x = *testPin(pinKey(1)); x.PubMLDSA = other }, true},
++		"only a witness field 3":      {func(x *PlatformPin) { *x = *testPin(pinKey(1)); x.Witnesses[0].PubMLDSA = other }, true},
++		"field 9 not the current key": {func(x *PlatformPin) { x.PubMLDSA = other }, false},
++		"field 9 the older key":       {func(x *PlatformPin) { x.PubMLDSA = x.Identities[0].PubMLDSA }, false},
++		"identities share ML-DSA":     {func(x *PlatformPin) { x.Identities[0].PubMLDSA = x.PubMLDSA }, false},
++		"witnesses share ML-DSA":      {func(x *PlatformPin) { x.Witnesses[2].PubMLDSA = x.Witnesses[0].PubMLDSA }, false},
++		"witnesses share Ed25519":     {func(x *PlatformPin) { x.Witnesses[2].Pub = x.Witnesses[0].Pub }, false},
++	} {
++		x := hybridTestPin(t)
++		x.Identities = append([]PlatformIdentity(nil), x.Identities...)
++		x.Witnesses = append([]Witness(nil), x.Witnesses...)
++		c.f(x)
++		_, err := x.Encode()
++		if !errors.Is(err, ErrRecord) || errors.Is(err, keys.ErrForm) != c.form {
++			t.Errorf("%s: encoded (%v), keys.ErrForm expected: %v", name, err, c.form)
++		}
++		raw := rawPin(x)
++		if raw == nil {
++			t.Fatalf("%s: not encodable", name)
++		}
++		_, err = DecodePlatformPin(raw)
++		if !errors.Is(err, ErrRecord) || errors.Is(err, keys.ErrForm) != c.form {
++			t.Errorf("%s: decoded (%v), keys.ErrForm expected: %v", name, err, c.form)
++		}
++	}
++	// Field 3 and 9 of the wrong length are refused by the schema.
++	ml := p.PubMLDSA.Bytes()
++	if _, err := DecodePlatformPin(bytes.Replace(b, ml, ml[:100], 1)); err == nil {
++		t.Fatal("short field 9")
++	}
++	// CheckPinForm with the parts of a pin.
++	if err := CheckPinForm(p.PubMLDSA, p.Identities, p.Witnesses); err != nil {
++		t.Fatal(err)
++	}
++	if err := CheckPinForm(nil, ed.Identities, ed.Witnesses); err != nil {
++		t.Fatal(err)
++	}
++	if err := CheckPinForm(nil, p.Identities, nil); !errors.Is(err, keys.ErrForm) {
++		t.Fatal(err)
++	}
++	if !SameMLDSAPub(nil, nil) || SameMLDSAPub(p.PubMLDSA, nil) || SameMLDSAPub(nil, p.PubMLDSA) || SameMLDSAPub(p.PubMLDSA, other) ||
++		!SameMLDSAPub(p.PubMLDSA, pinMLDSA(t, "id2")) {
++		t.Fatal("SameMLDSAPub")
++	}
++}
++
++// TestPinSizeByForm (3.8): the read limit MaxPinFile (640 KiB) holds the
++// largest hybrid pin; a pin without ML-DSA keys stays bounded by
++// MaxPinFileEd25519 (64 KiB), checked after decoding and on Encode.
++func TestPinSizeByForm(t *testing.T) {
++	if MaxPinFile != 640<<10 || MaxPinFileEd25519 != 64<<10 {
++		t.Fatal("pin limits")
++	}
++	p := &PlatformPin{Gen: MaxPinIdentities, Pub: pinKey(1), Origin: strings.Repeat("o", MaxOrigin), MinWitnesses: MaxPinWitnesses}
++	for g := uint32(1); g <= MaxPinIdentities; g++ {
++		id := PlatformIdentity{Gen: g, Pub: pinKeyN(g), PubMLDSA: pinMLDSA(t, fmt.Sprintf("id%d", g))}
++		p.Identities = append(p.Identities, id)
++	}
++	last := p.Identities[len(p.Identities)-1]
++	p.Pub, p.PubMLDSA = last.Pub, last.PubMLDSA
++	for i := 0; i < MaxPinWitnesses; i++ {
++		p.Witnesses = append(p.Witnesses, Witness{Name: strings.Repeat(string(rune('a'+i)), 64), Pub: pinKey(byte(200 + i)),
++			PubMLDSA: pinMLDSA(t, fmt.Sprintf("w%d", i))})
++	}
++	for i := 0; i < MaxPinRevoked; i++ {
++		p.Revoked = append(p.Revoked, PlatformRevoked{Role: KeyRoleIngest, Gen: uint32(i + 1), AtSize: MaxCheckpointSize, AtTime: 1 << 62})
++	}
++	b := mustEncode(t, p)
++	t.Logf("largest hybrid pin: %d bytes, read limit %d", len(b), MaxPinFile)
++	if len(b) <= MaxPinFileEd25519 || len(b) > MaxPinFile {
++		t.Fatalf("largest hybrid pin of %d bytes", len(b))
++	}
++	path := filepath.Join(t.TempDir(), "identity-256.pin")
++	if err := os.WriteFile(path, b, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if d, err := ReadPlatformPin(path); err != nil || !d.IsHybrid() || len(d.Identities) != MaxPinIdentities {
++		t.Fatalf("ReadPlatformPin of the largest hybrid pin: %v", err)
++	}
++	// Between the two limits a file is read and judged by its content.
++	junk := filepath.Join(t.TempDir(), "junk.pin")
++	if err := os.WriteFile(junk, make([]byte, MaxPinFileEd25519+1), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := ReadPlatformPin(junk); err == nil || errors.Is(err, ErrTooLarge) {
++		t.Fatalf("file of %d bytes: %v", MaxPinFileEd25519+1, err)
++	}
++	// No pin without ML-DSA keys reaches 64 KiB within the schema
++	// (TestPinSize in translog: 62,264 bytes at most), so the limit of
++	// that form is checked on the size directly.
++	ed := testPin(pinKey(1))
++	if err := ed.checkPinSize(MaxPinFileEd25519 + 1); !errors.Is(err, ErrRecord) {
++		t.Fatalf("pin without ML-DSA keys above MaxPinFileEd25519: %v", err)
++	}
++	if err := ed.checkPinSize(MaxPinFileEd25519); err != nil {
++		t.Fatal(err)
++	}
++	if err := p.checkPinSize(MaxPinFile); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// pinKeyN returns a distinct Ed25519 key for every n.
++func pinKeyN(n uint32) ed25519.PublicKey {
++	seed := make([]byte, ed25519.SeedSize)
++	seed[0], seed[1], seed[2] = byte(n), byte(n>>8), 0x5a
++	return ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
++}
+diff --git a/internal/store/pin_test.go b/internal/store/pin_test.go
+index 6761518..3efdadb 100644
+--- a/internal/store/pin_test.go
++++ b/internal/store/pin_test.go
+@@ -365,7 +365,7 @@ func TestPinRevoked(t *testing.T) {
+ 		big.Revoked = append(big.Revoked, PlatformRevoked{Role: KeyRoleIngest, Gen: uint32(i + 1), AtSize: 1, AtTime: 0})
+ 	}
+ 	bb := mustEncode(t, big)
+-	if len(bb) > MaxPinFile {
++	if len(bb) > MaxPinFileEd25519 {
+ 		t.Fatalf("pin with %d revoked generations: %d bytes", MaxPinRevoked, len(bb))
+ 	}
+ 	if d, err := DecodePlatformPin(bb); err != nil || len(d.Revoked) != MaxPinRevoked {
+diff --git a/internal/store/records.go b/internal/store/records.go
+index 1d9b0cb..55cd84e 100644
+--- a/internal/store/records.go
++++ b/internal/store/records.go
+@@ -756,15 +756,28 @@ func DecodeHybridPlatformKey(data []byte) (role uint8, gen uint32, priv *keys.Hy
+ 
+ // Limits of the pin and of the witness list (translog doc.go "Pin"). The
+ // package translog keeps constants of the same value (MaxPinFile,
+-// MaxOrigin, MaxWitnesses, MaxIdentities; store.MaxOrigin is in
+-// checkpoint.go) and its tests check that they
++// MaxPinFileEd25519, MaxOrigin, MaxWitnesses, MaxIdentities;
++// store.MaxOrigin is in checkpoint.go) and its tests check that they
+ // agree; store cannot import translog.
++//
++// Version 1.5 (3.8, Entwurf 2.14): a pin carries its form itself, so no
++// form is known before it is read. Every pin is therefore read with the
++// limit of the hybrid form, MaxPinFile = 640 KiB (the largest hybrid pin
++// of 256 identities, 16 witnesses and 512 revoked generations takes
++// 596,525 bytes), and a pin that is not hybrid is refused after decoding
++// when its encoding exceeds MaxPinFileEd25519 = 64 KiB, the limit it had
++// before version 1.5 (the largest pin without ML-DSA keys takes about 23
++// KiB, with MaxPinRevoked elements in field 7 (D93) about 61 KiB;
++// translog TestPinSize). DecodePlatformPin and PlatformPin.Encode apply
++// both; ReadPlatformPin and the pin reader of gomail-server read with
++// MaxPinFile.
+ const (
+-	// MaxPinFile is the read limit for identity-<gen>.pin
+-	// (ReadPlatformPin): the largest pin of fields 1 to 6 and 8 takes about
+-	// 23 KiB, and with MaxPinRevoked elements in field 7 (D93) about 61
+-	// KiB (translog TestPinSize).
+-	MaxPinFile = 64 << 10
++	// MaxPinFile is the read limit for identity-<gen>.pin in either form
++	// (ReadPlatformPin, the pin reader of gomail-server).
++	MaxPinFile = 640 << 10
++	// MaxPinFileEd25519 is the largest encoding of a pin that is not
++	// hybrid (no field 9), checked after decoding.
++	MaxPinFileEd25519 = 64 << 10
+ 	// MaxPinWitnesses is the most witnesses of a pin
+ 	// (translog.MaxWitnesses).
+ 	MaxPinWitnesses = 16
+@@ -786,17 +799,24 @@ const logSignerName = "gomail-log"
+ // (translog doc.go "Pin", field 5; the element of platform/witnesses.rec,
+ // package witness). The verifier key line is derived
+ // (note.NewEd25519VerifierKey), so the key hash is never stored and cannot
+-// disagree with the key.
++// disagree with the key. Version 1.5 (3.8) adds field 3 pub_mldsa, the
++// ML-DSA-65 key of a hybrid witness: present exactly in a hybrid pin or
++// witness list, which carries it for every witness (ganz oder gar
++// nicht, 3.5 rule 9).
+ var WitnessSchema = rec.MustSchema("gomail/v1/rec/witness",
+ 	rec.Field{Num: 1, Name: "name", Kind: rec.String, MaxLen: MaxWitnessName, Required: true},
+ 	rec.Field{Num: 2, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
++	rec.Field{Num: 3, Name: "pub_mldsa", Kind: rec.Bytes, Size: keys.MLDSAPublicKeySize},
+ )
+ 
+ // PlatformIdentitySchema is one generation of the platform identity in
+-// the identity list of a pin (field 8).
++// the identity list of a pin (field 8). Version 1.5 (3.8) adds field 3
++// pub_mldsa, the ML-DSA-65 key of a hybrid identity generation: present
++// exactly in a hybrid pin, for every generation of its list.
+ var PlatformIdentitySchema = rec.MustSchema("gomail/v1/rec/platform-identity",
+ 	rec.Field{Num: 1, Name: "gen", Kind: rec.U32, Required: true},
+ 	rec.Field{Num: 2, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
++	rec.Field{Num: 3, Name: "pub_mldsa", Kind: rec.Bytes, Size: keys.MLDSAPublicKeySize},
+ )
+ 
+ // PlatformRevokedSchema is one revoked platform key generation in field 7
+@@ -825,10 +845,18 @@ var PlatformRevokedSchema = rec.MustSchema("gomail/v1/rec/platform-revoked",
+ //	6 min_witnesses  quorum: 1 <= min <= len(witnesses), 2*min > len(witnesses)
+ //	7 revoked        optional: revoked generations (PlatformRevokedSchema, CheckPinRevoked)
+ //	8 identities     every identity generation from 1 to gen (PlatformIdentitySchema)
++//	9 pub_mldsa      optional: the ML-DSA-65 key of the current identity (version 1.5)
+ //
+ // Field 7 (D93 (1)) is optional and never encoded empty: a pin without
+ // revoked generations has no field 7 and keeps the encoding it had before
+ // D93 byte for byte; a pin with a present but empty field 7 is refused.
++//
++// Field 9 (version 1.5, 3.8) makes the pin hybrid: it is present exactly
++// when every element of fields 8 and 5 carries its field 3, and then
++// equals field 3 of the last element of field 8, as field 2 equals its
++// Ed25519 key. A pin is hybrid entirely or not at all (3.5 rule 9); a
++// pin that mixes the forms is refused (CheckPinForm). A pin without
++// field 9 has the encoding it had before version 1.5, byte for byte.
+ var PlatformPinSchema = rec.MustSchema("gomail/v1/rec/platform-pin",
+ 	rec.Field{Num: 1, Name: "gen", Kind: rec.U32, Required: true},
+ 	rec.Field{Num: 2, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
+@@ -838,18 +866,52 @@ var PlatformPinSchema = rec.MustSchema("gomail/v1/rec/platform-pin",
+ 	rec.Field{Num: 6, Name: "min_witnesses", Kind: rec.U32, Required: true},
+ 	rec.Field{Num: 7, Name: "revoked", Kind: rec.List, Elem: PlatformRevokedSchema, MaxCount: MaxPinRevoked},
+ 	rec.Field{Num: 8, Name: "identities", Kind: rec.List, Elem: PlatformIdentitySchema, MaxCount: MaxPinIdentities, Required: true},
++	rec.Field{Num: 9, Name: "pub_mldsa", Kind: rec.Bytes, Size: keys.MLDSAPublicKeySize},
+ )
+ 
+-// Witness is a pinned witness.
++// Witness is a pinned witness. PubMLDSA is the ML-DSA-65 key of a hybrid
++// witness (field 3), nil otherwise.
+ type Witness struct {
+-	Name string
+-	Pub  ed25519.PublicKey
++	Name     string
++	Pub      ed25519.PublicKey
++	PubMLDSA *mldsa.PublicKey
+ }
+ 
+-// PlatformIdentity is one generation of the platform identity.
++// PlatformIdentity is one generation of the platform identity. PubMLDSA
++// is its ML-DSA-65 key in a hybrid pin (field 3), nil otherwise.
+ type PlatformIdentity struct {
+-	Gen uint32
+-	Pub ed25519.PublicKey
++	Gen      uint32
++	Pub      ed25519.PublicKey
++	PubMLDSA *mldsa.PublicKey
++}
++
++// Key returns the identity key of the generation in its form.
++func (id PlatformIdentity) Key() keys.SignerKey {
++	return keys.SignerKey{Ed25519: id.Pub, MLDSA: id.PubMLDSA}
++}
++
++// SameMLDSAPub reports whether a and b are the same optional ML-DSA-65
++// key: both absent, or both present and equal. Copy and comparison
++// sites of pin and witness entries (Entwurf 2.10, O13) compare both
++// parts of a key with it.
++func SameMLDSAPub(a, b *mldsa.PublicKey) bool {
++	if a == nil || b == nil {
++		return a == nil && b == nil
++	}
++	return a.Equal(b)
++}
++
++// decodeMLDSAPub decodes an optional ML-DSA-65 field of exactly
++// keys.MLDSAPublicKeySize bytes (the schema fixes the length).
++func decodeMLDSAPub(r *rec.Record, n uint8) (*mldsa.PublicKey, error) {
++	if !r.Has(n) {
++		return nil, nil
++	}
++	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), r.Bytes(n))
++	if err != nil {
++		return nil, fmt.Errorf("%w: field %d is not an ML-DSA-65 key", ErrRecord, n)
++	}
++	return pk, nil
+ }
+ 
+ // PlatformRevoked is a revoked platform key generation (pin field 7,
+@@ -870,8 +932,11 @@ type PlatformRevoked struct {
+ // PlatformPin is a trusted platform identity together with the anchor of
+ // the transparency log.
+ type PlatformPin struct {
+-	Gen          uint32
+-	Pub          ed25519.PublicKey
++	Gen uint32
++	Pub ed25519.PublicKey
++	// PubMLDSA is field 9, the ML-DSA-65 key of the current identity:
++	// set exactly for a hybrid pin (IsHybrid).
++	PubMLDSA     *mldsa.PublicKey
+ 	Dev          bool
+ 	Origin       string
+ 	Witnesses    []Witness
+@@ -885,6 +950,15 @@ type PlatformPin struct {
+ 	Identities []PlatformIdentity
+ }
+ 
++// IsHybrid reports whether p is a hybrid pin: its current identity
++// carries an ML-DSA-65 key (field 9, 2.3). A pin that passed
++// DecodePlatformPin or Encode then carries one for every identity and
++// every witness (CheckPinForm).
++func (p *PlatformPin) IsHybrid() bool { return p != nil && p.PubMLDSA != nil }
++
++// Key returns the current identity key (fields 2 and 9) in its form.
++func (p *PlatformPin) Key() keys.SignerKey { return keys.SignerKey{Ed25519: p.Pub, MLDSA: p.PubMLDSA} }
++
+ // FindRevoked returns the element of field 7 for (role, gen) and whether
+ // there is one.
+ func (p *PlatformPin) FindRevoked(role uint8, gen uint32) (PlatformRevoked, bool) {
+@@ -984,7 +1058,10 @@ func CheckWitnessQuorum(min, n int) error {
+ 
+ // CheckWitnesses checks a witness list with its quorum: at most
+ // MaxPinWitnesses witnesses, valid and unique names, keys of
+-// ed25519.PublicKeySize bytes and unique, and CheckWitnessQuorum.
++// ed25519.PublicKeySize bytes and unique, and CheckWitnessQuorum. A
++// hybrid list (ML-DSA keys, CheckWitnessForms) must also have unique
++// ML-DSA keys: no part of a witness key repeats between two witnesses
++// (2.7, Entwurf 2.10).
+ func CheckWitnesses(list []Witness, min int) error {
+ 	if len(list) > MaxPinWitnesses {
+ 		return fmt.Errorf("%w: %d witnesses", ErrRecord, len(list))
+@@ -999,20 +1076,54 @@ func CheckWitnesses(list []Witness, min int) error {
+ 		if len(w.Pub) != ed25519.PublicKeySize {
+ 			return fmt.Errorf("%w: witness key length", ErrRecord)
+ 		}
++		if w.PubMLDSA != nil && !validMLDSAPub(w.PubMLDSA) {
++			return fmt.Errorf("%w: witness ML-DSA key", ErrRecord)
++		}
+ 		for _, o := range list[:i] {
+ 			if o.Name == w.Name || o.Pub.Equal(w.Pub) {
+ 				return fmt.Errorf("%w: duplicate witness", ErrRecord)
+ 			}
++			if o.PubMLDSA != nil && w.PubMLDSA != nil && o.PubMLDSA.Equal(w.PubMLDSA) {
++				return fmt.Errorf("%w: duplicate witness ML-DSA key", ErrRecord)
++			}
++		}
++	}
++	return nil
++}
++
++// CheckPinForm checks the form of a pin (3.8, 3.5 rule 9): field 9
++// (pubMLDSA) is present exactly when every identity of field 8 and every
++// witness of field 5 carries its ML-DSA key (field 3), and then equals
++// the ML-DSA key of the last identity. A pin that mixes the forms is
++// refused (keys.ErrForm).
++func CheckPinForm(pubMLDSA *mldsa.PublicKey, ids []PlatformIdentity, ws []Witness) error {
++	hybrid := pubMLDSA != nil
++	if hybrid && !validMLDSAPub(pubMLDSA) {
++		return fmt.Errorf("%w: field 9 is not an ML-DSA-65 key", ErrRecord)
++	}
++	for _, id := range ids {
++		if (id.PubMLDSA != nil) != hybrid {
++			return fmt.Errorf("%w: %w: identity generation %d is not in the form of the pin", ErrRecord, keys.ErrForm, id.Gen)
++		}
++	}
++	for _, w := range ws {
++		if (w.PubMLDSA != nil) != hybrid {
++			return fmt.Errorf("%w: %w: witness is not in the form of the pin", ErrRecord, keys.ErrForm)
+ 		}
+ 	}
++	if hybrid && (len(ids) == 0 || !ids[len(ids)-1].PubMLDSA.Equal(pubMLDSA)) {
++		return fmt.Errorf("%w: field 9 differs from the ML-DSA key of the current identity", ErrRecord)
++	}
+ 	return nil
+ }
+ 
+ // CheckPinIdentities checks the identity list of a pin (field 8,
+ // translog.CheckIdentities): 1 to MaxPinIdentities elements with the
+ // generations 1, 2, ... in this order, every key of
+-// ed25519.PublicKeySize bytes and distinct from the others, and the last
+-// element equal to (gen, pub).
++// ed25519.PublicKeySize bytes and distinct from the others (an ML-DSA
++// key, where present, as well), and the last element equal to (gen,
++// pub). The form of the list (field 3 of its elements) is checked by
++// CheckPinForm.
+ func CheckPinIdentities(list []PlatformIdentity, gen uint32, pub ed25519.PublicKey) error {
+ 	if len(list) == 0 || len(list) > MaxPinIdentities {
+ 		return fmt.Errorf("%w: identity list has %d generations", ErrRecord, len(list))
+@@ -1024,10 +1135,16 @@ func CheckPinIdentities(list []PlatformIdentity, gen uint32, pub ed25519.PublicK
+ 		if len(id.Pub) != ed25519.PublicKeySize {
+ 			return fmt.Errorf("%w: identity key length", ErrRecord)
+ 		}
++		if id.PubMLDSA != nil && !validMLDSAPub(id.PubMLDSA) {
++			return fmt.Errorf("%w: identity ML-DSA key", ErrRecord)
++		}
+ 		for _, o := range list[:i] {
+ 			if o.Pub.Equal(id.Pub) {
+ 				return fmt.Errorf("%w: identity key repeated", ErrRecord)
+ 			}
++			if o.PubMLDSA != nil && id.PubMLDSA != nil && o.PubMLDSA.Equal(id.PubMLDSA) {
++				return fmt.Errorf("%w: identity ML-DSA key repeated", ErrRecord)
++			}
+ 		}
+ 	}
+ 	last := list[len(list)-1]
+@@ -1050,7 +1167,20 @@ func (p *PlatformPin) check() error {
+ 	if err := CheckPinRevoked(p.Revoked, p.Gen); err != nil {
+ 		return err
+ 	}
+-	return CheckPinIdentities(p.Identities, p.Gen, p.Pub)
++	if err := CheckPinIdentities(p.Identities, p.Gen, p.Pub); err != nil {
++		return err
++	}
++	return CheckPinForm(p.PubMLDSA, p.Identities, p.Witnesses)
++}
++
++// checkPinSize refuses a pin that is not hybrid and whose encoding
++// exceeds MaxPinFileEd25519 (3.8): its form is known only after
++// decoding, the read limit MaxPinFile is that of the hybrid form.
++func (p *PlatformPin) checkPinSize(n int) error {
++	if !p.IsHybrid() && n > MaxPinFileEd25519 {
++		return fmt.Errorf("%w: pin without ML-DSA keys of %d bytes, at most %d", ErrRecord, n, MaxPinFileEd25519)
++	}
++	return nil
+ }
+ 
+ // Encode returns the canonical encoding after checking every rule that
+@@ -1065,14 +1195,27 @@ func (p *PlatformPin) Encode() ([]byte, error) {
+ 	}
+ 	ws := make([]*rec.Record, 0, len(p.Witnesses))
+ 	for _, w := range p.Witnesses {
+-		ws = append(ws, rec.New(WitnessSchema).SetString(1, w.Name).SetBytes(2, w.Pub))
++		wr := rec.New(WitnessSchema).SetString(1, w.Name).SetBytes(2, w.Pub)
++		if w.PubMLDSA != nil {
++			wr.SetBytes(3, w.PubMLDSA.Bytes())
++		}
++		ws = append(ws, wr)
+ 	}
+ 	ids := make([]*rec.Record, 0, len(p.Identities))
+ 	for _, id := range p.Identities {
+-		ids = append(ids, rec.New(PlatformIdentitySchema).SetU32(1, id.Gen).SetBytes(2, id.Pub))
++		ir := rec.New(PlatformIdentitySchema).SetU32(1, id.Gen).SetBytes(2, id.Pub)
++		if id.PubMLDSA != nil {
++			ir.SetBytes(3, id.PubMLDSA.Bytes())
++		}
++		ids = append(ids, ir)
+ 	}
+ 	r := rec.New(PlatformPinSchema).SetU32(1, p.Gen).SetBytes(2, p.Pub).SetU8(3, dev).
+ 		SetString(4, p.Origin).SetList(5, ws).SetU32(6, uint32(p.MinWitnesses)).SetList(8, ids)
++	if p.PubMLDSA != nil {
++		// Absent in a pin that is not hybrid, which keeps its encoding
++		// from before version 1.5 byte for byte.
++		r.SetBytes(9, p.PubMLDSA.Bytes())
++	}
+ 	if len(p.Revoked) > 0 {
+ 		// An empty field 7 is never encoded (canonical form): a pin
+ 		// without revoked generations keeps its encoding byte for byte.
+@@ -1082,14 +1225,23 @@ func (p *PlatformPin) Encode() ([]byte, error) {
+ 		}
+ 		r.SetList(7, rv)
+ 	}
+-	return r.Encode()
++	b, err := r.Encode()
++	if err != nil {
++		return nil, err
++	}
++	if err := p.checkPinSize(len(b)); err != nil {
++		return nil, err
++	}
++	return b, nil
+ }
+ 
+ // DecodePlatformPin decodes a pin strictly: the dev flag 0 or 1, a valid
+ // origin, a witness list with unique names and keys and an admissible
+ // quorum (CheckWitnesses, translog doc.go "Witness quorum"), field 7
+-// absent or a non-empty list that passes CheckPinRevoked, and an
+-// identity list that passes CheckPinIdentities.
++// absent or a non-empty list that passes CheckPinRevoked, an identity
++// list that passes CheckPinIdentities, the form of CheckPinForm (field
++// 9 exactly when every identity and witness carries an ML-DSA key) and,
++// for a pin that is not hybrid, at most MaxPinFileEd25519 bytes.
+ func DecodePlatformPin(data []byte) (*PlatformPin, error) {
+ 	r, err := rec.Decode(PlatformPinSchema, data)
+ 	if err != nil {
+@@ -1099,8 +1251,15 @@ func DecodePlatformPin(data []byte) (*PlatformPin, error) {
+ 		return nil, fmt.Errorf("%w: invalid platform pin", ErrRecord)
+ 	}
+ 	p := &PlatformPin{Gen: r.U32(1), Pub: ed25519.PublicKey(r.Bytes(2)), Dev: r.U8(3) == 1, Origin: r.String(4), MinWitnesses: int(r.U32(6))}
++	if p.PubMLDSA, err = decodeMLDSAPub(r, 9); err != nil {
++		return nil, err
++	}
+ 	for _, e := range r.List(5) {
+-		p.Witnesses = append(p.Witnesses, Witness{Name: e.String(1), Pub: ed25519.PublicKey(e.Bytes(2))})
++		w := Witness{Name: e.String(1), Pub: ed25519.PublicKey(e.Bytes(2))}
++		if w.PubMLDSA, err = decodeMLDSAPub(e, 3); err != nil {
++			return nil, err
++		}
++		p.Witnesses = append(p.Witnesses, w)
+ 	}
+ 	if r.Has(7) {
+ 		// An empty list is never encoded (canonical form).
+@@ -1114,11 +1273,18 @@ func DecodePlatformPin(data []byte) (*PlatformPin, error) {
+ 		}
+ 	}
+ 	for _, e := range r.List(8) {
+-		p.Identities = append(p.Identities, PlatformIdentity{Gen: e.U32(1), Pub: ed25519.PublicKey(e.Bytes(2))})
++		id := PlatformIdentity{Gen: e.U32(1), Pub: ed25519.PublicKey(e.Bytes(2))}
++		if id.PubMLDSA, err = decodeMLDSAPub(e, 3); err != nil {
++			return nil, err
++		}
++		p.Identities = append(p.Identities, id)
+ 	}
+ 	if err := p.check(); err != nil {
+ 		return nil, err
+ 	}
++	if err := p.checkPinSize(len(data)); err != nil {
++		return nil, err
++	}
+ 	return p, nil
+ }
+ 
+diff --git a/internal/testenv/testenv.go b/internal/testenv/testenv.go
+index 4ded81a..4b001a2 100644
+--- a/internal/testenv/testenv.go
++++ b/internal/testenv/testenv.go
+@@ -283,10 +283,9 @@ func (e *Env) beforeRefresh() {
+ // platform/witnesses.rec.
+ func openOperator(t testing.TB, st *store.Store, pin *store.PlatformPin) translog.Operator {
+ 	t.Helper()
+-	ids := make([]translog.Identity, 0, len(pin.Identities))
+-	for _, id := range pin.Identities {
+-		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: id.Pub})
+-	}
++	// The identity list through AnchorFromPin (with the ML-DSA keys of a
++	// hybrid pin); field 7 stays out, as before.
++	ids, _ := translog.AnchorFromPin(pin)
+ 	wr, err := st.ReadPlatformFile("witnesses.rec")
+ 	if err != nil {
+ 		t.Fatal(err)
+diff --git a/internal/translog/anchor_test.go b/internal/translog/anchor_test.go
+index b10e863..2192622 100644
+--- a/internal/translog/anchor_test.go
++++ b/internal/translog/anchor_test.go
+@@ -150,7 +150,8 @@ func TestAnchorErrors(t *testing.T) {
+ // of 64 bytes and an origin of MaxOrigin bytes. Field 7 (D93) is
+ // measured with MaxRevoked elements of the four components
+ // (revoked_at_time included) to show that the largest pin stays below
+-// MaxPinFile (task 07 finding Q10 (1); TestPinSizeWithRevoked measures it
++// MaxPinFileEd25519, the limit of a pin without ML-DSA keys (task 07
++// finding Q10 (1); TestPinSizeWithRevoked measures it
+ // through store.PlatformPin). The schemas of fields 5, 7 and 8 must
+ // agree with those of store.
+ func TestPinSize(t *testing.T) {
+@@ -211,12 +212,12 @@ func TestPinSize(t *testing.T) {
+ 	}
+ 	per := (len(without) - len(one)) / (MaxIdentities - 1)
+ 	t.Logf("largest pin: %d bytes without field 7 (%d bytes per identity generation), %d bytes with %d revoked generations; read limit %d",
+-		len(without), per, len(with), len(rv), MaxPinFile)
++		len(without), per, len(with), len(rv), MaxPinFileEd25519)
+ 	if len(without) <= 20<<10 || len(without) > 24<<10 {
+ 		t.Fatalf("doc.go states about 23 KiB, got %d bytes", len(without))
+ 	}
+-	if len(with) > MaxPinFile {
+-		t.Fatalf("pin of %d bytes exceeds MaxPinFile", len(with))
++	if len(with) > MaxPinFileEd25519 {
++		t.Fatalf("pin of %d bytes exceeds MaxPinFileEd25519", len(with))
+ 	}
+ 	// store encodes the same pin byte for byte (fields 1 to 6 and 8).
+ 	sp := &store.PlatformPin{Gen: last.Gen, Pub: last.Pub, Origin: strings.Repeat("o", MaxOrigin), MinWitnesses: MaxWitnesses}
+@@ -244,7 +245,7 @@ func TestPinSize(t *testing.T) {
+ // TestStoreLimits: store cannot import translog and keeps constants of
+ // the same value.
+ func TestStoreLimits(t *testing.T) {
+-	if store.MaxPinFile != MaxPinFile || store.MaxOrigin != MaxOrigin || store.MaxPinWitnesses != MaxWitnesses ||
++	if store.MaxPinFile != MaxPinFile || store.MaxPinFileEd25519 != MaxPinFileEd25519 || store.MaxOrigin != MaxOrigin || store.MaxPinWitnesses != MaxWitnesses ||
+ 		store.MaxPinIdentities != MaxIdentities || store.MaxCheckpointSize != MaxTreeSize {
+ 		t.Fatal("limits of store and translog differ")
+ 	}
+diff --git a/internal/translog/audit_test.go b/internal/translog/audit_test.go
+index f5752ca..374ce78 100644
+--- a/internal/translog/audit_test.go
++++ b/internal/translog/audit_test.go
+@@ -112,11 +112,12 @@ func TestAuditIndex(t *testing.T) {
+ 		return nil
+ 	}
+ 	cases := map[string][]byte{
+-		"not json": []byte("{"),
+-		"version":  mutate(func(m map[string]any) { m["version"] = 2 }),
+-		"size":     mutate(func(m map[string]any) { m["size"] = -1 }),
+-		"size 0":   mutate(func(m map[string]any) { m["size"] = 0 }),
+-		"key":      mutate(func(m map[string]any) { m["valid"].(map[string]any)["user/xx/1"] = map[string]any{"i": 0} }),
++		"not json":  []byte("{"),
++		"version":   mutate(func(m map[string]any) { m["version"] = 1 }), // the index before task 60
++		"version 3": mutate(func(m map[string]any) { m["version"] = 3 }),
++		"size":      mutate(func(m map[string]any) { m["size"] = -1 }),
++		"size 0":    mutate(func(m map[string]any) { m["size"] = 0 }),
++		"key":       mutate(func(m map[string]any) { m["valid"].(map[string]any)["user/xx/1"] = map[string]any{"i": 0} }),
+ 		"key kind": mutate(func(m map[string]any) {
+ 			m["valid"].(map[string]any)["x/"+strings.Repeat("0", 64)+"/1"] = map[string]any{"i": 0, "seq": 1}
+ 		}),
+diff --git a/internal/translog/doc.go b/internal/translog/doc.go
+index 1781c1a..8565273 100644
+--- a/internal/translog/doc.go
++++ b/internal/translog/doc.go
+@@ -116,6 +116,26 @@
+ // specification names the note format and x/mod/sumdb/note verifies only
+ // algorithm 1.
+ //
++// Hybrid log key (version 1.5, PLAN 2.7, Entwurf 2.13). Under a hybrid
++// pin the log signs heads with the hybrid ingest key in hybrid form
++// (NewHybridLogSigner, NewHybridLogVerifier, NewLogVerifierFor picks the
++// form from the key, never from a length). Its note key is
++//
++//	0xff || "gomail/v1/note/ed25519-mldsa65" || Ed25519 (32 B) || ML-DSA-65 (1,952 B)
++//
++// (NoteAlgHybrid, NoteHybridID; 2,015 bytes), its key hash the first
++// four bytes, big endian, of SHA-256(name || "\n" || note key) as for
++// every note key, and its signature line holds that hash followed by the
++// hybrid signature (keys.SignHybrid, domain keys.DomainNote, 3,373
++// bytes) over the note text. The Ed25519 part alone verifies nothing.
++// x/mod/sumdb/note opens such a line through the Verifier interface
++// (note.Open calls Verify with the bytes after the key hash); it never
++// parses the key. MaxHeadNote stays 16 KiB for both forms; the larger
++// limit for heads with hybrid cosignatures comes with the hybrid
++// witnesses (P6). Hybrid witnesses are refused until then
++// (ErrHybridWitness, NewWitnessEntryVerifier); a hybrid log key with
++// Ed25519 witnesses outside a pin is what the tests exercise.
++//
+ // heads/<size>.sig holds the signed note: the log signature and every
+ // witness cosignature collected for that text. The server writes it only
+ // once the head has the minimum number of cosignatures of its working
+@@ -205,6 +225,33 @@
+ //     (a server that signs over it did not check, or someone wrote
+ //     log/ past Append; the tree is append-only, so it stays there).
+ //
++// Form (3.5 rules 8 and 9, version 1.5, D96 to D98). The form of a log
++// is the form of its anchor: hybrid when the pin carries ML-DSA keys
++// (field 9 and field 3 of every identity and witness), otherwise Ed25519
++// (Identity.PubMLDSA, AnchorFromPin). Under a hybrid anchor the log
++// admits only hybrid users (store.User.IsHybrid), epochs of suite 2,
++// hybrid certificates and successions; under an Ed25519 anchor only the
++// form from before 1.5 (users without field 5, suite 1, certificates and
++// successions without ML-DSA key). An entry of the other form is invalid
++// (ErrForm, an ErrOrder: it can never become valid under this anchor);
++// the check comes before the signature. A signature is verified in the
++// form of the key the log provides (keys.VerifyAs through VerifyBy), never
++// in the form its length suggests: the Ed25519 part of a hybrid key
++// verifies nothing alone. The same form rule selects the keys that open
++// heads (candidates, LogKeys, the revoked certificates of the
++// operator): a certificate or succession in platform/ of the other form
++// yields no verifier.
++//
++// Error classes (InvalidEntry.Class, errClass). An entry that decodes
++// but violates the form, or whose signature fails (also a 3,373-byte
++// signature beside an Ed25519 key, or an S2 epoch under an Ed25519 pin),
++// is of class "order": its validity depends on the anchor and the
++// entries before it, not on the record alone. Class "entry" remains for
++// what does not decode. Errors of package store and keys are wrapped
++// with %w (store.ErrChain with envelope.ErrSuite, keys.ErrForm), so
++// errors.Is finds them; they are no translog errors and do not change
++// the class.
++//
+ // Rules by kind (all signatures with keys the log itself provides; the
+ // prerequisite entries must be valid and logged before the entry):
+ //
+@@ -214,9 +261,16 @@
+ //     user has exactly one generation; the entry with n generations
+ //     follows the entry with n-1 of the same user (ErrPrerequisite if
+ //     missing), with the same user ID and root key and byte-identical
+-//     certificates 1..n-1 (binds ID and root, S16; ErrOrder).
++//     certificates 1..n-1 (binds ID and root, S16; ErrOrder). A hybrid
++//     user entry also names the same ML-DSA root key (field 5) as the
++//     first entry (ErrOrder), and every generation has the form of the
++//     user (ErrForm).
+ //   - epoch (m, n), checked against the valid epoch entries (m, 1) to
+ //     (m, n-1) replayed through store.Chain, so that:
++//     The suite (field 5) is that of the form of the anchor: 2 under a
++//     hybrid pin, 1 otherwise (ErrForm, checked first; the members need
++//     not be logged, their form follows from rule 9 for every logged
++//     member).
+ //     n > 1: the entry (m, n-1) is valid and logged before
+ //     (ErrPrerequisite); prev_hash equals SHA-256 of the content of
+ //     (m, n-1); the signer is a user member of (m, n-1) and of (m, n)
+@@ -231,9 +285,10 @@
+ //     generation is valid only from its entry on), the user entry
+ //     (signer_id, signer_gen+1), which revokes it, is not logged before
+ //     (ErrOrder; 2.2 rule 4: a thief of a revoked device cannot take
+-//     epoch numbers away from the remaining members), and the signature
++//     epoch numbers away from the remaining members), the signer's user
++//     entry has the form of the suite (ErrForm), and the signature
+ //     verifies with the identity key of generation signer_gen from the
+-//     logged user entry (ErrOrder).
++//     logged user entry, in its form (ErrOrder).
+ //     Every chain violation is ErrOrder. Without these rules any
+ //     registered user with write access could log (m, n) for a foreign
+ //     mailbox and, first entry wins, lock its members out (finding A2).
+@@ -242,8 +297,10 @@
+ //     assignment could be inserted between two existing ones); the
+ //     admin certificate admin-<admin_gen>.cert is valid and logged
+ //     before (ErrPrerequisite), its valid_from is <= the assignment's
+-//     valid_from, and the admin signature verifies with its key
+-//     (ErrOrder).
++//     valid_from, it has the form of the anchor (ErrForm), and the admin
++//     signature verifies with its full key, in its form (ErrOrder: an
++//     Ed25519 signature by the Ed25519 part of a hybrid admin key
++//     fails).
+ //   - platform: a certificate <role>-<g>.cert with g > 1 follows
+ //     <role>-<g-1>.cert (ErrPrerequisite). The key of identity
+ //     generation i is the one in the anchor's identity list (pin field
+@@ -259,7 +316,8 @@
+ //     generation g-1 exists only by pin, without a succession, and the
+ //     rule "g > 2 follows g-1" could never be met). A succession
+ //     identity-<g>.succ whose g is in the list must name exactly the
+-//     list's key of generation g (ErrMismatch otherwise: the log
++//     list's key of generation g, both parts under a hybrid anchor
++//     (ErrMismatch otherwise: the log
+ //     contradicts the pin; the entry is invalid for this anchor and the
+ //     client warns; finding 03c-3). The anchor of an operator log is
+ //     the identity list of its pin (Options.Identities, finding 03d-2),
+@@ -727,7 +785,14 @@
+ // the index and rebuilds it from entry 0 against the new identity list
+ // and revocation list (finding 03d-2, D93; the anchor hash of the index
+ // covers both, and for a pin without field 7 it is the hash of the
+-// identity list alone, as before). Decoding is not free (finding A-11): a
++// identity list alone, as before). For a hybrid anchor the anchor hash
++// appends "\x00gomail/v1/translog-anchor-mldsa\x00" and the ML-DSA-65
++// key of every identity in list order (D98); for an Ed25519 anchor it is
++// byte for byte the hash from before 1.5, so a pin that differs only in
++// its ML-DSA keys forces a rebuild and an Ed25519 pin does not. The
++// index format carries stateVersion 2 since version 1.5 (the form of
++// users, the ML-DSA keys of users, certificates and successions); an
++// index of an older version is discarded and rebuilt. Decoding is not free (finding A-11): a
+ // user entry with 1,024 generations costs about 100 ms, because
+ // store.DecodeUser verifies every certificate. MaxContent stays at
+ // store.MaxUserFile, which bounds that cost per entry.
+@@ -1020,18 +1085,34 @@
+ //	2 pub            32 B    as today: its key
+ //	3 dev            u8      as today; accepted only with client.Config.AllowDevIdentity (tests; task 14)
+ //	4 origin         string  log origin, CheckOrigin rules
+-//	5 witnesses      list of gomail/v1/rec/witness (1 name string, 2 pub 32 B)
++//	5 witnesses      list of gomail/v1/rec/witness (1 name string, 2 pub 32 B,
++//	                 3 pub_mldsa 1,952 B optional, version 1.5)
+ //	6 min_witnesses  u32     CheckQuorum: 1 <= min <= len(witnesses) and 2*min > len(witnesses)
+ //	7 revoked        optional (D93 (1)): list of gomail/v1/rec/platform-revoked
+ //	                 (1 role u8, 2 gen u32, 3 revoked_at_size i64,
+ //	                 4 revoked_at_time i64), at most MaxRevoked
+ //	8 identities     list of gomail/v1/rec/platform-identity (1 gen u32,
+-//	                 2 pub 32 B): every identity generation from 1 to gen
+-//	                 in ascending order, at most MaxIdentities
+-//
++//	                 2 pub 32 B, 3 pub_mldsa 1,952 B optional, version
++//	                 1.5): every identity generation from 1 to gen in
++//	                 ascending order, at most MaxIdentities
++//	9 pub_mldsa      1,952 B optional (version 1.5): the ML-DSA-65 key of
++//	                 the current identity generation
++//
++// Hybrid pin (version 1.5, PLAN 3.8, D96 to D98): all or nothing. Field 9
++// is present exactly when every identity of field 8 and every witness of
++// field 5 carries field 3, and then equals field 3 of the last identity
++// (store.CheckPinForm, ErrRecord with keys.ErrForm; CheckIdentities
++// checks the same for an anchor). ML-DSA keys are distinct within the
++// identity list and within the witnesses, and no part of a witness key
++// repeats in another witness. A pin without these fields is encoded
++// byte for byte as before 1.5. Hybrid witnesses are refused until P6
++// (ErrHybridWitness), so a hybrid pin does not open a log yet; the
++// server refuses every hybrid pin until P4.
++
+ // A pin that violates field 6 is rejected when it is decoded (finding
+ // S1), as is one whose field 8 fails CheckIdentities: generations 1 to
+-// gen without gap, distinct keys, last element equal to fields 1 and 2.
++// gen without gap, distinct keys, last element equal to fields 1 and 2
++// (and 9).
+ //
+ // Built by task 07 (store.PlatformPin, store.DecodePlatformPin): fields
+ // 4 to 6 and 8 are required. Field 7 is built by task 21a (D93):
+@@ -1067,7 +1148,14 @@
+ // MaxPinFile = 64 KiB (store.ReadPlatformPin), which also covers field
+ // 7: at most MaxRevoked = 512 elements (task 07 finding Q10 (1), D93);
+ // with all of them, of the four components, the largest pin stays below
+-// MaxPinFile (TestPinSize, with store.PlatformPin.Encode).
++// MaxPinFile (TestPinSize, with store.PlatformPin.Encode). Version 1.5
++// (PLAN 3.8): an ML-DSA key adds about 1,957 bytes per identity and
++// witness, so the read limit MaxPinFile is 640 KiB for either form (the
++// form is known only after decoding), and a pin without ML-DSA keys is
++// refused after decoding when it exceeds MaxPinFileEd25519 = 64 KiB, the
++// limit it had before (store.DecodePlatformPin, store.PlatformPin.Encode;
++// both read sites, store.ReadPlatformPin and readPinFile of
++// gomail-server, use MaxPinFile).
+ //
+ // Field 8 (finding 03c-3). Reading: a new device gets the pin of the
+ // current generation, say identity-2.pin, and has to check admin-1.cert
+diff --git a/internal/translog/fuzz_test.go b/internal/translog/fuzz_test.go
+index adf5215..aae55a0 100644
+--- a/internal/translog/fuzz_test.go
++++ b/internal/translog/fuzz_test.go
+@@ -133,7 +133,7 @@ func FuzzAuditIndex(f *testing.F) {
+ 		f.Fatal(err)
+ 	}
+ 	f.Add(data)
+-	f.Add([]byte(`{"version":1,"size":0,"root":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`))
++	f.Add([]byte(`{"version":2,"size":0,"root":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`))
+ 	r := makeRecords(f)
+ 	ids := e.p.ids(f, 1)
+ 	fs := &files{root: e.st.Root}
+diff --git a/internal/translog/head.go b/internal/translog/head.go
+index d35bb68..f622982 100644
+--- a/internal/translog/head.go
++++ b/internal/translog/head.go
+@@ -3,7 +3,9 @@ package translog
+ import (
+ 	"bytes"
+ 	"crypto/ed25519"
++	"crypto/sha256"
+ 	"encoding/base64"
++	"encoding/binary"
+ 	"errors"
+ 	"fmt"
+ 	"strconv"
+@@ -12,6 +14,8 @@ import (
+ 
+ 	"golang.org/x/mod/sumdb/note"
+ 	"golang.org/x/mod/sumdb/tlog"
++
++	"github.com/tim-riep/go-mail/internal/keys"
+ )
+ 
+ // ErrHead reports a tree head that is malformed, has a wrong origin,
+@@ -298,3 +302,135 @@ func (s *logSigner) Sign(msg []byte) ([]byte, error) {
+ 	}
+ 	return ed25519.Sign(s.priv, msg), nil
+ }
++
++// Hybrid note keys (version 1.5; 2.7 "Hybride Zeugen und Köpfe", 3.7,
++// D96, D98). The key of a hybrid note signer carries the algorithm byte
++// 0xff, which C2SP "signed-note" reserves for signature types without an
++// identifier byte of their own, directly followed by the fixed ASCII
++// identifier NoteHybridID (30 bytes), the Ed25519 key (32 bytes) and the
++// ML-DSA-65 key (1,952 bytes): 2,015 bytes in all. The key hash is, as
++// for note, the first four bytes (big endian) of SHA-256 over the name,
++// a newline (0x0a) and that key including the algorithm byte and the
++// identifier, so a hybrid key never has the hash of its Ed25519 part
++// alone. A signature line carries the key hash (4 bytes) and the hybrid
++// signature (3,373 bytes) over the text of the note under the reserved
++// short name keys.DomainNote, without the identifier:
++//
++//	sig = Ed25519(M') || ML-DSA-65(M', context "gomail/v1/hsig"),
++//	M'  = "gomail/v1/hsig/note" || 0x00 || text
++//
++// Which verifier a head is checked with follows from the form of the
++// certified key (3.5 rule 8: a hybrid certificate gives only a hybrid
++// verifier), never from the length of a signature or from the Go type of
++// a note.Verifier. Hybrid witnesses and their cosignatures follow in P6.
++const (
++	// NoteAlgHybrid is the algorithm byte of a hybrid note key.
++	NoteAlgHybrid = 0xff
++	// NoteHybridID is the identifier that follows NoteAlgHybrid; it is
++	// compared byte for byte.
++	NoteHybridID = "gomail/v1/note/ed25519-mldsa65"
++	// NoteHybridKeySize is the size of a hybrid note key with algorithm
++	// byte and identifier.
++	NoteHybridKeySize = 1 + len(NoteHybridID) + ed25519.PublicKeySize + keys.MLDSAPublicKeySize
++)
++
++// noteHybridKey returns the encoding of the hybrid note key of pub
++// (NoteAlgHybrid, NoteHybridID, Ed25519, ML-DSA-65), or nil when pub is
++// not a valid hybrid key.
++func noteHybridKey(pub *keys.HybridPublicKey) []byte {
++	if pub == nil || len(pub.Ed25519) != ed25519.PublicKeySize || pub.MLDSA == nil {
++		return nil
++	}
++	ml := pub.MLDSA.Bytes()
++	if len(ml) != keys.MLDSAPublicKeySize {
++		return nil
++	}
++	b := make([]byte, 0, NoteHybridKeySize)
++	b = append(b, NoteAlgHybrid)
++	b = append(b, NoteHybridID...)
++	b = append(b, pub.Ed25519...)
++	return append(b, ml...)
++}
++
++// noteKeyHash is the key hash of note: the first four bytes of SHA-256
++// over name, a newline and the key with its algorithm byte.
++func noteKeyHash(name string, key []byte) uint32 {
++	h := sha256.New()
++	h.Write([]byte(name))
++	h.Write([]byte("\n"))
++	h.Write(key)
++	return binary.BigEndian.Uint32(h.Sum(nil))
++}
++
++// hybridVerifier is the note verifier of a hybrid key.
++type hybridVerifier struct {
++	name string
++	hash uint32
++	pub  *keys.HybridPublicKey
++}
++
++func (v *hybridVerifier) Name() string    { return v.name }
++func (v *hybridVerifier) KeyHash() uint32 { return v.hash }
++func (v *hybridVerifier) Verify(msg, sig []byte) bool {
++	return keys.VerifyHybrid(v.pub, keys.DomainNote, msg, sig)
++}
++
++// newHybridNoteVerifier returns the note verifier of the hybrid key pub
++// under name.
++func newHybridNoteVerifier(name string, pub *keys.HybridPublicKey) (note.Verifier, error) {
++	k := noteHybridKey(pub)
++	if k == nil {
++		return nil, fmt.Errorf("%w: not a hybrid key", ErrHead)
++	}
++	cp := &keys.HybridPublicKey{Ed25519: append(ed25519.PublicKey(nil), pub.Ed25519...), MLDSA: pub.MLDSA}
++	return &hybridVerifier{name: name, hash: noteKeyHash(name, k), pub: cp}, nil
++}
++
++// NewHybridLogVerifier returns the note verifier of a hybrid log key
++// (an ingest key with a hybrid certificate): name LogSignerName, key
++// hash over the hybrid note key (NoteAlgHybrid with NoteHybridID).
++func NewHybridLogVerifier(pub *keys.HybridPublicKey) (note.Verifier, error) {
++	return newHybridNoteVerifier(LogSignerName, pub)
++}
++
++// NewLogVerifierFor returns the note verifier of a log key in its form,
++// taken from a verified certificate (keys.PlatformCert.Key): a hybrid
++// key gives only a hybrid verifier (NewHybridLogVerifier), never one of
++// its Ed25519 part; an Ed25519 key gives NewLogVerifier.
++func NewLogVerifierFor(k keys.SignerKey) (note.Verifier, error) {
++	if k.IsHybrid() {
++		return NewHybridLogVerifier(&keys.HybridPublicKey{Ed25519: k.Ed25519, MLDSA: k.MLDSA})
++	}
++	return NewLogVerifier(k.Ed25519)
++}
++
++// NewHybridLogSigner returns the note signer of the log for a hybrid
++// key: it signs the head text in hybrid form under keys.DomainNote
++// (keys.SignHybrid, deterministic). The signer keeps a reference to
++// priv, so the caller can zero priv after use.
++func NewHybridLogSigner(priv *keys.HybridPrivateKey) (note.Signer, error) {
++	pub := priv.Public()
++	if pub == nil {
++		return nil, fmt.Errorf("%w: log key is not a hybrid key", ErrHead)
++	}
++	v, err := NewHybridLogVerifier(pub)
++	if err != nil {
++		return nil, err
++	}
++	return &hybridLogSigner{hash: v.KeyHash(), priv: priv}, nil
++}
++
++type hybridLogSigner struct {
++	hash uint32
++	priv *keys.HybridPrivateKey
++}
++
++func (s *hybridLogSigner) Name() string    { return LogSignerName }
++func (s *hybridLogSigner) KeyHash() uint32 { return s.hash }
++func (s *hybridLogSigner) Sign(msg []byte) ([]byte, error) {
++	if bytes.IndexByte(msg, 0) >= 0 {
++		// A head text never holds a NUL (as logSigner).
++		return nil, fmt.Errorf("%w: refusing to sign a text with NUL", ErrHead)
++	}
++	return keys.SignHybrid(s.priv, keys.DomainNote, msg)
++}
+diff --git a/internal/translog/hybrid59_test.go b/internal/translog/hybrid59_test.go
+index c2eb88c..7319bed 100644
+--- a/internal/translog/hybrid59_test.go
++++ b/internal/translog/hybrid59_test.go
+@@ -52,12 +52,13 @@ func hybridUserRec(t testing.TB, u *tuser, gens uint32) []byte {
+ 	return b
+ }
+ 
+-// TestHybridUserNotAdmitted (task 59, PLAN 17 Vorgabe 4): since P3
+-// store.DecodeUser reads a hybrid user.rec, but the log does not bind
+-// field 5 yet (3.5 rule 9, P3b). Until then every user.rec with field 5
+-// is an invalid entry (ErrEntry, class "entry"): Append refuses it, an
+-// entry written past Append occupies no key, Lookup and CheckUser never
+-// return it. A user.rec without field 5 stays admitted.
++// TestHybridUserNotAdmitted (task 59, PLAN 17 Vorgabe 4; task 60): since
++// P3 store.DecodeUser reads a hybrid user.rec. Under a pin that is not
++// hybrid (this environment) every user.rec with field 5 is an invalid
++// entry by 3.5 rule 9 (task 60: ErrForm, an ErrOrder, class "order";
++// task 59 refused it with ErrEntry until the log bound field 5): Append
++// refuses it, an entry written past Append occupies no key, Lookup and
++// CheckUser never return it. A user.rec without field 5 stays admitted.
+ func TestHybridUserNotAdmitted(t *testing.T) {
+ 	e := newEnv(t, 1, 1)
+ 	h := newUser(t)
+@@ -68,10 +69,10 @@ func TestHybridUserNotAdmitted(t *testing.T) {
+ 		"AppendUser":     e.op.AppendUser(h.id, hyb),
+ 		"Append, 2 gens": func() error { _, err := e.op.Append(KindUser, hyb2); return err }(),
+ 	} {
+-		if !errors.Is(err, ErrEntry) || !strings.Contains(err.Error(), errHybridUser) {
++		if !errors.Is(err, ErrForm) || !strings.Contains(err.Error(), "hybrid user under Ed25519 pin") {
+ 			t.Fatalf("%s of a hybrid user.rec: %v", name, err)
+ 		}
+-		if errClass(err) != "entry" {
++		if errClass(err) != "order" {
+ 			t.Fatalf("%s: class %q", name, errClass(err))
+ 		}
+ 	}
+@@ -104,7 +105,7 @@ func TestHybridUserNotAdmitted(t *testing.T) {
+ 	}
+ 	e.op = e.openOp()
+ 	got := e.op.(*operatorLog).Invalid()
+-	if len(got) != 1 || got[0].Class != "entry" {
++	if len(got) != 1 || got[0].Class != "order" {
+ 		t.Fatalf("invalid entries %v", got)
+ 	}
+ 	if err := e.op.CheckUser(h2.id, hraw); err == nil {
+@@ -115,7 +116,7 @@ func TestHybridUserNotAdmitted(t *testing.T) {
+ 	if _, err := c.Refresh(e.now); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if inv := c.Invalid(); len(inv) != 1 || inv[0].Class != "entry" {
++	if inv := c.Invalid(); len(inv) != 1 || inv[0].Class != "order" {
+ 		t.Fatalf("client invalid entries %v", inv)
+ 	}
+ 	if es, err := c.Lookup(KindUser, h2.id[:]); err != nil || len(es) != 0 {
+diff --git a/internal/translog/hybrid60_test.go b/internal/translog/hybrid60_test.go
+new file mode 100644
+index 0000000..02ab0b6
+--- /dev/null
++++ b/internal/translog/hybrid60_test.go
+@@ -0,0 +1,979 @@
++package translog
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/hpke"
++	"crypto/mldsa"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"golang.org/x/mod/sumdb/note"
++	"golang.org/x/mod/sumdb/tlog"
++
++	"github.com/tim-riep/go-mail/internal/envelope"
++	"github.com/tim-riep/go-mail/internal/keys"
++	"github.com/tim-riep/go-mail/internal/store"
++)
++
++// Task 60 (P3b): the log state under a hybrid pin (3.5 rules 8 and 9,
++// field 5 binding, D96 to D98). The hybrid test platform has a hybrid
++// identity list, hybrid certificates, a hybrid log key and Ed25519
++// witnesses outside a pin (hybrid witnesses follow in P6).
++
++func (p *tplat) hkey(t testing.TB, f func(uint32) (*keys.HybridPrivateKey, error), g uint32) *keys.HybridPrivateKey {
++	t.Helper()
++	k, err := f(g)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k
++}
++
++func (p *tplat) hidentity(t testing.TB, g uint32) *keys.HybridPrivateKey {
++	return p.hkey(t, p.root.HybridIdentityKey, g)
++}
++
++func (p *tplat) hingest(t testing.TB, g uint32) *keys.HybridPrivateKey {
++	return p.hkey(t, p.root.HybridIngestKey, g)
++}
++
++func (p *tplat) hadmin(t testing.TB, g uint32) *keys.HybridPrivateKey {
++	return p.hkey(t, p.root.HybridAdminKey, g)
++}
++
++// hids returns the hybrid identity list of generations 1 to n.
++func (p *tplat) hids(t testing.TB, n uint32) []Identity {
++	t.Helper()
++	var out []Identity
++	for g := uint32(1); g <= n; g++ {
++		pub := p.hidentity(t, g).Public()
++		out = append(out, Identity{Gen: g, Pub: pub.Ed25519, PubMLDSA: pub.MLDSA})
++	}
++	return out
++}
++
++// hcert returns a hybrid certificate of role and gen, signed by the
++// hybrid identity generation idGen.
++func (p *tplat) hcert(t testing.TB, role keys.Role, gen, idGen uint32, validFrom int64) []byte {
++	t.Helper()
++	k := p.hadmin(t, gen)
++	if role == keys.RoleIngest {
++		k = p.hingest(t, gen)
++	}
++	c, err := keys.NewHybridPlatformCert(p.hidentity(t, idGen), idGen, role, gen, k.Public(), validFrom)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := c.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++// hsucc returns the hybrid identity-<gen>.succ naming pub, signed by
++// the hybrid identity generation gen-1.
++func (p *tplat) hsucc(t testing.TB, gen uint32, pub *keys.HybridPublicKey, validFrom int64) []byte {
++	t.Helper()
++	s, err := keys.NewHybridPlatformSuccession(p.hidentity(t, gen-1), gen, pub, validFrom)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := s.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++// newHybridEnv is newEnv on a hybrid platform: identity generations 1
++// to idGen of the pin hybrid, admin-1 and ingest-1 hybrid in platform/
++// and in the log, the log signing with the hybrid ingest key, one
++// Ed25519 witness. Use hOpenOp, hVerifier and hClient instead of
++// openOp, verifier and client.
++func newHybridEnv(t testing.TB, idGen uint32) *tenv {
++	t.Helper()
++	st, err := store.Init(filepath.Join(t.TempDir(), "data"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	e := &tenv{t: t, st: st, p: newPlat(t), idGen: idGen, ws: newWitnesses(t, 1), min: 1, now: time.UnixMilli(t0)}
++	e.op = hOpenOp(e)
++	for _, c := range []struct {
++		name string
++		role keys.Role
++	}{{"admin-1.cert", keys.RoleAdmin}, {"ingest-1.cert", keys.RoleIngest}} {
++		data := e.p.hcert(t, c.role, 1, 1, t0-day)
++		if err := st.WritePlatformFile(c.name, data); err != nil {
++			t.Fatal(err)
++		}
++		e.mustAppend(KindPlatform, data)
++	}
++	e.signer = hLogSigner(e, 1)
++	return e
++}
++
++func hOpenOp(e *tenv) Operator {
++	e.t.Helper()
++	var vs []note.Verifier
++	for g := uint32(1); g <= 3; g++ {
++		v, err := NewHybridLogVerifier(e.p.hingest(e.t, g).Public())
++		if err != nil {
++			e.t.Fatal(err)
++		}
++		vs = append(vs, v)
++	}
++	for _, w := range e.ws {
++		vs = append(vs, w.verifier)
++	}
++	l, err := Open(Options{Store: e.st, Identities: e.p.hids(e.t, e.idGen), Revoked: e.rev, Known: note.VerifierList(vs...)})
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	return l.(Operator)
++}
++
++func hLogSigner(e *tenv, g uint32) note.Signer {
++	e.t.Helper()
++	s, err := NewHybridLogSigner(e.p.hingest(e.t, g))
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	return s
++}
++
++func hVerifier(e *tenv, ids []Identity) *Verifier {
++	var wv []note.Verifier
++	for _, w := range e.ws {
++		wv = append(wv, w.verifier)
++	}
++	return &Verifier{Origin: testOrigin, Witnesses: wv, MinWitnesses: e.min, Identity: ids[len(ids)-1], Identities: ids,
++		Revoked: e.rev, Now: func() time.Time { return e.now }}
++}
++
++func hClient(e *tenv) (*fileLog, *Verifier) {
++	e.t.Helper()
++	v := hVerifier(e, e.p.hids(e.t, e.idGen))
++	l, err := Open(Options{Store: e.st, Verifier: v, IndexFile: filepath.Join(e.t.TempDir(), "index.json")})
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	return l.(*fileLog), v
++}
++
++// mkEpoch2 is mkEpoch for suite 2, signed in hybrid form by the hybrid
++// identity of signer.
++func mkEpoch2(t testing.TB, mbx store.ID, n uint32, prev []byte, signer *tuser, gen uint32, members []store.Member, begin int64) []byte {
++	t.Helper()
++	kem := func() hpke.PublicKey {
++		k, err := hpke.MLKEM768X25519().NewPrivateKey(randBytes(t, 32))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return k.PublicKey()
++	}
++	e := &store.Epoch{MailboxID: mbx, Number: n, Begin: begin, Reason: store.ReasonRegular, Suite: envelope.Suite2,
++		ContentHybridPub: kem(), MetaHybridPub: kem(), Members: members, SignerID: signer.id, SignerGen: gen}
++	if n > 1 {
++		e.PrevHash = store.EpochHash(prev)
++	}
++	id, err := signer.root.HybridIdentityKey(gen)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := e.SignHybrid(id); err != nil {
++		t.Fatal(err)
++	}
++	b, err := e.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++func randBytes(t testing.TB, n int) []byte {
++	t.Helper()
++	b := make([]byte, n)
++	if _, err := rand.Read(b); err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++// haddr returns an address assignment signed in hybrid form by admin.
++func haddr(t testing.TB, a string, mbx store.ID, validFrom int64, adminGen uint32, admin *keys.HybridPrivateKey) []byte {
++	t.Helper()
++	as := &store.AddressAssignment{Address: a, MailboxID: mbx, ValidFrom: validFrom, AdminGen: adminGen}
++	if err := as.SignHybrid(admin); err != nil {
++		t.Fatal(err)
++	}
++	b, err := as.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++// otherMLDSA returns an ML-DSA-65 key that belongs to none of the test
++// platforms.
++func otherMLDSA(t testing.TB, label string) *mldsa.PublicKey {
++	t.Helper()
++	s := sha256.Sum256([]byte("translog test mldsa65 " + label))
++	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), s[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k.PublicKey()
++}
++
++func wantForm(t testing.TB, what string, err error) {
++	t.Helper()
++	if !errors.Is(err, ErrForm) || !errors.Is(err, ErrOrder) || errClass(err) != "order" {
++		t.Fatalf("%s: %v (class %q), want ErrForm, class order", what, err, errClass(err))
++	}
++}
++
++// TestAnchorHashGolden: the fingerprint of every pin without ML-DSA keys
++// is byte for byte the one from before version 1.5 (values computed on
++// the base of task 60 before any change); a hybrid pin binds its ML-DSA
++// keys (D98), so a pin that differs only in them or only in the form has
++// another fingerprint.
++func TestAnchorHashGolden(t *testing.T) {
++	ids := []Identity{{Gen: 1, Pub: bytes.Repeat([]byte{0x11}, 32)}, {Gen: 2, Pub: bytes.Repeat([]byte{0x22}, 32)}}
++	rev := []Revoked{{Role: 0, Gen: 1, AtSize: 7, AtTime: 1800000000001}, {Role: 2, Gen: 3, AtSize: 9, AtTime: 1800000000002}}
++	for _, c := range []struct {
++		ids  []Identity
++		rev  []Revoked
++		want string
++	}{
++		{ids, nil, "64d33db17103c08a46e2b7d89ae608491c00fafeddb96440adfd599a69a9cf55"},
++		{ids, rev, "1c3fb4298c759df25e157fa06491535730e830a2008c151862334d5ba03dfeb7"},
++		{ids[:1], nil, "f3bcaf26b6f024a4f0bcd6036c217c0ba259545493d0450d6bba0c80bfe1c65b"},
++	} {
++		if h := anchorHash(c.ids, c.rev); hex.EncodeToString(h[:]) != c.want {
++			t.Fatalf("anchorHash of %d identities, %d revoked: %x, want %s", len(c.ids), len(c.rev), h, c.want)
++		}
++	}
++	m1, m2, m3 := otherMLDSA(t, "1"), otherMLDSA(t, "2"), otherMLDSA(t, "3")
++	hyb := []Identity{{Gen: 1, Pub: ids[0].Pub, PubMLDSA: m1}, {Gen: 2, Pub: ids[1].Pub, PubMLDSA: m2}}
++	h := anchorHash(hyb, rev)
++	if h == anchorHash(ids, rev) {
++		t.Fatal("a hybrid pin has the fingerprint of its Ed25519 parts")
++	}
++	// The ML-DSA part as the docs state it (D98): the Ed25519 hash input
++	// followed by the separator and the keys in list order. Recompute
++	// from the fingerprint of the Ed25519 parts is impossible (a hash), so
++	// compare the changes instead.
++	changed := []Identity{hyb[0], {Gen: 2, Pub: ids[1].Pub, PubMLDSA: m3}}
++	if anchorHash(changed, rev) == h || anchorHash(changed, nil) == anchorHash(hyb, nil) {
++		t.Fatal("a pin that differs only in one ML-DSA key has the same fingerprint")
++	}
++	swapped := []Identity{{Gen: 1, Pub: ids[0].Pub, PubMLDSA: m2}, {Gen: 2, Pub: ids[1].Pub, PubMLDSA: m1}}
++	if anchorHash(swapped, rev) == h {
++		t.Fatal("ML-DSA keys out of order give the same fingerprint")
++	}
++	if anchorHash(hyb, rev) != h {
++		t.Fatal("anchorHash not deterministic")
++	}
++}
++
++// TestHybridLog: under a hybrid pin the operator admits hybrid users,
++// suite-2 epochs, hybrid certificates and successions and hybrid
++// address assignments; a client opens heads signed by the hybrid log
++// key (Ed25519 witnesses outside the pin), audits them, and its Check
++// methods and Lookup answer from the index.
++func TestHybridLog(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	u, v := newUser(t), newUser(t)
++	mbx := newMbx(t)
++	e.mustAppend(KindUser, hybridUserRec(t, u, 1))
++	e.mustAppend(KindUser, hybridUserRec(t, v, 1))
++	e1 := mkEpoch2(t, mbx, 1, nil, u, 1, []store.Member{member(u, 1), member(v, 1)}, t0)
++	e.mustAppend(KindEpoch, e1)
++	e.mustAppend(KindUser, hybridUserRec(t, u, 2))
++	e2 := mkEpoch2(t, mbx, 2, e1, u, 2, []store.Member{member(u, 2), member(v, 1)}, t0+1)
++	e.mustAppend(KindEpoch, e2)
++	e.mustAppend(KindAddress, haddr(t, "a@example.org", mbx, t0, 1, e.p.hadmin(t, 1)))
++	succ := e.p.hsucc(t, 2, e.p.hidentity(t, 2).Public(), t0)
++	if err := e.st.WritePlatformFile("identity-2.succ", succ); err != nil {
++		t.Fatal(err)
++	}
++	e.mustAppend(KindPlatform, succ)
++	admin2 := e.p.hcert(t, keys.RoleAdmin, 2, 2, t0+day)
++	e.mustAppend(KindPlatform, admin2)
++	if inv := e.op.(*operatorLog).Invalid(); len(inv) != 0 {
++		t.Fatalf("invalid entries %v", inv)
++	}
++	// The operator reads its own index again (the hybrid fields survive
++	// the encoding of the state).
++	e.op = hOpenOp(e)
++	if inv := e.op.(*operatorLog).Invalid(); len(inv) != 0 {
++		t.Fatalf("invalid entries after reopening %v", inv)
++	}
++
++	e.head()
++	c, _ := hClient(e)
++	if _, err := c.Refresh(e.now); err != nil {
++		t.Fatal(err)
++	}
++	if inv := c.Invalid(); len(inv) != 0 {
++		t.Fatalf("client invalid entries %v", inv)
++	}
++	if err := c.CheckUser(u.id, hybridUserRec(t, u, 2)); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.CheckUser(u.id, hybridUserRec(t, u, 1)); !errors.Is(err, ErrSuperseded) {
++		t.Fatalf("CheckUser of the superseded entry: %v", err)
++	}
++	if err := c.CheckEpoch(mbx, 2, e2); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.CheckAddress("a@example.org", mbx, t0+5); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.CheckPlatform("admin-2.cert", admin2); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.CheckPlatform("identity-2.succ", succ); err != nil {
++		t.Fatal(err)
++	}
++	// Epoch 1, signed by generation 1 of u before the entry that revokes
++	// it, stays valid (2.2 rule 4).
++	if err := c.CheckRevokedSignature(u.id, 1, e1); err != nil {
++		t.Fatal(err)
++	}
++	if es, err := c.Lookup(KindUser, u.id[:]); err != nil || len(es) != 2 {
++		t.Fatalf("Lookup: %v %v", es, err)
++	}
++	// The log keys of the client are hybrid verifiers: the key hash of
++	// the hybrid note key, not that of the Ed25519 part.
++	ed, err := NewLogVerifier(e.p.hingest(t, 1).Public().Ed25519)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hv, err := NewHybridLogVerifier(e.p.hingest(t, 1).Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	cands := c.candidates(c.ref)
++	if len(cands) != 1 || cands[0].key.Verifier.KeyHash() != hv.KeyHash() || cands[0].key.Verifier.KeyHash() == ed.KeyHash() {
++		t.Fatalf("candidates %v", cands)
++	}
++
++	// The index of a hybrid pin has stateVersion 2 and the anchor of
++	// the hybrid list; read for an Ed25519 list of the same keys it is
++	// refused (the forms of users, certificates and successions).
++	data, err := os.ReadFile(c.opts.IndexFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := unmarshalState(data, c.f, c.ids, nil)
++	if err != nil || s.Anchor != anchorHash(e.p.hids(t, 1), nil) || s.Version != 2 {
++		t.Fatalf("hybrid index: %v", err)
++	}
++	var edIDs []Identity
++	for _, id := range c.ids {
++		edIDs = append(edIDs, Identity{Gen: id.Gen, Pub: id.Pub})
++	}
++	if _, err := unmarshalState(data, c.f, edIDs, nil); !errors.Is(err, ErrConsistency) {
++		t.Fatalf("hybrid index read for an Ed25519 pin: %v", err)
++	}
++	old := bytes.Replace(data, []byte(`"version":2`), []byte(`"version":1`), 1)
++	if bytes.Equal(old, data) {
++		t.Fatal("index without version 2")
++	}
++	if _, err := unmarshalState(old, c.f, c.ids, nil); !errors.Is(err, ErrConsistency) {
++		t.Fatalf("index of stateVersion 1: %v", err)
++	}
++}
++
++// TestHybridLogRejectsEd25519Form: under a hybrid pin every entry of
++// the Ed25519 form is invalid (3.5 rule 9, ErrForm), checked before any
++// signature: users without field 5, epochs of suite 1 (even by a hybrid
++// user), Ed25519 certificates and successions signed by the Ed25519 part
++// of a pinned identity; an address assignment signed with the Ed25519
++// part of the hybrid admin key fails its signature (ErrOrder,
++// keys.ErrForm).
++func TestHybridLogRejectsEd25519Form(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	u := newUser(t)
++	mbx := newMbx(t)
++	e.mustAppend(KindUser, hybridUserRec(t, u, 1))
++
++	_, err := e.op.Append(KindUser, newUser(t).rec(t, 1))
++	wantForm(t, "Ed25519 user under a hybrid pin", err)
++	if !strings.Contains(err.Error(), "Ed25519 user under hybrid pin") {
++		t.Fatal(err)
++	}
++	// Suite 1, signed by the Ed25519 part of the hybrid identity of u.
++	content := mkEpoch(t, mbx, 1, nil, u, 1, []store.Member{member(u, 1)}, t0)
++	_, err = e.op.Append(KindEpoch, content)
++	wantForm(t, "suite-1 epoch under a hybrid pin", err)
++
++	id1 := e.p.hidentity(t, 1)
++	edCert, err := keys.NewPlatformCert(id1.Ed25519, 1, keys.RoleAdmin, 2, e.p.hadmin(t, 2).Public().Ed25519, t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ := edCert.Encode()
++	_, err = e.op.Append(KindPlatform, b)
++	wantForm(t, "Ed25519 certificate under a hybrid pin", err)
++
++	edSucc, err := keys.NewPlatformSuccession(id1.Ed25519, 2, e.p.hidentity(t, 2).Public().Ed25519, t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ = edSucc.Encode()
++	_, err = e.op.Append(KindPlatform, b)
++	wantForm(t, "Ed25519 succession under a hybrid pin", err)
++
++	// The Ed25519 part of the hybrid admin key signs an assignment of
++	// the old form: its admin certificate is hybrid, the signature is
++	// checked in that form and fails (3.5 rule 8).
++	as := &store.AddressAssignment{Address: "a@example.org", MailboxID: mbx, ValidFrom: t0, AdminGen: 1}
++	if err := as.Sign(e.p.hadmin(t, 1).Ed25519); err != nil {
++		t.Fatal(err)
++	}
++	b, err = as.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = e.op.Append(KindAddress, b)
++	if !errors.Is(err, ErrOrder) || !errors.Is(err, keys.ErrForm) || errClass(err) != "order" || !strings.Contains(err.Error(), "admin signature") {
++		t.Fatalf("Ed25519 assignment by the Ed25519 part of a hybrid admin: %v", err)
++	}
++	// A hybrid certificate signed by a key whose ML-DSA part is not the
++	// pinned one fails its signature (both parts count).
++	wrong := &keys.HybridPrivateKey{Ed25519: id1.Ed25519, MLDSA: e.p.hidentity(t, 2).MLDSA}
++	hc, err := keys.NewHybridPlatformCert(wrong, 1, keys.RoleAdmin, 2, e.p.hadmin(t, 2).Public(), t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ = hc.Encode()
++	if _, err := e.op.Append(KindPlatform, b); !errors.Is(err, ErrOrder) || !errors.Is(err, keys.ErrSignature) {
++		t.Fatalf("certificate under another ML-DSA identity key: %v", err)
++	}
++	// The hybrid forms are still admitted afterwards.
++	e.mustAppend(KindEpoch, mkEpoch2(t, mbx, 1, nil, u, 1, []store.Member{member(u, 1)}, t0))
++	e.mustAppend(KindAddress, haddr(t, "a@example.org", mbx, t0, 1, e.p.hadmin(t, 1)))
++	e.mustAppend(KindPlatform, e.p.hcert(t, keys.RoleAdmin, 2, 1, t0))
++}
++
++// TestEd25519LogRejectsHybridForm: under a pin without ML-DSA keys an
++// epoch of suite 2 and a hybrid certificate are invalid (ErrForm, class
++// "order"), and an address assignment with a hybrid signature beside the
++// Ed25519 admin key fails its signature in class "order" (task 60, the
++// class of Rev-59-1 H3 decided: the verdict depends on the anchor).
++func TestEd25519LogRejectsHybridForm(t *testing.T) {
++	e := newEnv(t, 1, 1)
++	u := newUser(t)
++	mbx := newMbx(t)
++	e.mustAppend(KindUser, u.rec(t, 1))
++	// Suite 2, its hybrid signature made with the Ed25519 identity of
++	// u and some ML-DSA key: the suite is refused before the signature.
++	ep := &store.Epoch{MailboxID: mbx, Number: 1, Begin: t0, Reason: store.ReasonRegular, Suite: envelope.Suite2,
++		Members: []store.Member{member(u, 1)}, SignerID: u.id, SignerGen: 1}
++	for _, k := range []*hpke.PublicKey{&ep.ContentHybridPub, &ep.MetaHybridPub} {
++		pk, err := hpke.MLKEM768X25519().NewPrivateKey(randBytes(t, 32))
++		if err != nil {
++			t.Fatal(err)
++		}
++		*k = pk.PublicKey()
++	}
++	if err := ep.SignHybrid(&keys.HybridPrivateKey{Ed25519: u.identity(t, 1), MLDSA: e.p.hidentity(t, 1).MLDSA}); err != nil {
++		t.Fatal(err)
++	}
++	b, err := ep.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = e.op.Append(KindEpoch, b)
++	wantForm(t, "suite-2 epoch under an Ed25519 pin", err)
++	if !strings.Contains(err.Error(), "suite 2 under Ed25519 pin") {
++		t.Fatal(err)
++	}
++	hc, err := keys.NewHybridPlatformCert(&keys.HybridPrivateKey{Ed25519: e.p.identity(t, 1), MLDSA: e.p.hidentity(t, 1).MLDSA},
++		1, keys.RoleAdmin, 2, e.p.hadmin(t, 2).Public(), t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ = hc.Encode()
++	_, err = e.op.Append(KindPlatform, b)
++	wantForm(t, "hybrid certificate under an Ed25519 pin", err)
++	hs, err := keys.NewHybridPlatformSuccession(&keys.HybridPrivateKey{Ed25519: e.p.identity(t, 1), MLDSA: e.p.hidentity(t, 1).MLDSA},
++		2, e.p.hidentity(t, 2).Public(), t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ = hs.Encode()
++	_, err = e.op.Append(KindPlatform, b)
++	wantForm(t, "hybrid succession under an Ed25519 pin", err)
++	// An assignment with a 3,373-byte signature whose Ed25519 part is
++	// the admin's valid Ed25519 signature.
++	b = haddr(t, "a@example.org", mbx, t0, 1, &keys.HybridPrivateKey{Ed25519: e.p.admin(t, 1), MLDSA: e.p.hadmin(t, 1).MLDSA})
++	_, err = e.op.Append(KindAddress, b)
++	if !errors.Is(err, ErrOrder) || !errors.Is(err, keys.ErrForm) || errClass(err) != "order" {
++		t.Fatalf("hybrid assignment under an Ed25519 admin: %v (class %q)", err, errClass(err))
++	}
++}
++
++// TestHybridUserField5Binding (S16): a later user.rec of a hybrid user
++// names the same ML-DSA root key (field 5) as the first; one that
++// changes only field 5 is invalid (ErrOrder) with its own message,
++// before the comparison of the certificates.
++func TestHybridUserField5Binding(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	u := newUser(t)
++	e.mustAppend(KindUser, hybridUserRec(t, u, 1))
++	root, err := u.root.HybridRootKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	other := newUser(t)
++	oroot, err := other.root.HybridRootKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	mixed := &keys.HybridPrivateKey{Ed25519: root.Ed25519, MLDSA: oroot.MLDSA}
++	su := &store.User{ID: u.id, RootPub: root.Public().Ed25519, RootMLDSAPub: mixed.MLDSA.PublicKey()}
++	for g := uint32(1); g <= 2; g++ {
++		id, _ := u.root.HybridIdentityKey(g)
++		uw, _ := u.root.UnwrapKey(g)
++		uh, _ := u.root.UnwrapKeyHybrid(g)
++		c, err := keys.NewHybridGenerationCert(mixed, g, id.Public(), uw.PublicKey(), uh.PublicKey(), t0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		su.Generations = append(su.Generations, c)
++	}
++	if err := su.SignHybrid(mixed); err != nil {
++		t.Fatal(err)
++	}
++	b, err := su.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = e.op.Append(KindUser, b)
++	if !errors.Is(err, ErrOrder) || errors.Is(err, ErrForm) || !strings.Contains(err.Error(), "another ML-DSA root key") {
++		t.Fatalf("user entry with another field 5: %v", err)
++	}
++	e.mustAppend(KindUser, hybridUserRec(t, u, 2))
++}
++
++// TestHybridSuccessionMLDSA: a succession of a generation in the pinned
++// list must name both parts of the pinned key; one that differs only in
++// the ML-DSA key contradicts the pin (ErrMismatch), in Append and in
++// CheckPlatform.
++func TestHybridSuccessionMLDSA(t *testing.T) {
++	e := newHybridEnv(t, 2)
++	pub := &keys.HybridPublicKey{Ed25519: e.p.hidentity(t, 2).Public().Ed25519, MLDSA: otherMLDSA(t, "succ")}
++	b := e.p.hsucc(t, 2, pub, t0)
++	if _, err := e.op.Append(KindPlatform, b); !errors.Is(err, ErrMismatch) {
++		t.Fatalf("succession with another ML-DSA key: %v", err)
++	}
++	if err := e.op.CheckPlatform("identity-2.succ", b); !errors.Is(err, ErrMismatch) {
++		t.Fatalf("CheckPlatform of a succession with another ML-DSA key: %v", err)
++	}
++	e.mustAppend(KindPlatform, e.p.hsucc(t, 2, e.p.hidentity(t, 2).Public(), t0))
++}
++
++// TestHybridCandidatesForm: under a hybrid pin a certificate or
++// succession in platform/ of the Ed25519 form yields no log key, even
++// when the Ed25519 part of a pinned identity signed it; a hybrid one
++// does. A head signed by the Ed25519 part of the hybrid ingest key does
++// not open.
++func TestHybridCandidatesForm(t *testing.T) {
++	e := newHybridEnv(t, 1)
++	e.head()
++	c, _ := hClient(e)
++	if _, err := c.Refresh(e.now); err != nil {
++		t.Fatal(err)
++	}
++	gens := func() []uint32 {
++		var out []uint32
++		for _, x := range c.candidates(c.ref) {
++			out = append(out, x.key.Gen)
++		}
++		return out
++	}
++	id1 := e.p.hidentity(t, 1)
++	edIngest, err := keys.NewPlatformCert(id1.Ed25519, 1, keys.RoleIngest, 2, e.p.hingest(t, 2).Public().Ed25519, t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ := edIngest.Encode()
++	if err := e.st.WritePlatformFile("ingest-2.cert", b); err != nil {
++		t.Fatal(err)
++	}
++	// An Ed25519 succession to generation 2 and an Ed25519 ingest
++	// certificate of generation 3 issued by it.
++	edSucc, err := keys.NewPlatformSuccession(id1.Ed25519, 2, e.p.identity(t, 2).Public().(ed25519.PublicKey), t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ = edSucc.Encode()
++	if err := e.st.WritePlatformFile("identity-2.succ", b); err != nil {
++		t.Fatal(err)
++	}
++	edIngest3, err := keys.NewPlatformCert(e.p.identity(t, 2), 2, keys.RoleIngest, 3, e.p.ingest(t, 3).Public().(ed25519.PublicKey), t0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ = edIngest3.Encode()
++	if err := e.st.WritePlatformFile("ingest-3.cert", b); err != nil {
++		t.Fatal(err)
++	}
++	if g := gens(); len(g) != 1 || g[0] != 1 {
++		t.Fatalf("candidates of generations %v, want only 1", g)
++	}
++	// The hybrid forms are taken over (a succession from platform/ in
++	// a chain from the pinned list, and certificates).
++	for _, n := range []string{"ingest-2.cert", "identity-2.succ", "ingest-3.cert"} {
++		if err := os.Remove(e.path("platform/" + n)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := e.st.WritePlatformFile("ingest-2.cert", e.p.hcert(t, keys.RoleIngest, 2, 1, t0)); err != nil {
++		t.Fatal(err)
++	}
++	if err := e.st.WritePlatformFile("identity-2.succ", e.p.hsucc(t, 2, e.p.hidentity(t, 2).Public(), t0)); err != nil {
++		t.Fatal(err)
++	}
++	if err := e.st.WritePlatformFile("ingest-3.cert", e.p.hcert(t, keys.RoleIngest, 3, 2, t0)); err != nil {
++		t.Fatal(err)
++	}
++	if g := gens(); len(g) != 3 {
++		t.Fatalf("candidates of generations %v, want 1, 2 and 3", g)
++	}
++	// A head signed by the Ed25519 part of the hybrid ingest key, with
++	// the witness: the log signature is unknown, the head does not open.
++	e.now = e.now.Add(time.Minute)
++	ed, err := NewLogSigner(e.p.hingest(t, 1).Ed25519)
++	if err != nil {
++		t.Fatal(err)
++	}
++	e.mustAppend(KindUser, hybridUserRec(t, newUser(t), 1))
++	h := e.headOf(e.now.UnixMilli())
++	e.publish(h, ed, e.ws[0].signer)
++	if _, err := c.Refresh(e.now); !errors.Is(err, ErrHead) {
++		t.Fatalf("head signed by the Ed25519 part of the hybrid log key: %v", err)
++	}
++	// Signed by the hybrid log key it opens.
++	e.publish(h, e.signer, e.ws[0].signer)
++	if _, err := c.Refresh(e.now); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// TestHybridIndexRebuiltOnMLDSA: a client index is discarded and rebuilt
++// when the pin differs only in an ML-DSA key (the anchor binds it, D98).
++func TestHybridIndexRebuiltOnMLDSA(t *testing.T) {
++	e := newHybridEnv(t, 2)
++	e.head()
++	c, v := hClient(e)
++	if _, err := c.Refresh(e.now); err != nil {
++		t.Fatal(err)
++	}
++	idx := c.opts.IndexFile
++	anchor := func() tlog.Hash {
++		data, err := os.ReadFile(idx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var s struct{ Anchor tlog.Hash }
++		if err := json.Unmarshal(data, &s); err != nil {
++			t.Fatal(err)
++		}
++		return s.Anchor
++	}
++	ids := e.p.hids(t, 2)
++	if anchor() != anchorHash(ids, nil) {
++		t.Fatal("index anchor")
++	}
++	// Generation 2 (the pin's current one, which issued nothing in the
++	// log) with another ML-DSA key: the Ed25519 parts are unchanged.
++	ids2 := e.p.hids(t, 2)
++	ids2[1].PubMLDSA = otherMLDSA(t, "gen2")
++	nv := hVerifier(e, ids2)
++	nv.Last = v.Last
++	l, err := Open(Options{Store: e.st, Verifier: nv, IndexFile: idx})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Lookup(KindPlatform, []byte("ingest-1.cert")); err != nil {
++		t.Fatal(err)
++	}
++	if a := anchor(); a != anchorHash(ids2, nil) || a == anchorHash(ids, nil) {
++		t.Fatal("index not rebuilt for a pin that differs only in an ML-DSA key")
++	}
++	// Back to the pinned keys: rebuilt again, with the anchor of before.
++	nv = hVerifier(e, ids)
++	nv.Last = v.Last
++	if _, err := Open(Options{Store: e.st, Verifier: nv, IndexFile: idx}); err != nil {
++		t.Fatal(err)
++	}
++	if anchor() != anchorHash(ids, nil) {
++		t.Fatal("index not rebuilt for the original pin")
++	}
++}
++
++// TestCheckIdentitiesForm: an identity list is all hybrid or not at all
++// and of the form of the current identity (field 9), with distinct
++// ML-DSA keys and its last element equal to the current one in both
++// parts.
++func TestCheckIdentitiesForm(t *testing.T) {
++	p := newPlat(t)
++	h := p.hids(t, 2)
++	if err := CheckIdentities(h, h[1]); err != nil {
++		t.Fatal(err)
++	}
++	edCur := Identity{Gen: 2, Pub: h[1].Pub}
++	mixed := []Identity{{Gen: 1, Pub: h[0].Pub}, h[1]}
++	other := h[1]
++	other.PubMLDSA = otherMLDSA(t, "cur")
++	dup := []Identity{h[0], {Gen: 2, Pub: h[1].Pub, PubMLDSA: h[0].PubMLDSA}}
++	for name, c := range map[string]struct {
++		list []Identity
++		cur  Identity
++		form bool
++	}{
++		"hybrid list, Ed25519 current": {h, edCur, true},
++		"Ed25519 list, hybrid current": {[]Identity{{Gen: 1, Pub: h[0].Pub}, edCur}, h[1], true},
++		"mixed list":                   {mixed, h[1], true},
++		"current with another ML-DSA":  {h, other, false},
++		"repeated ML-DSA key":          {dup, dup[1], false},
++		"last differs only in ML-DSA":  {[]Identity{h[0], other}, h[1], false},
++	} {
++		err := CheckIdentities(c.list, c.cur)
++		if !errors.Is(err, ErrPin) || errors.Is(err, keys.ErrForm) != c.form {
++			t.Fatalf("%s: %v (keys.ErrForm expected: %v)", name, err, c.form)
++		}
++	}
++	// IdentityKey gives no Ed25519 key of a hybrid identity; the full
++	// key comes from IdentitySignerKey.
++	if _, ok := IdentityKey(h, 1); ok {
++		t.Fatal("IdentityKey returns the Ed25519 part of a hybrid identity")
++	}
++	if k, ok := IdentitySignerKey(h, 1); !ok || !k.IsHybrid() || !k.Ed25519.Equal(h[0].Pub) || !k.MLDSA.Equal(h[0].PubMLDSA) {
++		t.Fatal("IdentitySignerKey of a hybrid identity")
++	}
++	ed := p.ids(t, 1)
++	if k, ok := IdentityKey(ed, 1); !ok || !k.Equal(ed[0].Pub) {
++		t.Fatal("IdentityKey of an Ed25519 identity")
++	}
++	if k, ok := IdentitySignerKey(ed, 1); !ok || k.IsHybrid() || !k.Ed25519.Equal(ed[0].Pub) {
++		t.Fatal("IdentitySignerKey of an Ed25519 identity")
++	}
++	if _, ok := IdentitySignerKey(h, 3); ok {
++		t.Fatal("IdentitySignerKey above the list")
++	}
++}
++
++// TestHybridWitnessRefused: until P6 a witness entry with an ML-DSA key
++// gives no verifier (ErrHybridWitness, an ErrWitness), not even one of
++// its Ed25519 part.
++func TestHybridWitnessRefused(t *testing.T) {
++	pub := newWitnesses(t, 1)[0].pub
++	if _, err := NewWitnessEntryVerifier("w", pub, otherMLDSA(t, "w")); !errors.Is(err, ErrHybridWitness) || !errors.Is(err, ErrWitness) {
++		t.Fatalf("hybrid witness: %v", err)
++	}
++	v, err := NewWitnessEntryVerifier("w", pub, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	w, err := NewWitnessVerifier("w", pub)
++	if err != nil || v.KeyHash() != w.KeyHash() {
++		t.Fatal("NewWitnessEntryVerifier of an Ed25519 witness")
++	}
++}
++
++// TestHybridNoteKey: the hybrid log key of a head (2.7, D98): algorithm
++// byte 0xff, the identifier, both keys; the key hash over name, newline
++// and that key; the signature line the key hash and the hybrid signature
++// under keys.DomainNote. A note signed with the hybrid key opens only
++// with the hybrid verifier; a flipped bit in either part fails.
++func TestHybridNoteKey(t *testing.T) {
++	p := newPlat(t)
++	k := p.hingest(t, 1)
++	pub := k.Public()
++	want := append([]byte{0xff}, "gomail/v1/note/ed25519-mldsa65"...)
++	want = append(append(want, pub.Ed25519...), pub.MLDSA.Bytes()...)
++	if got := noteHybridKey(pub); !bytes.Equal(got, want) || len(got) != NoteHybridKeySize || NoteHybridKeySize != 2015 {
++		t.Fatal("hybrid note key")
++	}
++	sum := sha256.Sum256(append([]byte(LogSignerName+"\n"), want...))
++	v, err := NewHybridLogVerifier(pub)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if v.KeyHash() != binary.BigEndian.Uint32(sum[:4]) || v.Name() != LogSignerName {
++		t.Fatal("key hash of the hybrid note key")
++	}
++	if vf, err := NewLogVerifierFor(keys.SignerKey{Ed25519: pub.Ed25519, MLDSA: pub.MLDSA}); err != nil || vf.KeyHash() != v.KeyHash() {
++		t.Fatal("NewLogVerifierFor of a hybrid key")
++	}
++	ev, err := NewLogVerifier(pub.Ed25519)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if vf, err := NewLogVerifierFor(keys.SignerKey{Ed25519: pub.Ed25519}); err != nil || vf.KeyHash() != ev.KeyHash() || ev.KeyHash() == v.KeyHash() {
++		t.Fatal("NewLogVerifierFor of an Ed25519 key")
++	}
++	s, err := NewHybridLogSigner(k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	h := &Head{Origin: testOrigin, Size: 1, Hash: [32]byte{1}, Time: t0}
++	msg := sign(t, h, s)
++	n, err := note.Open(msg, note.VerifierList(v))
++	if err != nil || len(n.Sigs) != 1 {
++		t.Fatal(err)
++	}
++	text, _ := h.Text()
++	sig, err := keys.SignHybrid(k, keys.DomainNote, text)
++	if err != nil {
++		t.Fatal(err)
++	}
++	line := make([]byte, 4, 4+len(sig))
++	binary.BigEndian.PutUint32(line, v.KeyHash())
++	if !strings.Contains(string(msg), "— "+LogSignerName+" "+base64.StdEncoding.EncodeToString(append(line, sig...))+"\n") {
++		t.Fatal("signature line of the hybrid key")
++	}
++	if len(msg) > MaxHeadNote {
++		t.Fatal("hybrid head above MaxHeadNote")
++	}
++	// The Ed25519 verifier of the same name does not know the key.
++	if _, err := note.Open(msg, note.VerifierList(ev)); err == nil {
++		t.Fatal("hybrid head opened by the Ed25519 verifier")
++	}
++	for _, pos := range []int{0, 63, 64, len(sig) - 1} {
++		if v.Verify(text, flip(sig, pos)) {
++			t.Fatalf("signature with bit %d flipped verifies", pos)
++		}
++	}
++	if v.Verify(text, sig[:64]) || v.Verify(text, ed25519.Sign(k.Ed25519, text)) {
++		t.Fatal("Ed25519 signature accepted by the hybrid verifier")
++	}
++	if _, err := s.Sign([]byte("a\x00b")); !errors.Is(err, ErrHead) {
++		t.Fatalf("NUL: %v", err)
++	}
++	if _, err := NewHybridLogSigner(&keys.HybridPrivateKey{Ed25519: k.Ed25519}); !errors.Is(err, ErrHead) {
++		t.Fatalf("hybrid signer without ML-DSA key: %v", err)
++	}
++}
++
++// TestHybridHeadVector: test data of a hybrid head of the log (Entwurf
++// P3b): a head signed by the hybrid ingest key 1 of a fixed platform seed
++// (deterministic: Ed25519 and ML-DSA-65 SignDeterministic) is fixed byte
++// for byte, its note key and signature line included.
++func TestHybridHeadVector(t *testing.T) {
++	seed := keys.Seed{0x60, 0x3b}
++	root := keys.DerivePlatform(&seed)
++	defer root.Zero()
++	k, err := root.HybridIngestKey(1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := NewHybridLogSigner(k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	h := &Head{Origin: testOrigin, Size: 3, Hash: sha256.Sum256([]byte("task 60")), Time: t0}
++	msg := sign(t, h, s)
++	v, err := NewHybridLogVerifier(k.Public())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := note.Open(msg, note.VerifierList(v)); err != nil {
++		t.Fatal(err)
++	}
++	sum := sha256.Sum256(msg)
++	t.Logf("key hash %08x, note %d bytes, SHA-256 %x", v.KeyHash(), len(msg), sum)
++	const wantHash, wantSum = "c3ea371e", "ba21a6597347e5a0c97d13f5773c795f90db2938d57f3e8641f208fd54ef303b"
++	if got := hex.EncodeToString(binary.BigEndian.AppendUint32(nil, v.KeyHash())); got != wantHash {
++		t.Fatalf("key hash %s, want %s", got, wantHash)
++	}
++	if hex.EncodeToString(sum[:]) != wantSum {
++		t.Fatalf("hybrid head %x, want %s", sum, wantSum)
++	}
++}
++
++func flip(b []byte, pos int) []byte {
++	c := bytes.Clone(b)
++	c[pos] ^= 1
++	return c
++}
++
++// TestAnchorFromHybridPin: AnchorFromPin carries field 3 of every
++// identity; a pin without ML-DSA keys gives the Ed25519 anchor of before.
++func TestAnchorFromHybridPin(t *testing.T) {
++	p := newPlat(t)
++	h := p.hids(t, 2)
++	w := newWitnesses(t, 1)[0]
++	wk := p.hingest(t, 9).Public()
++	sp := &store.PlatformPin{Gen: 2, Pub: h[1].Pub, PubMLDSA: h[1].PubMLDSA, Origin: testOrigin, MinWitnesses: 1,
++		Witnesses: []store.Witness{{Name: w.name, Pub: wk.Ed25519, PubMLDSA: wk.MLDSA}}}
++	for _, id := range h {
++		sp.Identities = append(sp.Identities, store.PlatformIdentity{Gen: id.Gen, Pub: id.Pub, PubMLDSA: id.PubMLDSA})
++	}
++	enc, err := sp.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	d, err := store.DecodePlatformPin(enc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ids, _ := AnchorFromPin(d)
++	if len(ids) != 2 || !ids[0].PubMLDSA.Equal(h[0].PubMLDSA) || !ids[1].PubMLDSA.Equal(h[1].PubMLDSA) || CheckIdentities(ids, ids[1]) != nil {
++		t.Fatal("anchor of a hybrid pin")
++	}
++	if anchorHash(ids, nil) != anchorHash(h, nil) {
++		t.Fatal("anchor hash of a decoded hybrid pin")
++	}
++}
++
++// TestIndexUserForm: the audit index records the form of every user;
++// read for a pin of the other form, or with the flag set without ML-DSA
++// keys, it is refused (ErrConsistency) and rebuilt.
++func TestIndexUserForm(t *testing.T) {
++	e := newEnv(t, 1, 1)
++	e.mustAppend(KindUser, newUser(t).rec(t, 1))
++	e.head()
++	c, _ := e.client()
++	if _, err := c.Refresh(e.now); err != nil {
++		t.Fatal(err)
++	}
++	data, err := os.ReadFile(c.opts.IndexFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := unmarshalState(data, c.f, c.ids, nil); err != nil {
++		t.Fatal(err)
++	}
++	var m map[string]any
++	if err := json.Unmarshal(data, &m); err != nil {
++		t.Fatal(err)
++	}
++	for _, u := range m["users"].(map[string]any) {
++		u.(map[string]any)["hybrid"] = true
++	}
++	b, err := json.Marshal(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := unmarshalState(b, c.f, c.ids, nil); !errors.Is(err, ErrConsistency) {
++		t.Fatalf("user marked hybrid under an Ed25519 pin: %v", err)
++	}
++}
+diff --git a/internal/translog/impl.go b/internal/translog/impl.go
+index ba21c87..c91dfdb 100644
+--- a/internal/translog/impl.go
++++ b/internal/translog/impl.go
+@@ -2,7 +2,6 @@ package translog
+ 
+ import (
+ 	"bytes"
+-	"crypto/ed25519"
+ 	"errors"
+ 	"fmt"
+ 	"os"
+@@ -954,8 +953,10 @@ func (l *fileLog) CheckPlatform(name string, data []byte) error {
+ 	l.mu.Lock()
+ 	defer l.mu.Unlock()
+ 	if hasType(data, keys.PlatformSuccessionSchema) {
++		// Both parts of the key against the pin (Entwurf 2.8): the
++		// Ed25519 key and the ML-DSA-65 key (or its absence).
+ 		if sc, err := keys.DecodePlatformSuccession(data); err == nil {
+-			if k, ok := IdentityKey(l.ids, sc.Gen); ok && !k.Equal(sc.Pub) {
++			if k, ok := IdentitySignerKey(l.ids, sc.Gen); ok && !sameKey(k, sc.Key()) {
+ 				return fmt.Errorf("%w: succession %d names another key than the pin", ErrMismatch, sc.Gen)
+ 			}
+ 		}
+@@ -1204,10 +1205,11 @@ func (l *fileLog) newestHead(logKeys []LogKey) (*Head, error) {
+ 	return l.openHead(size, l.known(logKeys))
+ }
+ 
+-// candidate is a LogKey with the certified key it came from.
++// candidate is a LogKey with the certified key it came from, in its
++// form.
+ type candidate struct {
+ 	key LogKey
+-	pub ed25519.PublicKey
++	pub keys.SignerKey
+ }
+ 
+ // candidates builds the log keys of doc.go "Platform generations" (task
+@@ -1216,17 +1218,30 @@ type candidate struct {
+ // named by a succession (logged, or from platform/ in a chain from the
+ // list), logged or not; and every valid ingest certificate of s, the
+ // state of the tree of the head being opened.
++//
++// Form (3.5 rules 8 and 9, Entwurf 2.8): the identity keys of the chain
++// carry their ML-DSA-65 part; a succession or certificate in platform/
++// whose form is not that of the pin is not taken over, and a hybrid
++// certificate gives only a hybrid verifier (NewLogVerifierFor), never
++// one of its Ed25519 part alone. Otherwise an attacker able to forge
++// Ed25519 signatures could plant an Ed25519 succession or certificate
++// and sign heads.
+ func (l *fileLog) candidates(s *state) []candidate {
+-	idk := map[uint32]ed25519.PublicKey{}
++	hybrid := hybridAnchor(l.ids)
++	idk := map[uint32]keys.SignerKey{}
+ 	for _, id := range l.ids {
+-		idk[id.Gen] = id.Pub
++		idk[id.Gen] = id.Key()
+ 	}
+ 	// Generations above the pinned list: at most MaxIdentities of them
+ 	// (task 11, addendum point 4: an explicit bound instead of one that
+ 	// rests on the successions running out).
+ 	for n, g := 0, uint32(len(l.ids))+1; n < MaxIdentities && g > 1; n, g = n+1, g+1 {
+ 		if sc := s.Succs[g]; sc != nil {
+-			idk[g] = sc.Pub
++			k, err := sc.key()
++			if err != nil || k.IsHybrid() != hybrid {
++				break
++			}
++			idk[g] = k
+ 			continue
+ 		}
+ 		data, err := l.st.ReadPlatformFile(succName(g))
+@@ -1234,19 +1249,23 @@ func (l *fileLog) candidates(s *state) []candidate {
+ 			break
+ 		}
+ 		sc, err := keys.DecodePlatformSuccession(data)
+-		if err != nil || sc.Gen != g || sc.Verify(idk[g-1], g-1) != nil {
++		prev, ok := idk[g-1]
++		if err != nil || !ok || sc.Gen != g || sc.IsHybrid() != hybrid || sc.VerifyBy(prev, g-1) != nil {
+ 			break
+ 		}
+-		idk[g] = sc.Pub
++		idk[g] = sc.Key()
+ 	}
+ 	var out []candidate
+-	add := func(gen uint32, pub ed25519.PublicKey, validFrom int64, issuer uint32) {
++	add := func(gen uint32, pub keys.SignerKey, validFrom int64, issuer uint32) {
++		if pub.IsHybrid() != hybrid {
++			return
++		}
+ 		for _, c := range out {
+-			if c.key.Gen == gen && c.pub.Equal(pub) && c.key.ValidFrom == validFrom {
++			if c.key.Gen == gen && sameKey(c.pub, pub) && c.key.ValidFrom == validFrom {
+ 				return
+ 			}
+ 		}
+-		v, err := NewLogVerifier(pub)
++		v, err := NewLogVerifierFor(pub)
+ 		if err != nil {
+ 			return
+ 		}
+@@ -1263,15 +1282,21 @@ func (l *fileLog) candidates(s *state) []candidate {
+ 				continue
+ 			}
+ 			c, err := keys.DecodePlatformCert(data)
+-			if err != nil || c.Role != keys.RoleIngest || c.Gen != g || idk[c.IdentityGen] == nil || c.Verify(idk[c.IdentityGen]) != nil {
++			if err != nil || c.Role != keys.RoleIngest || c.Gen != g || c.IsHybrid() != hybrid {
+ 				continue
+ 			}
+-			add(c.Gen, c.Pub, c.ValidFrom, c.IdentityGen)
++			ik, ok := idk[c.IdentityGen]
++			if !ok || c.VerifyBy(ik) != nil {
++				continue
++			}
++			add(c.Gen, c.Key(), c.ValidFrom, c.IdentityGen)
+ 		}
+ 	}
+ 	for _, c := range s.Certs {
+ 		if c.Role == uint8(keys.RoleIngest) {
+-			add(c.Gen, ed25519.PublicKey(c.Pub), c.ValidFrom, c.IdentityGen)
++			if k, err := c.key(); err == nil {
++				add(c.Gen, k, c.ValidFrom, c.IdentityGen)
++			}
+ 		}
+ 	}
+ 	return out
+@@ -1283,7 +1308,7 @@ func mergeCandidates(a, b []candidate) []candidate {
+ 	for _, c := range b {
+ 		dup := false
+ 		for _, o := range a {
+-			if o.key.Gen == c.key.Gen && o.pub.Equal(c.pub) && o.key.ValidFrom == c.key.ValidFrom {
++			if o.key.Gen == c.key.Gen && sameKey(o.pub, c.pub) && o.key.ValidFrom == c.key.ValidFrom {
+ 				dup = true
+ 				break
+ 			}
+@@ -1295,6 +1320,13 @@ func mergeCandidates(a, b []candidate) []candidate {
+ 	return out
+ }
+ 
++// sameCertKey reports whether the valid certificate c of the index
++// certifies exactly k (both parts).
++func sameCertKey(c *certState, k keys.SignerKey) bool {
++	ck, err := c.key()
++	return err == nil && sameKey(ck, k)
++}
++
+ // judge sets Logged, Until, Revoked and RevokedAt of every candidate
+ // from the state s of the tree of the head being checked and the pin's
+ // revocation list (doc.go "Platform generations"), and for a logged one
+@@ -1306,7 +1338,7 @@ func judge(s *state, cands []candidate) []LogKey {
+ 	for _, c := range cands {
+ 		k := c.key
+ 		lc := s.Certs[certName(keys.RoleIngest, k.Gen)]
+-		k.Logged = lc != nil && bytes.Equal(lc.Pub, c.pub) && lc.ValidFrom == k.ValidFrom
++		k.Logged = lc != nil && sameCertKey(lc, c.pub) && lc.ValidFrom == k.ValidFrom
+ 		if k.Logged {
+ 			k.IdentityGen = lc.IdentityGen
+ 		}
+diff --git a/internal/translog/operator.go b/internal/translog/operator.go
+index f979486..4b8cfd4 100644
+--- a/internal/translog/operator.go
++++ b/internal/translog/operator.go
+@@ -2,7 +2,6 @@ package translog
+ 
+ import (
+ 	"bytes"
+-	"crypto/ed25519"
+ 	"crypto/sha256"
+ 	"encoding/base64"
+ 	"errors"
+@@ -110,13 +109,21 @@ func (e *InvalidEntriesError) Unwrap() error {
+ // certificate; doc.go "Platform generations"). For the operator s is
+ // the committed tree, which may be larger than the head being judged:
+ // a certificate at or above size is not in the tree of that head.
++// The verifier has the form of the certificate (NewLogVerifierFor): a
++// hybrid certificate gives only a hybrid verifier (3.5 rule 8), and a
++// certificate of another form than the pin gives none (admitCert never
++// admits one; rule 9).
+ func logKeysOf(s *state, size int64) []LogKey {
+ 	var out []LogKey
+ 	for _, c := range s.Certs {
+ 		if c.Role != uint8(keys.RoleIngest) || c.Index >= size {
+ 			continue
+ 		}
+-		v, err := NewLogVerifier(ed25519.PublicKey(c.Pub))
++		ck, err := c.key()
++		if err != nil || ck.IsHybrid() != s.hybrid() {
++			continue
++		}
++		v, err := NewLogVerifierFor(ck)
+ 		if err != nil {
+ 			continue
+ 		}
+@@ -288,10 +295,12 @@ func (r *headReader) revokedCerts() []note.Verifier {
+ 		}
+ 		_, obj, err := decodeEntry(data, x.Index)
+ 		c, ok := obj.(*keys.PlatformCert)
+-		if err != nil || !ok || c.Role != keys.RoleIngest {
++		// Only a certificate in the form of the pin, with a verifier of
++		// its full key (3.5 rules 8 and 9).
++		if err != nil || !ok || c.Role != keys.RoleIngest || c.IsHybrid() != r.s.hybrid() {
+ 			continue
+ 		}
+-		if v, err := NewLogVerifier(ed25519.PublicKey(c.Pub)); err == nil {
++		if v, err := NewLogVerifierFor(c.Key()); err == nil {
+ 			r.revoked = append(r.revoked, v)
+ 		}
+ 	}
+diff --git a/internal/translog/revoke21a_test.go b/internal/translog/revoke21a_test.go
+index 3111fcc..9df6ee6 100644
+--- a/internal/translog/revoke21a_test.go
++++ b/internal/translog/revoke21a_test.go
+@@ -676,7 +676,8 @@ func TestInvalidEntriesErrorRevoked(t *testing.T) {
+ // TestPinSizeWithRevoked measures the largest pin with field 7 through
+ // store.PlatformPin (TestPinSize measures the proposal's schema): with
+ // MaxIdentities generations, MaxWitnesses witnesses, an origin of
+-// MaxOrigin bytes and MaxRevoked revocations it stays below MaxPinFile
++// MaxOrigin bytes and MaxRevoked revocations it stays below
++// MaxPinFileEd25519 (the limit of a pin without ML-DSA keys)
+ // and decodes again byte for byte.
+ func TestPinSizeWithRevoked(t *testing.T) {
+ 	list := testIdentities(t, MaxIdentities)
+@@ -700,9 +701,9 @@ func TestPinSizeWithRevoked(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	t.Logf("largest pin with field 7: %d bytes; read limit %d", len(enc), MaxPinFile)
+-	if len(enc) > MaxPinFile {
+-		t.Fatalf("pin of %d bytes exceeds MaxPinFile", len(enc))
++	t.Logf("largest pin with field 7: %d bytes; limit without ML-DSA keys %d", len(enc), MaxPinFileEd25519)
++	if len(enc) > MaxPinFileEd25519 {
++		t.Fatalf("pin of %d bytes exceeds MaxPinFileEd25519", len(enc))
+ 	}
+ 	d, err := store.DecodePlatformPin(enc)
+ 	if err != nil {
+diff --git a/internal/translog/state.go b/internal/translog/state.go
+index e4dbf6f..0807984 100644
+--- a/internal/translog/state.go
++++ b/internal/translog/state.go
+@@ -3,6 +3,7 @@ package translog
+ import (
+ 	"bytes"
+ 	"crypto/ed25519"
++	"crypto/mldsa"
+ 	"crypto/sha256"
+ 	"encoding/binary"
+ 	"encoding/json"
+@@ -14,6 +15,7 @@ import (
+ 
+ 	"golang.org/x/mod/sumdb/tlog"
+ 
++	"github.com/tim-riep/go-mail/internal/envelope"
+ 	"github.com/tim-riep/go-mail/internal/keys"
+ 	"github.com/tim-riep/go-mail/internal/store"
+ )
+@@ -62,10 +64,32 @@ type ref struct {
+ 	Seq   int64     `json:"seq"`
+ }
+ 
++// userState is a user of the log. Hybrid is set exactly for a hybrid
++// user (user.rec field 5, 2.2): then RootMLDSA is its ML-DSA-65 root and
++// IdentsMLDSA holds the ML-DSA-65 identity key of every generation
++// (field 8 of user-gen); otherwise both are empty. Under a hybrid pin
++// every user is hybrid, under another pin none is (3.5 rule 9).
+ type userState struct {
+-	Root   []byte      `json:"root"`
+-	Idents [][]byte    `json:"idents"` // identity key of generation g at g-1
+-	Certs  []tlog.Hash `json:"certs"`  // SHA-256 of the encoding of certificate g at g-1
++	Root        []byte      `json:"root"`
++	Idents      [][]byte    `json:"idents"` // identity key of generation g at g-1
++	Certs       []tlog.Hash `json:"certs"`  // SHA-256 of the encoding of certificate g at g-1
++	Hybrid      bool        `json:"hybrid,omitempty"`
++	RootMLDSA   []byte      `json:"root_mldsa,omitempty"`
++	IdentsMLDSA [][]byte    `json:"idents_mldsa,omitempty"` // ML-DSA-65 identity key of generation g at g-1
++}
++
++// identity returns the identity key of generation g of u in its form.
++func (u *userState) identity(g uint32) (keys.SignerKey, error) {
++	k := keys.SignerKey{Ed25519: ed25519.PublicKey(u.Idents[g-1])}
++	if !u.Hybrid {
++		return k, nil
++	}
++	ml, err := parseMLDSA(u.IdentsMLDSA[g-1])
++	if err != nil {
++		return keys.SignerKey{}, err
++	}
++	k.MLDSA = ml
++	return k, nil
+ }
+ 
+ type addrState struct {
+@@ -74,6 +98,8 @@ type addrState struct {
+ 	Index     int64  `json:"i"`
+ }
+ 
++// certState is a valid platform certificate; PubMLDSA is the ML-DSA-65
++// key of a hybrid certificate (field 7), empty otherwise.
+ type certState struct {
+ 	Role        uint8  `json:"role"`
+ 	Gen         uint32 `json:"gen"`
+@@ -81,12 +107,59 @@ type certState struct {
+ 	IdentityGen uint32 `json:"identity_gen"`
+ 	ValidFrom   int64  `json:"valid_from"`
+ 	Index       int64  `json:"i"`
++	PubMLDSA    []byte `json:"pub_mldsa,omitempty"`
+ }
+ 
++// key returns the certified key in its form; an ML-DSA key that does
++// not parse is errIndex (checkStructure checked its length).
++func (c *certState) key() (keys.SignerKey, error) { return stateKey(c.Pub, c.PubMLDSA) }
++
++// succState is a valid succession of the platform identity; PubMLDSA is
++// the ML-DSA-65 key of a hybrid successor (field 5), empty otherwise.
+ type succState struct {
+ 	Pub       []byte `json:"pub"`
+ 	ValidFrom int64  `json:"valid_from"`
+ 	Index     int64  `json:"i"`
++	PubMLDSA  []byte `json:"pub_mldsa,omitempty"`
++}
++
++// key returns the identity key of the successor in its form.
++func (c *succState) key() (keys.SignerKey, error) { return stateKey(c.Pub, c.PubMLDSA) }
++
++// stateKey builds the key of a certificate or succession of the index:
++// Ed25519 alone without ML-DSA part, hybrid with it.
++func stateKey(ed, ml []byte) (keys.SignerKey, error) {
++	k := keys.SignerKey{Ed25519: ed25519.PublicKey(ed)}
++	if len(ml) == 0 {
++		return k, nil
++	}
++	pk, err := parseMLDSA(ml)
++	if err != nil {
++		return keys.SignerKey{}, err
++	}
++	k.MLDSA = pk
++	return k, nil
++}
++
++// parseMLDSA parses an ML-DSA-65 key the index recorded.
++func parseMLDSA(b []byte) (*mldsa.PublicKey, error) {
++	if len(b) != keys.MLDSAPublicKeySize {
++		return nil, fmt.Errorf("%w: ML-DSA key has %d bytes", errIndex, len(b))
++	}
++	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), b)
++	if err != nil {
++		return nil, fmt.Errorf("%w: ML-DSA key", errIndex)
++	}
++	return pk, nil
++}
++
++// mldsaBytes returns a copy of the encoding of an optional ML-DSA key
++// (nil for none).
++func mldsaBytes(pk *mldsa.PublicKey) []byte {
++	if pk == nil {
++		return nil
++	}
++	return pk.Bytes()
+ }
+ 
+ // InvalidEntry is an entry of the tree that failed the validity rules
+@@ -99,7 +172,11 @@ type InvalidEntry struct {
+ 	Class string `json:"err"`
+ }
+ 
+-const stateVersion = 1
++// stateVersion is the version of the audit index. Version 2 (task 60,
++// P3b) adds the ML-DSA-65 keys of hybrid users, certificates and
++// successions; an index of another version is rebuilt from entry 0
++// (checkStructure, Entwurf 2.10 "Prüfindex des Clients").
++const stateVersion = 2
+ 
+ // errIndex marks an inconsistency that comes from the state itself, not
+ // from the log: a key that the state records for an entry the entry
+@@ -119,7 +196,13 @@ const MaxIndexFile = 256 << 20
+ // revoked generations the hash is the one of the identity list alone, as
+ // before D93, so that an index built for a pin without field 7 stays
+ // valid; with them a separator with the count follows, and each element
+-// with its four components at fixed width.
++// with its four components at fixed width. For a hybrid pin (version
++// 1.5, 2.7 "Fingerabdruck des Pins", D98) the separator
++// "\x00gomail/v1/translog-anchor-mldsa\x00" and the ML-DSA-65 keys of the
++// identities follow after that, in the order of the list, each at its
++// fixed length of 1,952 bytes. A pin that is not hybrid keeps its
++// fingerprint; two pins that differ only in the ML-DSA keys or in the
++// form have different ones.
+ func anchorHash(ids []Identity, rev []Revoked) tlog.Hash {
+ 	h := sha256.New()
+ 	h.Write([]byte("gomail/v1/translog-anchor\x00"))
+@@ -140,6 +223,15 @@ func anchorHash(ids []Identity, rev []Revoked) tlog.Hash {
+ 			h.Write(b)
+ 		}
+ 	}
++	if hybridAnchor(ids) {
++		h.Write([]byte("\x00gomail/v1/translog-anchor-mldsa\x00"))
++		for _, id := range ids {
++			// CheckIdentities guarantees a key of fixed length for
++			// every element of a hybrid list; a missing one would
++			// change the fingerprint as well.
++			h.Write(mldsaBytes(id.PubMLDSA))
++		}
++	}
+ 	var out tlog.Hash
+ 	copy(out[:], h.Sum(nil))
+ 	return out
+@@ -195,6 +287,7 @@ func (s *state) clone() *state {
+ 		u := *v
+ 		u.Idents = append([][]byte(nil), v.Idents...)
+ 		u.Certs = append([]tlog.Hash(nil), v.Certs...)
++		u.IdentsMLDSA = append([][]byte(nil), v.IdentsMLDSA...)
+ 		c.Users[k] = &u
+ 	}
+ 	for k, v := range s.Epochs {
+@@ -235,6 +328,9 @@ func unmarshalState(data []byte, f *files, ids []Identity, rev []Revoked) (*stat
+ 		// (store.JSONError).
+ 		return nil, fmt.Errorf("%w: audit index: %s", ErrConsistency, store.JSONError(data, err))
+ 	}
++	// The anchor first: checkStructure checks the form of every user,
++	// certificate and succession against the form of the pin.
++	s.ids = ids
+ 	if err := s.checkStructure(); err != nil {
+ 		return nil, err
+ 	}
+@@ -243,7 +339,12 @@ func unmarshalState(data []byte, f *files, ids []Identity, rev []Revoked) (*stat
+ 	return s, nil
+ }
+ 
++// checkStructure checks the structure of the index. Every user,
++// certificate and succession has the form of the pin it is read for
++// (s.ids; 3.5 rule 9), with ML-DSA keys of their fixed length exactly in
++// the hybrid form.
+ func (s *state) checkStructure() error {
++	hybrid := s.hybrid()
+ 	bad := func(what string) error { return fmt.Errorf("%w: audit index: %s", ErrConsistency, what) }
+ 	if s.Version != stateVersion {
+ 		return bad("version")
+@@ -271,6 +372,18 @@ func (s *state) checkStructure() error {
+ 				return bad("user key")
+ 			}
+ 		}
++		if u.Hybrid != hybrid {
++			return bad("user form")
++		}
++		if hybrid && (len(u.RootMLDSA) != keys.MLDSAPublicKeySize || len(u.IdentsMLDSA) != len(u.Idents)) ||
++			!hybrid && (u.RootMLDSA != nil || u.IdentsMLDSA != nil) {
++			return bad("user ML-DSA keys")
++		}
++		for _, k := range u.IdentsMLDSA {
++			if len(k) != keys.MLDSAPublicKeySize {
++				return bad("user ML-DSA key")
++			}
++		}
+ 	}
+ 	for id, n := range s.Epochs {
+ 		if _, err := store.ParseID(id); err != nil || n == 0 {
+@@ -289,12 +402,13 @@ func (s *state) checkStructure() error {
+ 	}
+ 	for name, c := range s.Certs {
+ 		if c == nil || len(c.Pub) != ed25519.PublicKeySize || c.Gen == 0 || c.IdentityGen == 0 || !in(c.Index) ||
+-			(c.Role != uint8(keys.RoleAdmin) && c.Role != uint8(keys.RoleIngest)) || certName(keys.Role(c.Role), c.Gen) != name {
++			(c.Role != uint8(keys.RoleAdmin) && c.Role != uint8(keys.RoleIngest)) || certName(keys.Role(c.Role), c.Gen) != name ||
++			!formLen(c.PubMLDSA, hybrid) {
+ 			return bad("certificate")
+ 		}
+ 	}
+ 	for g, c := range s.Succs {
+-		if c == nil || g < 2 || len(c.Pub) != ed25519.PublicKeySize || !in(c.Index) {
++		if c == nil || g < 2 || len(c.Pub) != ed25519.PublicKeySize || !in(c.Index) || !formLen(c.PubMLDSA, hybrid) {
+ 			return bad("succession")
+ 		}
+ 	}
+@@ -306,6 +420,16 @@ func (s *state) checkStructure() error {
+ 	return s.checkKeys()
+ }
+ 
++// formLen reports whether the optional ML-DSA key ml of the index has the
++// form hybrid: absent for the Ed25519 form, keys.MLDSAPublicKeySize bytes
++// for the hybrid one.
++func formLen(ml []byte, hybrid bool) bool {
++	if hybrid {
++		return len(ml) == keys.MLDSAPublicKeySize
++	}
++	return ml == nil
++}
++
+ // checkKeys checks that Valid holds exactly the keys that Users, Epochs,
+ // Addresses, Certs and Succs derive from the valid entries, with the same
+ // indices, and that no index is recorded twice (task 07b finding 5: a
+@@ -494,18 +618,21 @@ func (s *state) replay(index int64, data []byte) error {
+ 	return err
+ }
+ 
+-// errHybridUser is the text of the rejection of a hybrid user.rec.
+-const errHybridUser = "hybrid users are not supported yet"
++// hybrid reports whether s is judged against a hybrid pin (3.5 rule 9).
++func (s *state) hybrid() bool { return hybridAnchor(s.ids) }
+ 
+ func (s *state) admitUser(u *store.User) (func(int64), error) {
+-	// store.DecodeUser reads hybrid user.rec (field 5, PLAN 2.2, 3.8)
+-	// since task 59 (P3), but the log does not yet bind field 5 to the
+-	// pin and to the first entry of the user (3.5 rule 9) and keeps only
+-	// the Ed25519 identity keys. Until task P3b builds that, every
+-	// user.rec with field 5 is invalid (fail closed in every
+-	// intermediate state, PLAN 17 Vorgabe 4). P3b replaces this check.
+-	if u.IsHybrid() {
+-		return nil, fmt.Errorf("%w: %s", ErrEntry, errHybridUser)
++	// 3.5 rule 9: the log of a platform with hybrid pin admits only
++	// hybrid users (field 5), the log of one with another pin only users
++	// without field 5. store.DecodeUser has bound the form of every
++	// generation to field 5 (3.8); it is checked again here.
++	if u.IsHybrid() != s.hybrid() {
++		return nil, fmt.Errorf("%w: %s user under %s pin", ErrForm, formWord(u.IsHybrid()), formWord(s.hybrid()))
++	}
++	for _, c := range u.Generations {
++		if c.IsHybrid() != u.IsHybrid() {
++			return nil, fmt.Errorf("%w: generation %d not in the form of the user", ErrForm, c.Gen)
++		}
+ 	}
+ 	id := u.ID.String()
+ 	n := len(u.Generations)
+@@ -531,10 +658,15 @@ func (s *state) admitUser(u *store.User) (func(int64), error) {
+ 		certs[i] = sha256.Sum256(b)
+ 	}
+ 	if us != nil {
+-		// Binds ID and root (S16): every later entry extends the first.
++		// Binds ID and root (S16): every later entry extends the first,
++		// with the same Ed25519 root and the same field 5 (2.2: field 5
++		// never changes).
+ 		if !bytes.Equal(us.Root, u.RootPub) {
+ 			return nil, fmt.Errorf("%w: user entry names another root key", ErrOrder)
+ 		}
++		if us.Hybrid != u.IsHybrid() || !bytes.Equal(us.RootMLDSA, mldsaBytes(u.RootMLDSAPub)) {
++			return nil, fmt.Errorf("%w: user entry names another ML-DSA root key", ErrOrder)
++		}
+ 		for i := 0; i < have; i++ {
+ 			if certs[i] != us.Certs[i] {
+ 				return nil, fmt.Errorf("%w: user entry changes generation %d", ErrOrder, i+1)
+@@ -546,6 +678,13 @@ func (s *state) admitUser(u *store.User) (func(int64), error) {
+ 		for _, c := range u.Generations {
+ 			ns.Idents = append(ns.Idents, append([]byte(nil), c.IdentityPub...))
+ 		}
++		if u.IsHybrid() {
++			ns.Hybrid = true
++			ns.RootMLDSA = u.RootMLDSAPub.Bytes()
++			for _, c := range u.Generations {
++				ns.IdentsMLDSA = append(ns.IdentsMLDSA, c.IdentityMLDSAPub.Bytes())
++			}
++		}
+ 		s.Users[id] = ns
+ 	}, nil
+ }
+@@ -595,6 +734,14 @@ func (s *state) admitEpoch(e *store.Epoch, content []byte) (func(int64), func(),
+ 	case e.Number > have+1:
+ 		return nil, nil, fmt.Errorf("%w: epoch %d of the mailbox is not logged", ErrPrerequisite, e.Number-1)
+ 	}
++	// 3.5 rule 9: the suite (field 5) equals the suite of the form of
++	// the pin, before anything else of the entry is used (Entwurf 2.5,
++	// 2.8). On log level rule 9 suffices: the members need not be
++	// logged (rules 5 and 6 follow for every logged member, whose form is
++	// that of the pin).
++	if want := suiteOfForm(s.hybrid()); e.Suite != want {
++		return nil, nil, fmt.Errorf("%w: epoch %d of suite %d under %s pin", ErrForm, e.Number, e.Suite, formWord(s.hybrid()))
++	}
+ 	us := s.Users[e.SignerID.String()]
+ 	if us == nil || uint64(len(us.Idents)) < uint64(e.SignerGen) {
+ 		return nil, nil, fmt.Errorf("%w: generation %d", ErrUnloggedSigner, e.SignerGen)
+@@ -603,15 +750,25 @@ func (s *state) admitEpoch(e *store.Epoch, content []byte) (func(int64), func(),
+ 		// 2.2 rule 4: revoked before this entry.
+ 		return nil, nil, fmt.Errorf("%w: signer generation %d was revoked before", ErrOrder, e.SignerGen)
+ 	}
+-	if err := e.VerifySignature(us.Idents[e.SignerGen-1]); err != nil {
+-		return nil, nil, fmt.Errorf("%w: epoch signature: %v", ErrOrder, err)
++	// Rule 8: the signer has the form of the suite (and of the pin);
++	// the signature is checked in the form of the signer's key from the
++	// logged user entry, never by its length.
++	if us.Hybrid != s.hybrid() {
++		return nil, nil, fmt.Errorf("%w: signer of epoch %d not in the form of its suite", ErrForm, e.Number)
++	}
++	signer, err := us.identity(e.SignerGen)
++	if err != nil {
++		return nil, nil, err
++	}
++	if err := e.VerifySignatureBy(signer); err != nil {
++		return nil, nil, fmt.Errorf("%w: epoch signature: %w", ErrOrder, err)
+ 	}
+ 	c, err := s.chain(e.MailboxID)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+ 	if err := c.Add(e, content); err != nil {
+-		return nil, nil, fmt.Errorf("%w: %v", ErrOrder, err)
++		return nil, nil, fmt.Errorf("%w: %w", ErrOrder, err)
+ 	}
+ 	// The chain now holds e; abort forgets the cached chain.
+ 	return func(int64) { s.Epochs[mid] = e.Number }, func() { delete(s.chains, mid) }, nil
+@@ -644,8 +801,19 @@ func (s *state) admitAddress(a *store.AddressAssignment) (func(int64), error) {
+ 	if adminSuperseded(s, a.AdminGen, a.ValidFrom) {
+ 		return nil, fmt.Errorf("%w: assignment of admin generation %d dated after its successor's valid_from", ErrOrder, a.AdminGen)
+ 	}
+-	if err := a.Verify(c.Pub); err != nil {
+-		return nil, fmt.Errorf("%w: admin signature", ErrOrder)
++	// Rule 8 with the full key of the logged certificate (Ed25519 and,
++	// under a hybrid pin, ML-DSA-65): a hybrid admin key accepts only a
++	// hybrid signature, never an Ed25519 signature of its Ed25519 part
++	// (task 59 review 1, H1).
++	k, err := c.key()
++	if err != nil {
++		return nil, err
++	}
++	if k.IsHybrid() != s.hybrid() {
++		return nil, fmt.Errorf("%w: admin certificate %d not in the form of the pin", ErrForm, a.AdminGen)
++	}
++	if err := a.VerifyBy(k); err != nil {
++		return nil, fmt.Errorf("%w: admin signature: %w", ErrOrder, err)
+ 	}
+ 	return func(index int64) {
+ 		s.Addresses[sub] = append(s.Addresses[sub], addrState{ValidFrom: a.ValidFrom, Mailbox: a.MailboxID.String(), Index: index})
+@@ -665,16 +833,17 @@ func adminSuperseded(s *state, gen uint32, validFrom int64) bool {
+ 	return next != nil && validFrom >= next.ValidFrom
+ }
+ 
+-// identityKey returns the key of identity generation gen: from the
+-// anchor's list, else from a valid succession (ErrPrerequisite).
+-func (s *state) identityKey(gen uint32) (ed25519.PublicKey, error) {
+-	if k, ok := IdentityKey(s.ids, gen); ok {
++// identityKey returns the full key of identity generation gen in its
++// form (Ed25519, and ML-DSA-65 under a hybrid pin): from the anchor's
++// list, else from a valid succession (ErrPrerequisite).
++func (s *state) identityKey(gen uint32) (keys.SignerKey, error) {
++	if k, ok := IdentitySignerKey(s.ids, gen); ok {
+ 		return k, nil
+ 	}
+ 	if sc := s.Succs[gen]; sc != nil {
+-		return sc.Pub, nil
++		return sc.key()
+ 	}
+-	return nil, fmt.Errorf("%w: identity generation %d is neither pinned nor logged", ErrPrerequisite, gen)
++	return keys.SignerKey{}, fmt.Errorf("%w: identity generation %d is neither pinned nor logged", ErrPrerequisite, gen)
+ }
+ 
+ func (s *state) admitCert(c *keys.PlatformCert) (func(int64), error) {
+@@ -690,16 +859,21 @@ func (s *state) admitCert(c *keys.PlatformCert) (func(int64), error) {
+ 	if c.Gen > 1 && s.Certs[certName(c.Role, c.Gen-1)] == nil {
+ 		return nil, fmt.Errorf("%w: certificate of generation %d is not logged", ErrPrerequisite, c.Gen-1)
+ 	}
++	// 3.5 rule 9: the form of the platform never changes; a certificate
++	// has the form of the pin (and of its issuer, VerifyBy).
++	if c.IsHybrid() != s.hybrid() {
++		return nil, fmt.Errorf("%w: %s certificate under %s pin", ErrForm, formWord(c.IsHybrid()), formWord(s.hybrid()))
++	}
+ 	k, err := s.identityKey(c.IdentityGen)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if err := c.Verify(k); err != nil {
+-		return nil, fmt.Errorf("%w: certificate signature", ErrOrder)
++	if err := c.VerifyBy(k); err != nil {
++		return nil, fmt.Errorf("%w: certificate signature: %w", ErrOrder, err)
+ 	}
+ 	return func(index int64) {
+ 		s.Certs[certName(c.Role, c.Gen)] = &certState{Role: uint8(c.Role), Gen: c.Gen, Pub: append([]byte(nil), c.Pub...),
+-			IdentityGen: c.IdentityGen, ValidFrom: c.ValidFrom, Index: index}
++			IdentityGen: c.IdentityGen, ValidFrom: c.ValidFrom, Index: index, PubMLDSA: mldsaBytes(c.PubMLDSA)}
+ 	}, nil
+ }
+ 
+@@ -713,17 +887,41 @@ func (s *state) admitSucc(sc *keys.PlatformSuccession) (func(int64), error) {
+ 	if RevokedAtIndex(s.rev, store.KeyRoleIdentity, sc.Gen, s.Size) {
+ 		return nil, fmt.Errorf("%w: succession to revoked identity generation %d", ErrRevoked, sc.Gen)
+ 	}
++	// 3.5 rule 9: an identity names only a successor of its own form,
++	// which is the form of the pin.
++	if sc.IsHybrid() != s.hybrid() {
++		return nil, fmt.Errorf("%w: %s succession under %s pin", ErrForm, formWord(sc.IsHybrid()), formWord(s.hybrid()))
++	}
+ 	prev, err := s.identityKey(sc.Gen - 1)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if err := sc.Verify(prev, sc.Gen-1); err != nil {
+-		return nil, fmt.Errorf("%w: succession signature", ErrOrder)
++	if err := sc.VerifyBy(prev, sc.Gen-1); err != nil {
++		return nil, fmt.Errorf("%w: succession signature: %w", ErrOrder, err)
+ 	}
+-	if k, ok := IdentityKey(s.ids, sc.Gen); ok && !k.Equal(sc.Pub) {
++	// A pinned generation: the succession names exactly the pin's key,
++	// in the Ed25519 and in the ML-DSA-65 part.
++	if k, ok := IdentitySignerKey(s.ids, sc.Gen); ok && !sameKey(k, sc.Key()) {
+ 		return nil, fmt.Errorf("%w: succession %d names another key than the pin", ErrMismatch, sc.Gen)
+ 	}
+ 	return func(index int64) {
+-		s.Succs[sc.Gen] = &succState{Pub: append([]byte(nil), sc.Pub...), ValidFrom: sc.ValidFrom, Index: index}
++		s.Succs[sc.Gen] = &succState{Pub: append([]byte(nil), sc.Pub...), ValidFrom: sc.ValidFrom, Index: index, PubMLDSA: mldsaBytes(sc.PubMLDSA)}
+ 	}, nil
+ }
++
++// formWord names a form in messages.
++func formWord(hybrid bool) string {
++	if hybrid {
++		return "hybrid"
++	}
++	return "Ed25519"
++}
++
++// suiteOfForm is the suite of every epoch on a platform of the given
++// form (3.5 rule 9): suite 2 under a hybrid pin, suite 1 otherwise.
++func suiteOfForm(hybrid bool) envelope.Suite {
++	if hybrid {
++		return envelope.Suite2
++	}
++	return envelope.Suite1
++}
+diff --git a/internal/translog/verifier.go b/internal/translog/verifier.go
+index ff7bc8a..2513a21 100644
+--- a/internal/translog/verifier.go
++++ b/internal/translog/verifier.go
+@@ -3,6 +3,7 @@ package translog
+ import (
+ 	"bytes"
+ 	"crypto/ed25519"
++	"crypto/mldsa"
+ 	"errors"
+ 	"fmt"
+ 	"time"
+@@ -10,6 +11,7 @@ import (
+ 	"golang.org/x/mod/sumdb/note"
+ 	"golang.org/x/mod/sumdb/tlog"
+ 
++	"github.com/tim-riep/go-mail/internal/keys"
+ 	"github.com/tim-riep/go-mail/internal/store"
+ )
+ 
+@@ -125,6 +127,22 @@ var (
+ // It wraps ErrOrder: no later entry can repair it.
+ var ErrRevoked = fmt.Errorf("%w: platform generation revoked by the pin", ErrOrder)
+ 
++// ErrForm: the entry is not in the form of the pin (3.5 rules 8 and 9,
++// D98): under a hybrid pin a user without ML-DSA root (field 5), an
++// epoch of suite 1, a certificate or succession without ML-DSA key;
++// under a pin that is not hybrid the hybrid counterparts; an epoch whose
++// signer is not in the form of its suite. The form of a platform never
++// changes, so no later entry can repair it: it wraps ErrOrder (class
++// "order").
++var ErrForm = fmt.Errorf("%w: entry not in the form of the pin", ErrOrder)
++
++// ErrHybridWitness: a witness entry (of a pin or of witnesses.rec) with
++// an ML-DSA key. Until hybrid cosignatures can be verified (task P6,
++// Entwurf 2.10 "Zwischenstand bis P6", O13), NewWitnessEntryVerifier
++// refuses it, so that no Ed25519 cosignature ever counts for a hybrid
++// witness. It wraps ErrWitness.
++var ErrHybridWitness = fmt.Errorf("%w: hybrid witnesses are not supported yet", ErrWitness)
++
+ // ErrRevokedHead: a file heads/<size>.sig holds a head of this log and
+ // size whose log signature verifies only with an ingest generation that
+ // the pin revokes for it (field 7, D93): an ingest certificate that is
+@@ -272,10 +290,12 @@ func revokedSince(list []Revoked, role uint8, gen, issuer uint32) (bool, int64)
+ // revocation list (pin field 7) of a decoded pin in the form of Verifier
+ // and Options. The pin passed store.DecodePlatformPin or Encode, whose
+ // rules equal CheckIdentities and CheckRevoked; the slices are copies.
++// The ML-DSA key of a hybrid identity (field 3 of field 8) is carried
++// over, so that the anchor keeps the form of the pin.
+ func AnchorFromPin(p *store.PlatformPin) ([]Identity, []Revoked) {
+ 	ids := make([]Identity, 0, len(p.Identities))
+ 	for _, id := range p.Identities {
+-		ids = append(ids, Identity{Gen: id.Gen, Pub: append(ed25519.PublicKey(nil), id.Pub...)})
++		ids = append(ids, Identity{Gen: id.Gen, Pub: append(ed25519.PublicKey(nil), id.Pub...), PubMLDSA: id.PubMLDSA})
+ 	}
+ 	var rev []Revoked
+ 	for _, r := range p.Revoked {
+@@ -287,10 +307,32 @@ func AnchorFromPin(p *store.PlatformPin) ([]Identity, []Revoked) {
+ // Identity is a platform identity generation and its public key: the
+ // anchor against which platform certificates and successions in the log
+ // are validated (doc.go "Validity rules"). For a client it comes from
+-// the pin, never from the data directory.
++// the pin, never from the data directory. PubMLDSA is the ML-DSA-65 key
++// of a hybrid identity (pin field 3 of field 8, field 9 for the current
++// one), nil otherwise (version 1.5, additive).
+ type Identity struct {
+-	Gen uint32
+-	Pub ed25519.PublicKey
++	Gen      uint32
++	Pub      ed25519.PublicKey
++	PubMLDSA *mldsa.PublicKey
++}
++
++// Key returns the identity key in its form: hybrid with PubMLDSA,
++// Ed25519 alone otherwise.
++func (id Identity) Key() keys.SignerKey {
++	return keys.SignerKey{Ed25519: id.Pub, MLDSA: id.PubMLDSA}
++}
++
++// hybridAnchor reports whether the identity list ids is the one of a
++// hybrid pin. A list that passed CheckIdentities is hybrid entirely or
++// not at all, so its last element decides.
++func hybridAnchor(ids []Identity) bool {
++	return len(ids) > 0 && ids[len(ids)-1].PubMLDSA != nil
++}
++
++// sameKey reports whether a and b are the same key in the same form:
++// equal Ed25519 parts and both without ML-DSA part or with equal ones.
++func sameKey(a, b keys.SignerKey) bool {
++	return bytes.Equal(a.Ed25519, b.Ed25519) && len(a.Ed25519) == ed25519.PublicKeySize && store.SameMLDSAPub(a.MLDSA, b.MLDSA)
+ }
+ 
+ // MaxIdentities is the longest identity list of a pin (field 8). Reading:
+@@ -303,13 +345,20 @@ type Identity struct {
+ // MaxPinFile.
+ const MaxIdentities = 256
+ 
+-// MaxPinFile is the read limit for identity-<gen>.pin (task 07:
+-// store.ReadFileLimited with this limit wherever a pin is read, client
+-// and server). It covers the largest pin, about 23 KiB with
+-// MaxIdentities generations, MaxWitnesses witnesses and an origin of
+-// MaxOrigin bytes, and about 61 KiB with MaxRevoked elements in field 7
+-// besides (TestPinSize).
+-const MaxPinFile = 64 << 10
++// MaxPinFile is the read limit for identity-<gen>.pin in either form
++// (task 07: store.ReadFileLimited with this limit wherever a pin is
++// read, client and server; version 1.5: 640 KiB, 3.8). A pin carries its
++// form itself, so every pin is read with the limit of the hybrid form:
++// the largest hybrid pin, with MaxIdentities generations, MaxWitnesses
++// witnesses, MaxRevoked elements in field 7 and an origin of MaxOrigin
++// bytes, takes 596,525 bytes (TestPinSize).
++const MaxPinFile = 640 << 10
++
++// MaxPinFileEd25519 is the limit of a pin that is not hybrid, checked
++// after decoding (store.DecodePlatformPin, 3.8): the limit it had before
++// version 1.5. The largest such pin takes about 23 KiB, and about 61 KiB
++// with MaxRevoked elements in field 7 besides (TestPinSize).
++const MaxPinFileEd25519 = 64 << 10
+ 
+ // MaxRevoked is the most elements pin field 7 may hold (D93 (1), doc.go
+ // "Pin", task 07 finding Q10 (1); store.MaxPinRevoked). With MaxRevoked
+@@ -323,11 +372,15 @@ const MaxRevoked = 2 * MaxIdentities
+ // "Pin", task 03c finding 3): 1 to MaxIdentities elements with the
+ // generations 1, 2, ... in this order, every key of ed25519.PublicKeySize
+ // bytes and distinct from the others, and the last element equal to
+-// current (pin fields 1 and 2). Errors wrap ErrPin.
++// current (pin fields 1 and 2). The list has the form of current (3.5
++// rule 9, 3.8): with current.PubMLDSA set (pin field 9) every element
++// carries a distinct ML-DSA-65 key and the last one equals field 9;
++// without it no element carries one. Errors wrap ErrPin.
+ func CheckIdentities(list []Identity, current Identity) error {
+ 	if len(list) == 0 || len(list) > MaxIdentities {
+ 		return fmt.Errorf("%w: identity list has %d generations", ErrPin, len(list))
+ 	}
++	hybrid := current.PubMLDSA != nil
+ 	for i, id := range list {
+ 		if id.Gen != uint32(i+1) {
+ 			return fmt.Errorf("%w: identity generations must run from 1 without gaps", ErrPin)
+@@ -335,28 +388,49 @@ func CheckIdentities(list []Identity, current Identity) error {
+ 		if len(id.Pub) != ed25519.PublicKeySize {
+ 			return fmt.Errorf("%w: identity key has wrong length", ErrPin)
+ 		}
++		if (id.PubMLDSA != nil) != hybrid {
++			return fmt.Errorf("%w: %w: identity generation %d is not in the form of the pin", ErrPin, keys.ErrForm, id.Gen)
++		}
++		if hybrid && len(id.PubMLDSA.Bytes()) != keys.MLDSAPublicKeySize {
++			return fmt.Errorf("%w: identity ML-DSA key has wrong length", ErrPin)
++		}
+ 		for _, o := range list[:i] {
+-			if bytes.Equal(o.Pub, id.Pub) {
++			if bytes.Equal(o.Pub, id.Pub) || hybrid && o.PubMLDSA.Equal(id.PubMLDSA) {
+ 				return fmt.Errorf("%w: identity key repeated", ErrPin)
+ 			}
+ 		}
+ 	}
+ 	last := list[len(list)-1]
+-	if last.Gen != current.Gen || !bytes.Equal(last.Pub, current.Pub) {
++	if last.Gen != current.Gen || !bytes.Equal(last.Pub, current.Pub) || !store.SameMLDSAPub(last.PubMLDSA, current.PubMLDSA) {
+ 		return fmt.Errorf("%w: identity list does not end with the current generation", ErrPin)
+ 	}
+ 	return nil
+ }
+ 
+-// IdentityKey returns the key of identity generation gen from a list
+-// that passed CheckIdentities, and false when the list does not reach
+-// gen (the key then comes from a valid succession in the log, doc.go
+-// "Validity rules").
++// IdentityKey returns the Ed25519 key of identity generation gen from a
++// list that passed CheckIdentities, and false when the list does not
++// reach gen (the key then comes from a valid succession in the log,
++// doc.go "Validity rules"). It sees only the Ed25519 form: for a hybrid
++// identity (PubMLDSA set) it reports false (PLAN 17 "Umsetzung"), so
++// that no caller verifies with the Ed25519 part of a hybrid key alone;
++// the full key comes from IdentitySignerKey.
+ func IdentityKey(list []Identity, gen uint32) (ed25519.PublicKey, bool) {
+-	if gen == 0 || uint64(gen) > uint64(len(list)) || list[gen-1].Gen != gen {
++	k, ok := IdentitySignerKey(list, gen)
++	if !ok || k.IsHybrid() {
+ 		return nil, false
+ 	}
+-	return list[gen-1].Pub, true
++	return k.Ed25519, true
++}
++
++// IdentitySignerKey returns the key of identity generation gen in its
++// form (Ed25519 alone, or hybrid with the ML-DSA-65 key) from a list
++// that passed CheckIdentities, and false when the list does not reach
++// gen.
++func IdentitySignerKey(list []Identity, gen uint32) (keys.SignerKey, bool) {
++	if gen == 0 || uint64(gen) > uint64(len(list)) || list[gen-1].Gen != gen {
++		return keys.SignerKey{}, false
++	}
++	return list[gen-1].Key(), true
+ }
+ 
+ // LogKey is a key that may sign heads (Q4: an ingest generation) together
+@@ -1000,10 +1074,28 @@ func CheckRecordProof(proof tlog.RecordProof, t int64, th tlog.Hash, n int64, le
+ 	return nil
+ }
+ 
++// NewWitnessEntryVerifier returns the note verifier of a complete witness
++// entry as a pin (field 5) or platform/witnesses.rec lists it: name,
++// Ed25519 key and the ML-DSA-65 key of a hybrid witness (nil
++// otherwise). Every site that builds witness verifiers from a pin or
++// from witnesses.rec uses it (Entwurf 2.10, O13). Until hybrid
++// cosignatures can be verified (P6) an entry with an ML-DSA key is
++// refused with ErrHybridWitness: a verifier of its Ed25519 part alone
++// would count Ed25519 cosignatures of a hybrid witness (3.5 rule 8).
++// An entry without ML-DSA key gets NewWitnessVerifier.
++func NewWitnessEntryVerifier(name string, pub ed25519.PublicKey, pubMLDSA *mldsa.PublicKey) (note.Verifier, error) {
++	if pubMLDSA != nil {
++		return nil, ErrHybridWitness
++	}
++	return NewWitnessVerifier(name, pub)
++}
++
+ // NewWitnessVerifier returns the note verifier of a witness key (name
+-// and Ed25519 public key as in witnesses.rec and the pin). The verifier
+-// keeps the key, so that Verifier.checkConfig can refuse one key under
+-// two names (task 07b finding 8).
++// and Ed25519 public key as in witnesses.rec and the pin) of a witness
++// that is not hybrid; entries of a pin or of witnesses.rec go through
++// NewWitnessEntryVerifier. The verifier keeps the key, so that
++// Verifier.checkConfig can refuse one key under two names (task 07b
++// finding 8).
+ func NewWitnessVerifier(name string, pub ed25519.PublicKey) (note.Verifier, error) {
+ 	if name == LogSignerName {
+ 		return nil, fmt.Errorf("%w: a witness cannot use the log's name", ErrWitness)
+diff --git a/internal/witness/hybrid60_test.go b/internal/witness/hybrid60_test.go
+new file mode 100644
+index 0000000..4852965
+--- /dev/null
++++ b/internal/witness/hybrid60_test.go
+@@ -0,0 +1,125 @@
++package witness
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/sha256"
++	"errors"
++	"testing"
++
++	"github.com/tim-riep/go-mail/internal/rec"
++	"github.com/tim-riep/go-mail/internal/translog"
++)
++
++// Task 60 (P3b): witnesses.rec carries field 3 (the ML-DSA-65 key of a
++// hybrid witness); a list is hybrid entirely or not at all, no part of a
++// key repeats, and until P6 a hybrid key gives no verifier.
++
++func mlKey(t testing.TB, label string) *mldsa.PublicKey {
++	t.Helper()
++	s := sha256.Sum256([]byte("witness test mldsa65 " + label))
++	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), s[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k.PublicKey()
++}
++
++func edKey(b byte) ed25519.PublicKey {
++	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
++}
++
++func hybridList(t testing.TB) *Witnesses {
++	return &Witnesses{Min: 2, List: []Key{
++		{Name: "w1", Pub: edKey(1), PubMLDSA: mlKey(t, "1")},
++		{Name: "w2", Pub: edKey(2), PubMLDSA: mlKey(t, "2")},
++		{Name: "w3", Pub: edKey(3), PubMLDSA: mlKey(t, "3")},
++	}}
++}
++
++func TestWitnessesHybrid(t *testing.T) {
++	w := hybridList(t)
++	b, err := w.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	d, err := DecodeWitnesses(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !d.IsHybrid() || len(d.List) != 3 || !d.List[1].Same(w.List[1]) || !d.List[2].PubMLDSA.Equal(w.List[2].PubMLDSA) {
++		t.Fatal("round trip of a hybrid witnesses.rec")
++	}
++	if again, err := d.Encode(); err != nil || !bytes.Equal(again, b) {
++		t.Fatal("hybrid witnesses.rec not byte-identical")
++	}
++	ed := &Witnesses{Min: 1, List: []Key{{Name: "w1", Pub: edKey(1)}}}
++	if ed.IsHybrid() {
++		t.Fatal("Ed25519 list reported hybrid")
++	}
++	for name, f := range map[string]func(x *Witnesses){
++		"mixed, first Ed25519": func(x *Witnesses) { x.List[0].PubMLDSA = nil },
++		"mixed, last Ed25519":  func(x *Witnesses) { x.List[2].PubMLDSA = nil },
++		"shared ML-DSA part":   func(x *Witnesses) { x.List[2].PubMLDSA = x.List[0].PubMLDSA },
++		"shared Ed25519 part":  func(x *Witnesses) { x.List[2].Pub = x.List[0].Pub },
++		"same name":            func(x *Witnesses) { x.List[2].Name = "w1" },
++		"Ed25519 list, one ML": func(x *Witnesses) { x.List[0].PubMLDSA, x.List[1].PubMLDSA = nil, nil },
++	} {
++		x := hybridList(t)
++		f(x)
++		if _, err := x.Encode(); !errors.Is(err, ErrWitnesses) {
++			t.Errorf("%s: encoded (%v)", name, err)
++		}
++		// Decoding applies the same rules.
++		if _, err := DecodeWitnesses(rawWitnesses(t, x)); !errors.Is(err, ErrWitnesses) {
++			t.Errorf("%s: decoded (%v)", name, err)
++		}
++	}
++	// Key.Same compares the name and both parts of the key.
++	a := w.List[0]
++	for name, o := range map[string]Key{
++		"other ML-DSA":  {Name: a.Name, Pub: a.Pub, PubMLDSA: mlKey(t, "x")},
++		"no ML-DSA":     {Name: a.Name, Pub: a.Pub},
++		"other Ed25519": {Name: a.Name, Pub: edKey(9), PubMLDSA: a.PubMLDSA},
++		"other name":    {Name: "w9", Pub: a.Pub, PubMLDSA: a.PubMLDSA},
++	} {
++		if a.Same(o) || o.Same(a) {
++			t.Fatalf("Same with %s", name)
++		}
++	}
++	if !a.Same(Key{Name: a.Name, Pub: bytes.Clone(a.Pub), PubMLDSA: mlKey(t, "1")}) || !ed.List[0].Same(Key{Name: "w1", Pub: edKey(1)}) {
++		t.Fatal("Same of equal keys")
++	}
++	// Until P6 a hybrid witness has no verifier, not even of its
++	// Ed25519 part.
++	if _, err := a.Verifier(); !errors.Is(err, translog.ErrHybridWitness) {
++		t.Fatalf("Verifier of a hybrid witness: %v", err)
++	}
++	v, err := ed.List[0].Verifier()
++	if err != nil {
++		t.Fatal(err)
++	}
++	ref, err := translog.NewWitnessVerifier("w1", edKey(1))
++	if err != nil || v.KeyHash() != ref.KeyHash() {
++		t.Fatal("Verifier of an Ed25519 witness")
++	}
++}
++
++// rawWitnesses encodes w without the checks of Encode.
++func rawWitnesses(t testing.TB, w *Witnesses) []byte {
++	t.Helper()
++	list := make([]*rec.Record, 0, len(w.List))
++	for _, k := range w.List {
++		r := rec.New(WitnessSchema).SetString(1, k.Name).SetBytes(2, k.Pub)
++		if k.PubMLDSA != nil {
++			r.SetBytes(3, k.PubMLDSA.Bytes())
++		}
++		list = append(list, r)
++	}
++	b, err := rec.New(WitnessesSchema).SetList(1, list).SetU32(2, uint32(w.Min)).Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
+diff --git a/internal/witness/witnesses.go b/internal/witness/witnesses.go
+index 4f57595..6e13f76 100644
+--- a/internal/witness/witnesses.go
++++ b/internal/witness/witnesses.go
+@@ -3,11 +3,13 @@ package witness
+ import (
+ 	"bytes"
+ 	"crypto/ed25519"
++	"crypto/mldsa"
+ 	"errors"
+ 	"fmt"
+ 
+ 	"golang.org/x/mod/sumdb/note"
+ 
++	"github.com/tim-riep/go-mail/internal/keys"
+ 	"github.com/tim-riep/go-mail/internal/rec"
+ 	"github.com/tim-riep/go-mail/internal/store"
+ 	"github.com/tim-riep/go-mail/internal/translog"
+@@ -16,11 +18,12 @@ import (
+ // ErrWitnesses reports an invalid witness list.
+ var ErrWitnesses = errors.New("witness: invalid witness list")
+ 
+-// WitnessSchema is one witness: its note name and Ed25519 public key.
+-// The verifier key line is derived (note.NewEd25519VerifierKey), so the
+-// key hash is never stored and cannot disagree with the key. The element
+-// is shared with the client pin (field 5, translog doc.go "Pin") and is
+-// defined in store (store.WitnessSchema, task 07); MaxName equals
++// WitnessSchema is one witness: its note name and Ed25519 public key,
++// and since version 1.5 (3.8) field 3, the ML-DSA-65 key of a hybrid
++// witness. The verifier key line is derived (note.NewEd25519VerifierKey),
++// so the key hash is never stored and cannot disagree with the key. The
++// element is shared with the client pin (field 5, translog doc.go "Pin")
++// and is defined in store (store.WitnessSchema, task 07); MaxName equals
+ // store.MaxWitnessName.
+ var WitnessSchema = store.WitnessSchema
+ 
+@@ -33,24 +36,37 @@ var WitnessSchema = store.WitnessSchema
+ // unacceptable to clients. The minimum must be a quorum that excludes a
+ // split view among honest witnesses: 2*min > number of witnesses
+ // (translog.CheckQuorum, task 03b finding S1); the same rule holds for
+-// the pin.
++// the pin. Like the pin it is hybrid entirely or not at all (2.7, 3.5
++// rule 9): every witness carries field 3 or none does, and no part of a
++// witness key repeats between two witnesses.
+ var WitnessesSchema = rec.MustSchema("gomail/v1/rec/witnesses",
+ 	rec.Field{Num: 1, Name: "witnesses", Kind: rec.List, Elem: WitnessSchema, MaxCount: MaxWitnesses, Required: true},
+ 	rec.Field{Num: 2, Name: "min", Kind: rec.U32, Required: true},
+ )
+ 
+-// Key is a witness public key.
++// Key is a witness public key. PubMLDSA is the ML-DSA-65 key of a
++// hybrid witness (field 3), nil otherwise.
+ type Key struct {
+-	Name string
+-	Pub  ed25519.PublicKey
++	Name     string
++	Pub      ed25519.PublicKey
++	PubMLDSA *mldsa.PublicKey
+ }
+ 
+-// Verifier returns the note verifier of the key.
++// Verifier returns the note verifier of the key, built from the complete
++// entry (translog.NewWitnessEntryVerifier): until hybrid cosignatures
++// can be verified (P6) a hybrid key is refused with
++// translog.ErrHybridWitness.
+ func (k Key) Verifier() (note.Verifier, error) {
+ 	if err := CheckName(k.Name); err != nil {
+ 		return nil, err
+ 	}
+-	return translog.NewWitnessVerifier(k.Name, k.Pub)
++	return translog.NewWitnessEntryVerifier(k.Name, k.Pub, k.PubMLDSA)
++}
++
++// Same reports whether k and o are the same witness: the same name and
++// both parts of the key equal (an ML-DSA key absent in both or equal).
++func (k Key) Same(o Key) bool {
++	return k.Name == o.Name && k.Pub.Equal(o.Pub) && store.SameMLDSAPub(k.PubMLDSA, o.PubMLDSA)
+ }
+ 
+ // Witnesses is a decoded witnesses.rec.
+@@ -59,6 +75,11 @@ type Witnesses struct {
+ 	Min  int
+ }
+ 
++// IsHybrid reports whether w is a hybrid witness list: its witnesses
++// carry ML-DSA keys. A list that passed Encode or DecodeWitnesses is
++// hybrid entirely or not at all, so its first witness decides.
++func (w *Witnesses) IsHybrid() bool { return w != nil && len(w.List) > 0 && w.List[0].PubMLDSA != nil }
++
+ // CheckName reports whether name is a valid witness name: 1 to MaxName
+ // bytes of printable ASCII (0x21 to 0x7e) without "+" (note forbids "+"
+ // and spaces in names), and not translog.LogSignerName.
+@@ -84,6 +105,7 @@ func (w *Witnesses) check() error {
+ 	if translog.CheckQuorum(w.Min, len(w.List)) != nil {
+ 		return fmt.Errorf("%w: minimum %d of %d admits a split view (2*min must exceed the number of witnesses)", ErrWitnesses, w.Min, len(w.List))
+ 	}
++	hybrid := w.List[0].PubMLDSA != nil
+ 	for i, k := range w.List {
+ 		if err := CheckName(k.Name); err != nil {
+ 			return err
+@@ -91,8 +113,15 @@ func (w *Witnesses) check() error {
+ 		if len(k.Pub) != ed25519.PublicKeySize {
+ 			return fmt.Errorf("%w: key length", ErrWitnesses)
+ 		}
++		if (k.PubMLDSA != nil) != hybrid {
++			return fmt.Errorf("%w: hybrid and Ed25519 witnesses mixed", ErrWitnesses)
++		}
++		if hybrid && len(k.PubMLDSA.Bytes()) != keys.MLDSAPublicKeySize {
++			return fmt.Errorf("%w: ML-DSA key length", ErrWitnesses)
++		}
+ 		for _, o := range w.List[:i] {
+-			if o.Name == k.Name || bytes.Equal(o.Pub, k.Pub) {
++			// No part of a key repeats (2.7, Entwurf 2.10).
++			if o.Name == k.Name || bytes.Equal(o.Pub, k.Pub) || hybrid && o.PubMLDSA.Equal(k.PubMLDSA) {
+ 				return fmt.Errorf("%w: duplicate witness", ErrWitnesses)
+ 			}
+ 		}
+@@ -107,7 +136,11 @@ func (w *Witnesses) Encode() ([]byte, error) {
+ 	}
+ 	list := make([]*rec.Record, 0, len(w.List))
+ 	for _, k := range w.List {
+-		list = append(list, rec.New(WitnessSchema).SetString(1, k.Name).SetBytes(2, k.Pub))
++		r := rec.New(WitnessSchema).SetString(1, k.Name).SetBytes(2, k.Pub)
++		if k.PubMLDSA != nil {
++			r.SetBytes(3, k.PubMLDSA.Bytes())
++		}
++		list = append(list, r)
+ 	}
+ 	b, err := rec.New(WitnessesSchema).SetList(1, list).SetU32(2, uint32(w.Min)).Encode()
+ 	if err != nil {
+@@ -117,8 +150,9 @@ func (w *Witnesses) Encode() ([]byte, error) {
+ }
+ 
+ // DecodeWitnesses decodes witnesses.rec strictly: names valid and
+-// unique, keys unique, 1 <= min <= number of witnesses and 2*min >
+-// number of witnesses (translog.CheckQuorum).
++// unique, keys unique (each part), all witnesses hybrid or none, 1 <=
++// min <= number of witnesses and 2*min > number of witnesses
++// (translog.CheckQuorum).
+ func DecodeWitnesses(data []byte) (*Witnesses, error) {
+ 	r, err := rec.Decode(WitnessesSchema, data)
+ 	if err != nil {
+@@ -130,7 +164,13 @@ func DecodeWitnesses(data []byte) (*Witnesses, error) {
+ 	}
+ 	w := &Witnesses{Min: int(m)}
+ 	for _, e := range r.List(1) {
+-		w.List = append(w.List, Key{Name: e.String(1), Pub: ed25519.PublicKey(e.Bytes(2))})
++		k := Key{Name: e.String(1), Pub: ed25519.PublicKey(e.Bytes(2))}
++		if e.Has(3) {
++			if k.PubMLDSA, err = mldsa.NewPublicKey(mldsa.MLDSA65(), e.Bytes(3)); err != nil {
++				return nil, fmt.Errorf("%w: ML-DSA key", ErrWitnesses)
++			}
++		}
++		w.List = append(w.List, k)
+ 	}
+ 	if err := w.check(); err != nil {
+ 		return nil, err
+-- 
+2.43.0
+
