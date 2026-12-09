@@ -1,0 +1,114 @@
+From 77073f90b858dcd1e2ce159396a2dfe5c2c7d0dd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 07:50:46 +0000
+Subject: [PATCH] test polish after 66; doc.go: the entry at n+1
+
+- testschliff66_test.go: TestAddressAddSuccessionLogError signs the
+  rewritten admin-1.cert with a fresh key standing for identity 2, so an
+  identityKey that swallowed the log error makes it adminCertInvalid
+  instead of letting CheckPlatform report the same ErrConsistency
+  (Rev-66-1 N1, mutant R2).
+- main.go: comment in identityKey: the notValidEntry branch is only a
+  precaution on the operator log (Rev-66-1 H1). Comment only.
+- translog/doc.go: the entry that appenders of other processes leave is
+  at n+1, not beyond it, and a rolled-back tree.rec shows as an entry at
+  or beyond n+1, as refuse and lockedView judge it (Rev-64-2 H).
+  Comment only.
+
+Task: docs/tasks/68-testschliff-66.md
+---
+ cmd/gomail-server/main.go               |  6 ++++++
+ cmd/gomail-server/testschliff66_test.go | 11 ++++++++++-
+ internal/translog/doc.go                | 25 ++++++++++++++-----------
+ 3 files changed, 30 insertions(+), 12 deletions(-)
+
+diff --git a/cmd/gomail-server/main.go b/cmd/gomail-server/main.go
+index 70f05d5..a9a8c9d 100644
+--- a/cmd/gomail-server/main.go
++++ b/cmd/gomail-server/main.go
+@@ -380,6 +380,12 @@ func identityKey(tl translog.Log, ids []translog.Identity, gen uint32) (ed25519.
+ 	for g := uint32(len(ids)) + 1; g <= gen; g++ {
+ 		ents, err := tl.Lookup(translog.KindPlatform, []byte(store.PlatformFileName("identity", g, "succ")))
+ 		if err != nil {
++			// On the operator log that the server opens this branch is
++			// only a precaution: its Lookup fails in practice only with
++			// ErrConsistency (ErrNotInLog, ErrPending and ErrStale come
++			// from a client log only, ErrMismatch and ErrEntry not from
++			// Lookup) and leaves an invalid succession out of its result
++			// (len(ents) == 0 below).
+ 			if notValidEntry(err) {
+ 				return nil, err
+ 			}
+diff --git a/cmd/gomail-server/testschliff66_test.go b/cmd/gomail-server/testschliff66_test.go
+index 16d8351..28bf789 100644
+--- a/cmd/gomail-server/testschliff66_test.go
++++ b/cmd/gomail-server/testschliff66_test.go
+@@ -80,6 +80,11 @@ func TestAddressAddCertNotInLog(t *testing.T) {
+ // beyond the next index) the Lookup fails with ErrConsistency, which
+ // says nothing about the succession: "address add" reports it as it is,
+ // not under adminCertInvalid, with exit status 1, and nothing is logged.
++// The certificate is signed with a fresh key standing for identity 2,
++// not with identity 1: an identityKey that swallowed the log error
++// (and fell back to the key of identity 1) then makes it
++// adminCertInvalid before CheckPlatform could report the same
++// ErrConsistency (Rev-66-1 N1, mutant R2).
+ func TestAddressAddSuccessionLogError(t *testing.T) {
+ 	s := newLogSetup(t)
+ 	size := s.treeSize(t)
+@@ -87,7 +92,11 @@ func TestAddressAddSuccessionLogError(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	cert, err := keys.NewPlatformCert(s.identityPriv(t), 2, keys.RoleAdmin, 1, orig.Pub, orig.ValidFrom)
++	_, id2, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := keys.NewPlatformCert(id2, 2, keys.RoleAdmin, 1, orig.Pub, orig.ValidFrom)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/internal/translog/doc.go b/internal/translog/doc.go
+index 061b42a..eabb0b5 100644
+--- a/internal/translog/doc.go
++++ b/internal/translog/doc.go
+@@ -81,22 +81,25 @@
+ // tlog.NewTiles(8, n, n+1)); write entries/<n>.rec, those tiles, the
+ // key file; then tree.rec with n+1 and tlog.TreeHash(n+1). One crashed
+ // append leaves at most the one entry n behind, because the next append
+-// needs tree.rec = n+1 first; anything beyond n+1, or a signed head
+-// beyond n, means that tree.rec was rolled back or damaged. Removing
+-// such entries would make the rollback irreversible (their bytes are
+-// nowhere else); refusing keeps tree.rec repairable from the entries
+-// and heads (see "What write access to log/ gives an attacker").
++// needs tree.rec = n+1 first; an entry at or beyond n+1 (refuse looks
++// at entries/<n+1>.rec), or a signed head beyond n, means that tree.rec
++// was rolled back or damaged. Removing such entries would make the
++// rollback irreversible (their bytes are nowhere else); refusing keeps
++// tree.rec repairable from the entries and heads (see "What write
++// access to log/ gives an attacker").
+ // Readers read tree.rec first and never look beyond its size, so they
+ // need no lock: everything below the size is immutable. On open, the
+ // root hash recomputed from the tiles must equal tree.rec
+ // (ErrConsistency otherwise). The one exception is the refusal above in
+ // the reads of an operator log (view: Lookup, every Check, Head,
+-// LogKeys, Invalid; task 15c): without the lock, an entry beyond n+1 or
+-// a head beyond n is also what appenders of other processes leave that
+-// committed after tree.rec was read (task 63). view therefore judges
+-// such a finding again under log/lock, from tree.rec read anew, as
+-// Append does; if the lock cannot be taken, the finding stands (task
+-// 64).
++// LogKeys, Invalid; task 15c): without the lock, the entry at n+1
++// (entries/<n+1>.rec) or a head beyond n that refuse finds is also what
++// appenders of other processes leave that committed after tree.rec was
++// read (task 63): two appends write entries/<n>.rec and
++// entries/<n+1>.rec, one append and a head write a head of size n+1.
++// view therefore judges such a finding again under log/lock, from
++// tree.rec read anew, refusing and answering from that tree, as Append
++// does; if the lock cannot be taken, the finding stands (task 64).
+ //
+ // Lock: log/lock is a POSIX record lock as store uses for mailboxes
+ // (task 02: OFD locks on Linux, fcntl elsewhere). Appends and head
+-- 
+2.43.0
+
