@@ -1004,3 +1004,4 @@ Keine Agenten laufen, kein Volllauf läuft. Der stündliche Check-in ist gelösc
 - 07:46 UTC: Auftrag 67 (Doku-Nachzug 3: P6, 66, Restpunkte Doku) angelegt und gestartet, Frist 08:25 UTC. Vollauf `fr-m66` (e16bfac, ohne P6) bei 4/67 angehalten, ersetzt durch `fr-m62` auf 44fe02f (mit P6); fortsetzbar.
 - 07:47 UTC: Check-in: up 3:38 (kein Neustart seit 04:09), Last 3,7; `fr-m62` (44fe02f, mit P6) 2/67, rot: keiner; frei 34G. Aktiv: Umsetzung 67, Client-Lauf nach Merge 62.
 - 07:48 UTC: Auftrag 68 (Testschliff nach 66: Rev-66-1 N1/H1, Kommentar `translog/doc.go:93`) angelegt und gestartet, Frist 08:20 UTC. Ein Prüfer, weil nur Tests und Kommentare (auch in translog) geändert werden.
+- 07:52 UTC: Nach Merge 62: client mit Tags grün (417 s). 68 fertig (2bc1147, R2 stirbt jetzt am e2e-Test allein); Nachtrag: auch `doc.go` „anything beyond n+1“ (vorher Zeile 87) berichtigen, per amend.
