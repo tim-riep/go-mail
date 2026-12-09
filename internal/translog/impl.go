@@ -124,6 +124,12 @@ func Open(opts Options) (Log, error) {
 	// checks this copy, and a caller that changes the slice it passed
 	// after Open changes nothing in the log (review 62-1 H2).
 	opts.Witnesses = slices.Clone(opts.Witnesses)
+	// Likewise the identity list and the revocation list of the pin
+	// (review 62-1, task 69): the copy is checked below and is the form
+	// and the bound of the log; a caller that changes the slices it
+	// passed, or the keys in them, after Open changes nothing in the log.
+	opts.Identities = cloneIdentities(opts.Identities)
+	opts.Revoked = slices.Clone(opts.Revoked)
 	l := &fileLog{st: opts.Store, f: &files{root: opts.Store.Root}, opts: opts, v: opts.Verifier, now: opts.Now}
 	if l.v == nil {
 		if len(opts.Identities) == 0 {
@@ -197,6 +203,23 @@ func Open(opts Options) (Log, error) {
 		return nil, err
 	}
 	return l, nil
+}
+
+// cloneIdentities returns a copy of ids that shares no memory with it:
+// the slice, every Pub and every PubMLDSA (task 69). nil stays nil.
+func cloneIdentities(ids []Identity) []Identity {
+	if ids == nil {
+		return nil
+	}
+	c := make([]Identity, len(ids))
+	for i, id := range ids {
+		c[i] = Identity{Gen: id.Gen, Pub: slices.Clone(id.Pub)}
+		if id.PubMLDSA != nil {
+			k := *id.PubMLDSA
+			c[i].PubMLDSA = &k
+		}
+	}
+	return c
 }
 
 // indexPath returns the location of the audit index with every symbolic

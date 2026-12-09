@@ -344,7 +344,7 @@ const MaxIdentities = 256
 // form itself, so every pin is read with the limit of the hybrid form:
 // the largest hybrid pin, with MaxIdentities generations, MaxWitnesses
 // witnesses, MaxRevoked elements in field 7 and an origin of MaxOrigin
-// bytes, takes 596,525 bytes (TestPinSize).
+// bytes, takes 596,525 bytes (store.TestPinSizeByForm).
 const MaxPinFile = 640 << 10
 
 // MaxPinFileEd25519 is the limit of a pin that is not hybrid, checked

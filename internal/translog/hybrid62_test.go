@@ -672,6 +672,51 @@ func TestQuorumAfterOpen(t *testing.T) {
 	}
 }
 
+// TestPinAfterOpen (task 69): Open keeps its own copy of
+// Options.Identities and Options.Revoked, down to the keys, as it does
+// with the witnesses (TestQuorumAfterOpen). A caller that changes the
+// slices it passed, or the keys in them, after Open changes nothing in
+// the form and the bound of the log.
+func TestPinAfterOpen(t *testing.T) {
+	e := newHybridEnv(t, 2)
+	opts := hServerOptions(e)
+	opts.Revoked = []Revoked{{Role: roleIngest, Gen: 1, AtSize: 1, AtTime: e.now.UnixMilli()}}
+	type idOf struct {
+		gen       uint32
+		pub, mlds string
+	}
+	snap := func(ids []Identity) []idOf {
+		var out []idOf
+		for _, id := range ids {
+			out = append(out, idOf{id.Gen, string(id.Pub), string(id.PubMLDSA.Bytes())})
+		}
+		return out
+	}
+	wantIDs := snap(opts.Identities)
+	wantRev := append([]Revoked(nil), opts.Revoked...)
+	l, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := l.(*operatorLog)
+	anchor := anchorHash(op.ids, op.rev)
+	// Changed after Open: a generation, a byte of an Ed25519 key, the
+	// ML-DSA key behind a pointer and an element of the revocation list.
+	opts.Identities[0].Gen = 7
+	opts.Identities[1].Pub[0] ^= 1
+	*opts.Identities[1].PubMLDSA = *hybridWitnessKey(t, "c").Public().MLDSA
+	opts.Revoked[0].AtSize = 2
+	if got := snap(op.ids); fmt.Sprint(got) != fmt.Sprint(wantIDs) {
+		t.Fatalf("identities of the log changed with the caller's slice")
+	}
+	if fmt.Sprint(op.rev) != fmt.Sprint(wantRev) {
+		t.Fatalf("revocation list of the log changed with the caller's slice: %v", op.rev)
+	}
+	if anchorHash(op.ids, op.rev) != anchor || !op.hybrid() {
+		t.Fatal("form or bound of the log changed after Open")
+	}
+}
+
 // TestHybridHeadLimitMerge (review 62-1 N1, 62-2 N3): PublishHead merges
 // the lines of the stored hybrid head above MaxHeadNote of the same text
 // (operator.go, prev of the same size), and RepairTree moves a revoked
