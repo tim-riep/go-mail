@@ -380,6 +380,12 @@ func identityKey(tl translog.Log, ids []translog.Identity, gen uint32) (ed25519.
 	for g := uint32(len(ids)) + 1; g <= gen; g++ {
 		ents, err := tl.Lookup(translog.KindPlatform, []byte(store.PlatformFileName("identity", g, "succ")))
 		if err != nil {
+			// On the operator log that the server opens this branch is
+			// only a precaution: its Lookup fails in practice only with
+			// ErrConsistency (ErrNotInLog, ErrPending and ErrStale come
+			// from a client log only, ErrMismatch and ErrEntry not from
+			// Lookup) and leaves an invalid succession out of its result
+			// (len(ents) == 0 below).
 			if notValidEntry(err) {
 				return nil, err
 			}

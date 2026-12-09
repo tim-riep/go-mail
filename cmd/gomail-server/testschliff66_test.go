@@ -80,6 +80,11 @@ func TestAddressAddCertNotInLog(t *testing.T) {
 // beyond the next index) the Lookup fails with ErrConsistency, which
 // says nothing about the succession: "address add" reports it as it is,
 // not under adminCertInvalid, with exit status 1, and nothing is logged.
+// The certificate is signed with a fresh key standing for identity 2,
+// not with identity 1: an identityKey that swallowed the log error
+// (and fell back to the key of identity 1) then makes it
+// adminCertInvalid before CheckPlatform could report the same
+// ErrConsistency (Rev-66-1 N1, mutant R2).
 func TestAddressAddSuccessionLogError(t *testing.T) {
 	s := newLogSetup(t)
 	size := s.treeSize(t)
@@ -87,7 +92,11 @@ func TestAddressAddSuccessionLogError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert, err := keys.NewPlatformCert(s.identityPriv(t), 2, keys.RoleAdmin, 1, orig.Pub, orig.ValidFrom)
+	_, id2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := keys.NewPlatformCert(id2, 2, keys.RoleAdmin, 1, orig.Pub, orig.ValidFrom)
 	if err != nil {
 		t.Fatal(err)
 	}

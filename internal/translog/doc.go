@@ -81,22 +81,25 @@
 // tlog.NewTiles(8, n, n+1)); write entries/<n>.rec, those tiles, the
 // key file; then tree.rec with n+1 and tlog.TreeHash(n+1). One crashed
 // append leaves at most the one entry n behind, because the next append
-// needs tree.rec = n+1 first; anything beyond n+1, or a signed head
-// beyond n, means that tree.rec was rolled back or damaged. Removing
-// such entries would make the rollback irreversible (their bytes are
-// nowhere else); refusing keeps tree.rec repairable from the entries
-// and heads (see "What write access to log/ gives an attacker").
+// needs tree.rec = n+1 first; an entry at or beyond n+1 (refuse looks
+// at entries/<n+1>.rec), or a signed head beyond n, means that tree.rec
+// was rolled back or damaged. Removing such entries would make the
+// rollback irreversible (their bytes are nowhere else); refusing keeps
+// tree.rec repairable from the entries and heads (see "What write
+// access to log/ gives an attacker").
 // Readers read tree.rec first and never look beyond its size, so they
 // need no lock: everything below the size is immutable. On open, the
 // root hash recomputed from the tiles must equal tree.rec
 // (ErrConsistency otherwise). The one exception is the refusal above in
 // the reads of an operator log (view: Lookup, every Check, Head,
-// LogKeys, Invalid; task 15c): without the lock, an entry beyond n+1 or
-// a head beyond n is also what appenders of other processes leave that
-// committed after tree.rec was read (task 63). view therefore judges
-// such a finding again under log/lock, from tree.rec read anew, as
-// Append does; if the lock cannot be taken, the finding stands (task
-// 64).
+// LogKeys, Invalid; task 15c): without the lock, the entry at n+1
+// (entries/<n+1>.rec) or a head beyond n that refuse finds is also what
+// appenders of other processes leave that committed after tree.rec was
+// read (task 63): two appends write entries/<n>.rec and
+// entries/<n+1>.rec, one append and a head write a head of size n+1.
+// view therefore judges such a finding again under log/lock, from
+// tree.rec read anew, refusing and answering from that tree, as Append
+// does; if the lock cannot be taken, the finding stands (task 64).
 //
 // Lock: log/lock is a POSIX record lock as store uses for mailboxes
 // (task 02: OFD locks on Linux, fcntl elsewhere). Appends and head
