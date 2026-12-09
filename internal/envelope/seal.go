@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/hpke"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -18,26 +19,70 @@ import (
 	"github.com/tim-riep/go-mail/internal/keys"
 )
 
-// Recipient is a key the file key is wrapped for.
+// Recipient is a key the file key is wrapped for. It has the form of the
+// suite of the file: PublicKey (X25519) for suite 1, HybridPublicKey
+// (MLKEM768-X25519) for suite 2, and the other field nil. NewWriter
+// rejects a recipient of another form before anything is written: a file
+// of suite 2 names only hybrid recipients, a file of suite 1 only X25519
+// recipients (3.1, 3.5 rule 2).
 type Recipient struct {
 	Type      RecipientType
 	ID        [16]byte
 	Gen       uint32
-	PublicKey *ecdh.PublicKey // X25519
+	PublicKey *ecdh.PublicKey // X25519, suite 1
+	// HybridPublicKey is the MLKEM768-X25519 public key (HPKE KEM
+	// 0x647a, 1216 bytes) of suite 2.
+	HybridPublicKey hpke.PublicKey
+}
+
+// kemKey returns the HPKE public key of r for a file of suite s, or an
+// error wrapping ErrRecipients (and ErrSuite if r has the form of another
+// suite).
+func (r *Recipient) kemKey(s Suite) (hpke.PublicKey, error) {
+	switch s {
+	case Suite1:
+		if r.HybridPublicKey != nil {
+			return nil, fmt.Errorf("%w: %w: hybrid key in a file of suite 1", ErrRecipients, ErrSuite)
+		}
+		if r.PublicKey == nil || r.PublicKey.Curve() != ecdh.X25519() {
+			return nil, fmt.Errorf("%w: public key is not X25519", ErrRecipients)
+		}
+		pk, err := hpke.NewDHKEMPublicKey(r.PublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrWrap, err)
+		}
+		return pk, nil
+	case Suite2:
+		if r.PublicKey != nil {
+			return nil, fmt.Errorf("%w: %w: X25519 key in a file of suite 2", ErrRecipients, ErrSuite)
+		}
+		if r.HybridPublicKey == nil || r.HybridPublicKey.KEM().ID() != hybridKEMID || len(r.HybridPublicKey.Bytes()) != keys.HybridKEMPublicKeySize {
+			return nil, fmt.Errorf("%w: public key is not MLKEM768-X25519", ErrRecipients)
+		}
+		return r.HybridPublicKey, nil
+	}
+	return nil, fmt.Errorf("%w: suite %d", ErrSuite, s)
 }
 
 // Signer signs the trailer. Extra carries kind-specific fields of the
 // signed structure (3.4, section 7), already canonically encoded by the
 // caller; it must be given again when verifying.
+//
+// The signer has the form of the suite of the file: Key (Ed25519) alone
+// for suite 1; Key and MLDSA (ML-DSA-65) for suite 2, which signs with
+// the hybrid signature of 3.7, deterministically (keys.SignHybrid).
+// NewWriter rejects a signer of another form before anything is written.
 type Signer struct {
-	Type  SignerType
-	ID    [16]byte
-	Gen   uint32
-	Key   ed25519.PrivateKey
+	Type SignerType
+	ID   [16]byte
+	Gen  uint32
+	Key  ed25519.PrivateKey
+	// MLDSA is the ML-DSA-65 part of a hybrid signer, suite 2 only.
+	MLDSA *mldsa.PrivateKey
 	Extra []byte
 }
 
-func (s *Signer) validate() error {
+func (s *Signer) validate(suite Suite) error {
 	if !s.Type.valid() {
 		return fmt.Errorf("%w: unknown signer type %d", ErrSigner, s.Type)
 	}
@@ -47,10 +92,37 @@ func (s *Signer) validate() error {
 	if len(s.Key) != ed25519.PrivateKeySize {
 		return fmt.Errorf("%w: private key has wrong length", ErrSigner)
 	}
+	switch suite {
+	case Suite1:
+		if s.MLDSA != nil {
+			return fmt.Errorf("%w: %w: hybrid signer for a file of suite 1", ErrSigner, ErrSuite)
+		}
+	case Suite2:
+		if s.MLDSA == nil {
+			return fmt.Errorf("%w: %w: Ed25519 signer for a file of suite 2", ErrSigner, ErrSuite)
+		}
+		if s.hybrid().Public() == nil {
+			return fmt.Errorf("%w: not an ML-DSA-65 private key", ErrSigner)
+		}
+	default:
+		return fmt.Errorf("%w: suite %d", ErrSuite, suite)
+	}
 	if len(s.Extra) > MaxExtraSize {
 		return fmt.Errorf("%w: extra fields too long", ErrSigner)
 	}
 	return nil
+}
+
+func (s *Signer) hybrid() *keys.HybridPrivateKey {
+	return &keys.HybridPrivateKey{Ed25519: s.Key, MLDSA: s.MLDSA}
+}
+
+// sign signs the signed structure in the form of suite.
+func (s *Signer) sign(suite Suite, kind Kind, signed []byte) ([]byte, error) {
+	if suite == Suite2 {
+		return keys.SignHybrid(s.hybrid(), kind.String(), signed)
+	}
+	return keys.Sign(s.Key, kind.String(), signed)
 }
 
 func (s *Signer) ref() SignerRef { return SignerRef{Type: s.Type, ID: s.ID, Gen: s.Gen} }
@@ -63,6 +135,9 @@ type SealOptions struct {
 	Rand io.Reader
 	// Signer adds a signed trailer element. nil writes no trailer.
 	Signer *Signer
+	// Suite is the suite of the file (3.5), the suite of its epoch. The
+	// zero value means Suite1. Recipients and signer must have its form.
+	Suite Suite
 }
 
 // Seal encrypts plaintext into a complete .gml file.
@@ -91,6 +166,7 @@ func Seal(hdr Header, recipients []Recipient, plaintext []byte, opts *SealOption
 // flag (3.3, rule 5).
 type Writer struct {
 	out    io.Writer
+	suite  Suite
 	hash   hash.Hash
 	aead   cipher.AEAD
 	aad    []byte
@@ -108,12 +184,24 @@ type Writer struct {
 // returns a Writer for the content. A header of kind meta needs Version
 // 1 or higher, a header of any other kind Version 0 (3.1, field 8);
 // anything else is rejected with ErrHeader and ErrHeaderVersion.
+//
+// The suite is opts.Suite (zero means Suite1). Every recipient and the
+// signer must have its form (Recipient, Signer); otherwise NewWriter
+// fails with ErrSuite before any randomness is read or any byte is
+// written.
 func NewWriter(w io.Writer, hdr Header, recipients []Recipient, opts *SealOptions) (*Writer, error) {
 	if w == nil {
 		return nil, fmt.Errorf("%w: nil writer", ErrArgument)
 	}
 	if opts == nil {
 		opts = &SealOptions{}
+	}
+	suite := opts.Suite
+	if suite == 0 {
+		suite = Suite1
+	}
+	if !suite.valid() {
+		return nil, fmt.Errorf("%w: suite %d", ErrSuite, suite)
 	}
 	if !hdr.Kind.valid() {
 		return nil, fmt.Errorf("%w: unknown kind %d", ErrHeader, hdr.Kind)
@@ -130,13 +218,16 @@ func NewWriter(w io.Writer, hdr Header, recipients []Recipient, opts *SealOption
 		return nil, fmt.Errorf("%w: %d recipients", ErrRecipients, len(recipients))
 	}
 	seen := make(map[recipientRef]bool, len(recipients))
-	for _, r := range recipients {
+	kemKeys := make([]hpke.PublicKey, len(recipients))
+	for i, r := range recipients {
 		if !r.Type.valid() || r.Gen == 0 {
 			return nil, fmt.Errorf("%w: invalid type or generation", ErrRecipients)
 		}
-		if r.PublicKey == nil || r.PublicKey.Curve() != ecdh.X25519() {
-			return nil, fmt.Errorf("%w: public key is not X25519", ErrRecipients)
+		pk, err := r.kemKey(suite)
+		if err != nil {
+			return nil, err
 		}
+		kemKeys[i] = pk
 		ref := recipientRef{r.Type, r.ID, r.Gen}
 		if seen[ref] {
 			return nil, fmt.Errorf("%w: duplicate recipient", ErrRecipients)
@@ -144,7 +235,7 @@ func NewWriter(w io.Writer, hdr Header, recipients []Recipient, opts *SealOption
 		seen[ref] = true
 	}
 	if opts.Signer != nil {
-		if err := opts.Signer.validate(); err != nil {
+		if err := opts.Signer.validate(suite); err != nil {
 			return nil, err
 		}
 	}
@@ -165,20 +256,19 @@ func NewWriter(w io.Writer, hdr Header, recipients []Recipient, opts *SealOption
 	if err != nil {
 		return nil, err
 	}
-	preamble := []byte{Magic[0], Magic[1], Magic[2], Magic[3], FormatVersion, byte(Suite1)}
+	preamble := []byte{Magic[0], Magic[1], Magic[2], Magic[3], FormatVersion, byte(suite)}
 
 	// Wrap the file key for every recipient (3.2).
 	wrapAAD := aadHash(aadWrap, preamble, headerBytes)
 	entries := make([]RecipientEntry, len(recipients))
 	for i, r := range recipients {
-		pk, err := hpke.NewDHKEMPublicKey(r.PublicKey)
+		ref := recipientRef{r.Type, r.ID, r.Gen}
+		enc, sender, err := hpke.NewSender(kemKeys[i], hpke.HKDFSHA256(), hpke.AES256GCM(), wrapInfo(ref))
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrWrap, err)
 		}
-		ref := recipientRef{r.Type, r.ID, r.Gen}
-		enc, sender, err := hpke.NewSender(pk, hpke.HKDFSHA256(), hpke.AES256GCM(), wrapInfo(ref))
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrWrap, err)
+		if len(enc) != suite.encSize() {
+			return nil, fmt.Errorf("%w: enc of %d bytes for suite %d", ErrInternal, len(enc), suite)
 		}
 		wrapped, err := sender.Seal(wrapAAD, fileKey)
 		if err != nil {
@@ -201,6 +291,7 @@ func NewWriter(w io.Writer, hdr Header, recipients []Recipient, opts *SealOption
 	}
 	wr := &Writer{
 		out:    w,
+		suite:  suite,
 		hash:   sha256.New(),
 		aead:   aead,
 		aad:    aadHash(aadBlock, preamble, headerBytes),
@@ -328,7 +419,8 @@ func element(typ byte, payload []byte) []byte {
 
 // Close writes the last block (with the end flag) and, if a signer is
 // set, the trailer element. The signed hash covers every byte written
-// before the trailer element.
+// before the trailer element. The signature has the form of the suite:
+// Ed25519 for suite 1, hybrid for suite 2 (3.4, 3.5 rule 7).
 func (w *Writer) Close() error {
 	if w.closed {
 		return ErrClosed
@@ -357,9 +449,13 @@ func (w *Writer) Close() error {
 		w.err = err
 		return err
 	}
-	sig, err := keys.Sign(w.signer.Key, w.kind.String(), signed)
+	sig, err := w.signer.sign(w.suite, w.kind, signed)
 	if err != nil {
 		w.err = fmt.Errorf("%w: %v", ErrSigner, err)
+		return w.err
+	}
+	if len(sig) != w.suite.signatureSize() {
+		w.err = fmt.Errorf("%w: signature of %d bytes for suite %d", ErrInternal, len(sig), w.suite)
 		return w.err
 	}
 	tr := Trailer{Signer: w.signer.ref(), Signature: sig}

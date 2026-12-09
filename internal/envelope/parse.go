@@ -25,9 +25,14 @@ type File struct {
 }
 
 // Parse checks the structure of data and returns the parsed file. It
-// needs no keys and verifies nothing cryptographic; see Decrypt and
-// VerifySignature. On any deviation from the format it returns an error
-// and no file.
+// needs no keys and verifies nothing cryptographic; see Decrypt,
+// VerifySignature and VerifyHybridSignature. On any deviation from the
+// format it returns an error and no file.
+//
+// Suites 1 and 2 are accepted (3.5 rule 1). The suite byte of the
+// preamble decides the limits of the file and of the trailer, checked
+// before any allocation, and the exact length of every enc and of the
+// signature, checked right after decoding (3.1, 3.8).
 //
 // After the recipient section the file is a sequence of elements, each
 // "type || uint32 length || payload" (3.1). Exactly the sequence
@@ -48,11 +53,15 @@ func Parse(data []byte) (*File, error) {
 	if data[4] != FormatVersion {
 		return nil, fmt.Errorf("%w: %d", ErrVersion, data[4])
 	}
-	if Suite(data[5]) != Suite1 {
+	suite := Suite(data[5])
+	if !suite.valid() {
 		return nil, fmt.Errorf("%w: suite %d", ErrSuite, data[5])
 	}
+	if len(data) > suite.maxFileSize() {
+		return nil, fmt.Errorf("%w: %d bytes for suite %d", ErrTooLarge, len(data), suite)
+	}
 	raw := append([]byte(nil), data...)
-	f := &File{Suite: Suite1, raw: raw, preamble: raw[:PreambleSize]}
+	f := &File{Suite: suite, raw: raw, preamble: raw[:PreambleSize]}
 	pos := PreambleSize
 
 	// Header.
@@ -87,7 +96,7 @@ func Parse(data []byte) (*File, error) {
 	}
 	f.recipientPos = pos + 4
 	f.recipientBytes = raw[pos+4 : pos+4+int(n)]
-	f.Recipients, err = decodeRecipients(f.recipientBytes)
+	f.Recipients, err = decodeRecipients(f.recipientBytes, f.Suite)
 	if err != nil {
 		return nil, err
 	}
@@ -118,14 +127,14 @@ func Parse(data []byte) (*File, error) {
 		}
 		rest := uint64(len(raw) - pos - elemHeaderSize)
 		if typ == ElemTrailer {
-			if n > MaxTrailerSize {
+			if n > f.Suite.maxTrailerSize() {
 				return nil, fmt.Errorf("%w: %d", ErrTrailerSize, n)
 			}
 			if uint64(n) > rest {
 				return nil, fmt.Errorf("%w: trailer", ErrTruncated)
 			}
 			f.trailerBytes = raw[pos+elemHeaderSize : pos+elemHeaderSize+int(n)]
-			f.Trailer, err = decodeTrailer(f.trailerBytes)
+			f.Trailer, err = decodeTrailerFor(f.trailerBytes, f.Suite)
 			if err != nil {
 				return nil, err
 			}

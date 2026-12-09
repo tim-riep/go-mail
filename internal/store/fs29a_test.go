@@ -161,10 +161,10 @@ func TestReadFileLimitedGrowthShape(t *testing.T) {
 		max, stat, read int64
 		copied          bool
 	}{
-		{MaxMailFile, 51236, 26233344, false},
+		{MaxMailFile, 51239, 26234880, false},
 		{MaxPendingFile, 65534, 1048560, false},
 		{MaxRecordFile, 510, 32704, false},
-		{MaxMailFile, 13116781, 13116782, true},
+		{MaxMailFile, 13117549, 13117550, true},
 		{MaxPendingFile, 524288, 524289, true},
 		{MaxRecordFile, 32766, 32767, true},
 	} {

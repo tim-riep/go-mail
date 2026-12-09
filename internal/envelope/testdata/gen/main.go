@@ -20,6 +20,11 @@
 // signed files (kind meta) carry header field 8 version; the files of
 // version 1.2 without it are kept under testdata/v12 as rejection cases.
 // The unsigned files (kind mail) have no field 8 and stay unchanged.
+//
+// Since specification 1.5 the command also writes the vectors of suite 2
+// into new files (suite2.go): testdata/suite2, the own fixed HPKE vector
+// of suite 2 under testdata/hpke and corpus entries of suite 2 for
+// FuzzParseAndOpen. The files above are not changed by that.
 package main
 
 import (
@@ -180,6 +185,8 @@ func main() {
 	check(err)
 	check(os.WriteFile(filepath.Join(*out, "vectors.json"), append(b, '\n'), 0o644))
 	fmt.Println("wrote vectors.json")
+
+	writeSuite2(*out)
 }
 
 // sameVector reports whether the existing file old is still a valid

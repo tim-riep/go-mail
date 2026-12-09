@@ -2,7 +2,7 @@
 // specification: a preamble, a canonically encoded header, a recipient
 // section with the file key wrapped by HPKE for each recipient, the
 // content as a sequence of AES-256-GCM blocks in the STREAM construction,
-// and an optional trailer with an Ed25519 signature over the ciphertext.
+// and an optional trailer with a signature over the ciphertext.
 // After the recipient section every part of the file is an element
 // "type (1 byte) || length (uint32 big endian) || payload"; the type byte
 // says whether the element is a block (ElemBlock), the last block
@@ -25,11 +25,32 @@
 // the header with the received time and version inside the decrypted
 // metadata (section 7; DECISIONS D31 for created in general).
 //
+// Two suites exist (3.5, version 1.5). Suite 1 wraps the file key with
+// DHKEM(X25519, HKDF-SHA256) and signs the trailer with Ed25519 (64
+// bytes); suite 2 wraps it with MLKEM768-X25519 (HPKE KEM 0x647a, enc of
+// 1120 bytes) and signs the trailer with the hybrid signature of 3.7
+// (Ed25519 and ML-DSA-65, 3373 bytes). KDF, AEAD, info, associated data,
+// header, blocks and the signed structure are the same in both. The
+// suite byte of the preamble decides everything that depends on the
+// suite: the exact length of every enc and of the signature, the limit of
+// the trailer, the KEM, and the form of the signature (3.5 rule 7). A
+// length never decides the form. Both suites use one schema for the
+// recipient entry and the trailer, with the largest length as maximum;
+// Parse checks the exact length of the suite right after decoding (3.8).
+// The API of suite 1 is unchanged: the zero values of the new fields
+// (SealOptions.Suite, Recipient.HybridPublicKey,
+// RecipientKey.HybridPrivateKey, Signer.MLDSA,
+// OpenOptions.ResolveHybridSigner) keep suite 1, and the functions of
+// suite 1 that see the suite (File.VerifySignature, Decrypt with an
+// X25519 key, Open with ResolveSigner) reject a file of suite 2.
+//
 // No cryptographic primitive is implemented here. HPKE comes from
 // crypto/hpke, AES-GCM from crypto/aes and crypto/cipher, HKDF from
-// crypto/hkdf, X25519 from crypto/ecdh, Ed25519 from crypto/ed25519 via
-// package keys, randomness from crypto/rand unless a reader is injected
-// for tests.
+// crypto/hkdf, X25519 from crypto/ecdh, Ed25519 and the hybrid signature
+// from package keys (crypto/ed25519, crypto/mldsa), randomness from
+// crypto/rand unless a reader is injected for tests. Private keys of
+// crypto/hpke are never encoded or overwritten here: Bytes of the hybrid
+// KEM returns the internal seed, not a copy (D04, addendum 56).
 package envelope
 
 import (
@@ -51,9 +72,15 @@ const (
 
 	MaxHeaderSize     = 4 * 1024
 	MaxRecipientsSize = 16 * 1024
-	MaxTrailerSize    = 1024
 	MaxRecipients     = 4
 	MaxExtraSize      = 4096 // kind-specific signed fields
+
+	// MaxTrailerSize is the limit of the trailer element of a file of
+	// suite 1, MaxTrailerSizeSuite2 that of suite 2 (3.1, 3.8). Parse
+	// takes the limit from the suite byte of the preamble before any
+	// allocation.
+	MaxTrailerSize       = 1024
+	MaxTrailerSizeSuite2 = 4 * 1024
 
 	ChunkSize      = 65536
 	MaxBlocks      = 800
@@ -69,14 +96,25 @@ const (
 
 	elemHeaderSize = 1 + 4 // type byte and length
 
-	// MaxFileSize is the largest file Parse accepts.
-	MaxFileSize = PreambleSize + 4 + MaxHeaderSize + 4 + MaxRecipientsSize +
-		MaxBlocks*(elemHeaderSize+MaxBlockSize) + elemHeaderSize + MaxTrailerSize
+	// MaxFileSize is the largest file Parse accepts, a file of suite 2
+	// with the largest trailer. A file of suite 1 is at most
+	// maxFileSizeSuite1, the value of MaxFileSize before suite 2 (3072
+	// bytes less); Parse checks that, too, once it knows the suite.
+	MaxFileSize = maxFileSizeBase + MaxTrailerSizeSuite2
+
+	maxFileSizeBase = PreambleSize + 4 + MaxHeaderSize + 4 + MaxRecipientsSize +
+		MaxBlocks*(elemHeaderSize+MaxBlockSize) + elemHeaderSize
+	maxFileSizeSuite1 = maxFileSizeBase + MaxTrailerSize
 
 	FileKeySize = 32
 
-	encSize        = 32 // DHKEM(X25519) encapsulation
+	encSize        = 32   // DHKEM(X25519) encapsulation, suite 1
+	encSizeSuite2  = 1120 // MLKEM768-X25519 encapsulation, suite 2
 	wrappedKeySize = FileKeySize + TagSize
+
+	// hybridKEMID is the HPKE identifier of MLKEM768-X25519, the KEM of
+	// suite 2 (3.2).
+	hybridKEMID = 0x647a
 
 	labelWrap   = "gomail/v1/wrap"
 	aadWrap     = "gomail/v1/aad/wrap"
@@ -121,13 +159,52 @@ var (
 	ErrInternal        = errors.New("envelope: internal error")
 )
 
-// Suite identifies the algorithm suite (3.5). The proof of concept knows
-// exactly Suite1; every other value is rejected.
+// Suite identifies the algorithm suite (3.5). There are Suite1 and
+// Suite2; every other value is rejected (3.5 rule 1).
 type Suite uint8
 
 // Suite1 is HPKE with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
 // AES-256-GCM and Ed25519.
 const Suite1 Suite = 1
+
+// Suite2 is HPKE with MLKEM768-X25519 (KEM 0x647a), HKDF-SHA256,
+// AES-256-GCM and the hybrid signature Ed25519 + ML-DSA-65 (3.7).
+const Suite2 Suite = 2
+
+func (s Suite) valid() bool { return s == Suite1 || s == Suite2 }
+
+// encSize is the exact length of enc in a recipient entry of suite s.
+func (s Suite) encSize() int {
+	if s == Suite2 {
+		return encSizeSuite2
+	}
+	return encSize
+}
+
+// signatureSize is the exact length of the trailer signature of suite s:
+// Ed25519 for suite 1, the hybrid signature for suite 2 (3.4).
+func (s Suite) signatureSize() int {
+	if s == Suite2 {
+		return keys.HybridSignatureSize
+	}
+	return ed25519.SignatureSize
+}
+
+// maxTrailerSize is the limit of the trailer element of suite s.
+func (s Suite) maxTrailerSize() uint32 {
+	if s == Suite2 {
+		return MaxTrailerSizeSuite2
+	}
+	return MaxTrailerSize
+}
+
+// maxFileSize is the largest file of suite s.
+func (s Suite) maxFileSize() int {
+	if s == Suite2 {
+		return MaxFileSize
+	}
+	return maxFileSizeSuite1
+}
 
 // CheckSuiteTransition reports whether an epoch with suite next may follow
 // an epoch with suite prev: suites never go backwards (3.5, rule 3).
@@ -306,13 +383,16 @@ type RecipientEntry struct {
 	WrappedKey []byte // HPKE ciphertext of the file key
 }
 
-// RecipientSchema is one entry; RecipientsSchema is the section.
+// RecipientSchema is one entry; RecipientsSchema is the section. One
+// schema serves both suites (3.8): field 4 enc has the largest length
+// (1120 bytes, suite 2) as maximum, and decodeRecipients checks the exact
+// length of the suite right after decoding.
 var (
 	RecipientSchema = rec.MustSchema("gomail/v1/rec/recipient",
 		rec.Field{Num: 1, Name: "type", Kind: rec.U8, Required: true},
 		rec.Field{Num: 2, Name: "id", Kind: rec.Bytes, Size: 16, Required: true},
 		rec.Field{Num: 3, Name: "gen", Kind: rec.U32, Required: true},
-		rec.Field{Num: 4, Name: "enc", Kind: rec.Bytes, Size: encSize, Required: true},
+		rec.Field{Num: 4, Name: "enc", Kind: rec.Bytes, MaxLen: encSizeSuite2, Required: true},
 		rec.Field{Num: 5, Name: "wrapped_key", Kind: rec.Bytes, Size: wrappedKeySize, Required: true},
 	)
 	RecipientsSchema = rec.MustSchema("gomail/v1/rec/recipients",
@@ -343,7 +423,14 @@ func encodeRecipients(entries []RecipientEntry) ([]byte, error) {
 	return b, nil
 }
 
-func decodeRecipients(data []byte) ([]RecipientEntry, error) {
+// decodeRecipients decodes the recipient section of a file of suite s.
+// Every enc must have exactly the length of s (32 or 1120 bytes): a
+// wrapping of the other suite is rejected here (3.5 rule 2), before any
+// other use of the entry.
+func decodeRecipients(data []byte, s Suite) ([]RecipientEntry, error) {
+	if !s.valid() {
+		return nil, fmt.Errorf("%w: suite %d", ErrSuite, s)
+	}
 	r, err := rec.Decode(RecipientsSchema, data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRecipients, err)
@@ -357,6 +444,9 @@ func decodeRecipients(data []byte) ([]RecipientEntry, error) {
 	for i, e := range list {
 		entries[i] = RecipientEntry{Type: RecipientType(e.U8(1)), Gen: e.U32(3), Enc: e.Bytes(4), WrappedKey: e.Bytes(5)}
 		copy(entries[i].ID[:], e.Bytes(2))
+		if len(entries[i].Enc) != s.encSize() {
+			return nil, fmt.Errorf("%w: enc of %d bytes in a file of suite %d", ErrRecipients, len(entries[i].Enc), s)
+		}
 		if !entries[i].Type.valid() {
 			return nil, fmt.Errorf("%w: unknown recipient type %d", ErrRecipients, entries[i].Type)
 		}
@@ -385,12 +475,15 @@ type Trailer struct {
 	Signature []byte
 }
 
-// TrailerSchema is the canonical encoding of the trailer.
+// TrailerSchema is the canonical encoding of the trailer. One schema
+// serves both suites (3.8): field 4 sig has the length of the hybrid
+// signature (3373 bytes) as maximum, and decodeTrailerFor checks the exact
+// length of the suite (64 or 3373 bytes) right after decoding.
 var TrailerSchema = rec.MustSchema("gomail/v1/rec/trailer",
 	rec.Field{Num: 1, Name: "signer_type", Kind: rec.U8, Required: true},
 	rec.Field{Num: 2, Name: "signer_id", Kind: rec.Bytes, Size: 16, Required: true},
 	rec.Field{Num: 3, Name: "signer_gen", Kind: rec.U32, Required: true},
-	rec.Field{Num: 4, Name: "sig", Kind: rec.Bytes, Size: ed25519.SignatureSize, Required: true},
+	rec.Field{Num: 4, Name: "sig", Kind: rec.Bytes, MaxLen: keys.HybridSignatureSize, Required: true},
 )
 
 func (t *Trailer) encode() ([]byte, error) {
@@ -406,13 +499,22 @@ func (t *Trailer) encode() ([]byte, error) {
 	return b, nil
 }
 
-func decodeTrailer(data []byte) (*Trailer, error) {
+// decodeTrailerFor decodes the trailer of a file of suite s. The signature
+// must have exactly the length of s: a signature of the other form is
+// rejected here, before any other use (3.4, 3.5 rule 7).
+func decodeTrailerFor(data []byte, s Suite) (*Trailer, error) {
+	if !s.valid() {
+		return nil, fmt.Errorf("%w: suite %d", ErrSuite, s)
+	}
 	r, err := rec.Decode(TrailerSchema, data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrTrailer, err)
 	}
 	t := &Trailer{Signer: SignerRef{Type: SignerType(r.U8(1)), Gen: r.U32(3)}, Signature: r.Bytes(4)}
 	copy(t.Signer.ID[:], r.Bytes(2))
+	if len(t.Signature) != s.signatureSize() {
+		return nil, fmt.Errorf("%w: signature of %d bytes in a file of suite %d", ErrTrailer, len(t.Signature), s)
+	}
 	if !t.Signer.Type.valid() {
 		return nil, fmt.Errorf("%w: unknown signer type %d", ErrTrailer, t.Signer.Type)
 	}

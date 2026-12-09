@@ -132,7 +132,10 @@ func TestParseRejectsStructure(t *testing.T) {
 		{"bad magic", append([]byte("GOMX"), small[4:]...), ErrMagic},
 		{"version 2", append([]byte("GOML\x02"), small[5:]...), ErrVersion},
 		{"version 0", append([]byte("GOML\x00"), small[5:]...), ErrVersion},
-		{"suite 2", append([]byte("GOML\x01\x02"), small[6:]...), ErrSuite},
+		// Suite 2 is known since version 1.5: a suite 1 file with suite
+		// byte 2 fails at its 32-byte enc, a wrapping of suite 1 (3.5
+		// rule 2). Unknown suites: suite2_test.go.
+		{"suite 2", append([]byte("GOML\x01\x02"), small[6:]...), ErrRecipients},
 		{"suite 0", append([]byte("GOML\x01\x00"), small[6:]...), ErrSuite},
 		{"header length beyond limit", p.with(func(p *parts) { p.header = make([]byte, MaxHeaderSize+1) }).build(), ErrHeaderSize},
 		{"header length beyond data", append(append([]byte(nil), small[:6]...), 0, 0, 1, 0), ErrTruncated},
