@@ -1,0 +1,156 @@
+From af2047fd0a1a9e90aa7ff9bc489ad971d3ad935d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 08:04:12 +0000
+Subject: [PATCH] translog: copy identities and revocations in Open; comments
+
+Open now keeps its own deep copy of Options.Identities (slice, every
+Pub and every PubMLDSA) and of Options.Revoked before it checks them,
+as it does with the witnesses since task 62. A caller that changes
+what it passed after Open changes nothing in the form and the bound
+of the log (defence in depth, no rule changes). TestPinAfterOpen
+covers it.
+
+doc.go: appenders of other processes or of another fileLog of this
+process, that appended after tree.rec was read (review 68-1 H1, H2).
+verifier.go: MaxPinFile names store.TestPinSizeByForm for the largest
+hybrid pin (review 65-1 H2).
+
+Task: docs/tasks/69-translog-kleinkram.md
+---
+ internal/translog/doc.go           |  7 +++--
+ internal/translog/hybrid62_test.go | 45 ++++++++++++++++++++++++++++++
+ internal/translog/impl.go          | 23 +++++++++++++++
+ internal/translog/verifier.go      |  2 +-
+ 4 files changed, 73 insertions(+), 4 deletions(-)
+
+diff --git a/internal/translog/doc.go b/internal/translog/doc.go
+index eabb0b5..154020f 100644
+--- a/internal/translog/doc.go
++++ b/internal/translog/doc.go
+@@ -94,9 +94,10 @@
+ // the reads of an operator log (view: Lookup, every Check, Head,
+ // LogKeys, Invalid; task 15c): without the lock, the entry at n+1
+ // (entries/<n+1>.rec) or a head beyond n that refuse finds is also what
+-// appenders of other processes leave that committed after tree.rec was
+-// read (task 63): two appends write entries/<n>.rec and
+-// entries/<n+1>.rec, one append and a head write a head of size n+1.
++// appenders of other processes or of another fileLog of this process
++// leave that appended after tree.rec was read (task 63): two appends
++// write entries/<n>.rec and entries/<n+1>.rec, one append and a head
++// write a head of size n+1.
+ // view therefore judges such a finding again under log/lock, from
+ // tree.rec read anew, refusing and answering from that tree, as Append
+ // does; if the lock cannot be taken, the finding stands (task 64).
+diff --git a/internal/translog/hybrid62_test.go b/internal/translog/hybrid62_test.go
+index 65bf384..e83ecea 100644
+--- a/internal/translog/hybrid62_test.go
++++ b/internal/translog/hybrid62_test.go
+@@ -672,6 +672,51 @@ func TestQuorumAfterOpen(t *testing.T) {
+ 	}
+ }
+ 
++// TestPinAfterOpen (task 69): Open keeps its own copy of
++// Options.Identities and Options.Revoked, down to the keys, as it does
++// with the witnesses (TestQuorumAfterOpen). A caller that changes the
++// slices it passed, or the keys in them, after Open changes nothing in
++// the form and the bound of the log.
++func TestPinAfterOpen(t *testing.T) {
++	e := newHybridEnv(t, 2)
++	opts := hServerOptions(e)
++	opts.Revoked = []Revoked{{Role: roleIngest, Gen: 1, AtSize: 1, AtTime: e.now.UnixMilli()}}
++	type idOf struct {
++		gen       uint32
++		pub, mlds string
++	}
++	snap := func(ids []Identity) []idOf {
++		var out []idOf
++		for _, id := range ids {
++			out = append(out, idOf{id.Gen, string(id.Pub), string(id.PubMLDSA.Bytes())})
++		}
++		return out
++	}
++	wantIDs := snap(opts.Identities)
++	wantRev := append([]Revoked(nil), opts.Revoked...)
++	l, err := Open(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	op := l.(*operatorLog)
++	anchor := anchorHash(op.ids, op.rev)
++	// Changed after Open: a generation, a byte of an Ed25519 key, the
++	// ML-DSA key behind a pointer and an element of the revocation list.
++	opts.Identities[0].Gen = 7
++	opts.Identities[1].Pub[0] ^= 1
++	*opts.Identities[1].PubMLDSA = *hybridWitnessKey(t, "c").Public().MLDSA
++	opts.Revoked[0].AtSize = 2
++	if got := snap(op.ids); fmt.Sprint(got) != fmt.Sprint(wantIDs) {
++		t.Fatalf("identities of the log changed with the caller's slice")
++	}
++	if fmt.Sprint(op.rev) != fmt.Sprint(wantRev) {
++		t.Fatalf("revocation list of the log changed with the caller's slice: %v", op.rev)
++	}
++	if anchorHash(op.ids, op.rev) != anchor || !op.hybrid() {
++		t.Fatal("form or bound of the log changed after Open")
++	}
++}
++
+ // TestHybridHeadLimitMerge (review 62-1 N1, 62-2 N3): PublishHead merges
+ // the lines of the stored hybrid head above MaxHeadNote of the same text
+ // (operator.go, prev of the same size), and RepairTree moves a revoked
+diff --git a/internal/translog/impl.go b/internal/translog/impl.go
+index bd50289..2409dab 100644
+--- a/internal/translog/impl.go
++++ b/internal/translog/impl.go
+@@ -124,6 +124,12 @@ func Open(opts Options) (Log, error) {
+ 	// checks this copy, and a caller that changes the slice it passed
+ 	// after Open changes nothing in the log (review 62-1 H2).
+ 	opts.Witnesses = slices.Clone(opts.Witnesses)
++	// Likewise the identity list and the revocation list of the pin
++	// (review 62-1, task 69): the copy is checked below and is the form
++	// and the bound of the log; a caller that changes the slices it
++	// passed, or the keys in them, after Open changes nothing in the log.
++	opts.Identities = cloneIdentities(opts.Identities)
++	opts.Revoked = slices.Clone(opts.Revoked)
+ 	l := &fileLog{st: opts.Store, f: &files{root: opts.Store.Root}, opts: opts, v: opts.Verifier, now: opts.Now}
+ 	if l.v == nil {
+ 		if len(opts.Identities) == 0 {
+@@ -199,6 +205,23 @@ func Open(opts Options) (Log, error) {
+ 	return l, nil
+ }
+ 
++// cloneIdentities returns a copy of ids that shares no memory with it:
++// the slice, every Pub and every PubMLDSA (task 69). nil stays nil.
++func cloneIdentities(ids []Identity) []Identity {
++	if ids == nil {
++		return nil
++	}
++	c := make([]Identity, len(ids))
++	for i, id := range ids {
++		c[i] = Identity{Gen: id.Gen, Pub: slices.Clone(id.Pub)}
++		if id.PubMLDSA != nil {
++			k := *id.PubMLDSA
++			c[i].PubMLDSA = &k
++		}
++	}
++	return c
++}
++
+ // indexPath returns the location of the audit index with every symbolic
+ // link of its directory resolved (task 07c finding 4), and refuses a
+ // location inside the data directory root (doc.go "Audit": the index is
+diff --git a/internal/translog/verifier.go b/internal/translog/verifier.go
+index 5b0ab00..eaaa994 100644
+--- a/internal/translog/verifier.go
++++ b/internal/translog/verifier.go
+@@ -344,7 +344,7 @@ const MaxIdentities = 256
+ // form itself, so every pin is read with the limit of the hybrid form:
+ // the largest hybrid pin, with MaxIdentities generations, MaxWitnesses
+ // witnesses, MaxRevoked elements in field 7 and an origin of MaxOrigin
+-// bytes, takes 596,525 bytes (TestPinSize).
++// bytes, takes 596,525 bytes (store.TestPinSizeByForm).
+ const MaxPinFile = 640 << 10
+ 
+ // MaxPinFileEd25519 is the limit of a pin that is not hybrid, checked
+-- 
+2.43.0
+
