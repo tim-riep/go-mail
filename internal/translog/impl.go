@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -119,6 +120,10 @@ func Open(opts Options) (Log, error) {
 	if opts.Store == nil {
 		return nil, fmt.Errorf("%w: no data directory", ErrConsistency)
 	}
+	// The log keeps its own copy of the witness verifiers: checkWitnessSet
+	// checks this copy, and a caller that changes the slice it passed
+	// after Open changes nothing in the log (review 62-1 H2).
+	opts.Witnesses = slices.Clone(opts.Witnesses)
 	l := &fileLog{st: opts.Store, f: &files{root: opts.Store.Root}, opts: opts, v: opts.Verifier, now: opts.Now}
 	if l.v == nil {
 		if len(opts.Identities) == 0 {
@@ -138,7 +143,7 @@ func Open(opts Options) (Log, error) {
 			}
 		}
 		if len(opts.Witnesses) > 0 || opts.MinWitnesses != 0 {
-			if err := checkWitnessSet(opts.Witnesses, opts.MinWitnesses); err != nil {
+			if err := checkWitnessSet(opts.Witnesses, opts.MinWitnesses, hybridAnchor(opts.Identities)); err != nil {
 				return nil, err
 			}
 		}
@@ -1214,12 +1219,26 @@ func (l *fileLog) known(logKeys []LogKey) note.Verifiers {
 	return vs
 }
 
+// hybrid reports whether the log is opened under a hybrid pin: the
+// identities of Options.Identities (operator) or Verifier.Identities
+// (client), checked at Open (CheckIdentities). It is the form every read
+// of a head takes its limit from (maxHeadNote), never the size of the
+// head.
+func (l *fileLog) hybrid() bool { return hybridAnchor(l.ids) }
+
+// Hybrid (Operator.Hybrid).
+func (l *operatorLog) Hybrid() bool { return l.hybrid() }
+
+// maxHeadNote is the read limit of heads/<n>.sig in the form of the log
+// (MaxHeadNoteFor).
+func (l *fileLog) maxHeadNote() int { return MaxHeadNoteFor(l.hybrid()) }
+
 func (l *fileLog) openHead(size int64, known note.Verifiers) (*Head, error) {
-	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
+	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
 	if err != nil {
 		return nil, fmt.Errorf("%w: heads/%d.sig: %v", ErrHead, size, err)
 	}
-	h, err := OpenHead(msg, known)
+	h, err := OpenHeadForm(msg, known, l.hybrid())
 	if err != nil {
 		return nil, err
 	}

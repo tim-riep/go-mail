@@ -136,13 +136,6 @@ var ErrRevoked = fmt.Errorf("%w: platform generation revoked by the pin", ErrOrd
 // "order").
 var ErrForm = fmt.Errorf("%w: entry not in the form of the pin", ErrOrder)
 
-// ErrHybridWitness: a witness entry (of a pin or of witnesses.rec) with
-// an ML-DSA key. Until hybrid cosignatures can be verified (task P6,
-// Entwurf 2.10 "Zwischenstand bis P6", O13), NewWitnessEntryVerifier
-// refuses it, so that no Ed25519 cosignature ever counts for a hybrid
-// witness. It wraps ErrWitness.
-var ErrHybridWitness = fmt.Errorf("%w: hybrid witnesses are not supported yet", ErrWitness)
-
 // ErrRevokedHead: a file heads/<size>.sig holds a head of this log and
 // size whose log signature verifies only with an ingest generation that
 // the pin revokes for it (field 7, D93): an ingest certificate that is
@@ -542,12 +535,15 @@ type Verifier struct {
 	// audits the entries the new head covers and sets Logged, Until,
 	// Revoked and RevokedAt before it calls CheckHead.
 	LogKeys []LogKey
-	// Witnesses are the pinned witness keys (name and Ed25519 key), each
-	// built with NewWitnessVerifier. Names are unique and differ from
-	// LogSignerName, and keys are unique (task 07b finding 8: one key
-	// under two names would count twice towards MinWitnesses). A note
-	// verifier built otherwise does not reveal its key and is refused
-	// with ErrWitness.
+	// Witnesses are the pinned witness keys (name and Ed25519 key, and
+	// the ML-DSA-65 key of a hybrid witness), each built with
+	// NewWitnessEntryVerifier (NewWitnessVerifier or
+	// NewHybridWitnessVerifier). Names are unique and differ from
+	// LogSignerName, keys are unique (task 07b finding 8: one key under
+	// two names would count twice towards MinWitnesses), no part of a
+	// hybrid key repeats, and every witness has the form of Identities
+	// (checkWitnessSet). A note verifier built otherwise does not reveal
+	// its key and is refused with ErrWitness.
 	Witnesses []note.Verifier
 	// MinWitnesses is the number of distinct witnesses that must have
 	// cosigned a head (2.7: at least 1; 2 of 3 before real mail). It must
@@ -589,7 +585,8 @@ type Verifier struct {
 // CheckHead decides whether h becomes the new reference head. In this
 // order, failing on the first violation:
 //
-//  0. CheckQuorum(MinWitnesses, len(Witnesses)) (ErrWitness),
+//  0. CheckQuorum(MinWitnesses, len(Witnesses)) and the witness rules
+//     of checkWitnessSet, form and no repeated part included (ErrWitness),
 //     CheckIdentities(Identities, Identity) and CheckRevoked(Revoked,
 //     Identity.Gen) (ErrPin), and h.Size and
 //     Last.Size at most MaxTreeSize (ErrHead; ParseHeadText already
@@ -605,7 +602,10 @@ type Verifier struct {
 //     identity generation that issued its certificate, h.Time lies
 //     before that revoked_at_time (D93)
 //  3. at least MinWitnesses valid signatures by distinct keys in
-//     Witnesses (ErrWitness); signatures by unknown keys never count
+//     Witnesses (ErrWitness), a signature counting only when no part of
+//     its witness's key counted before (quorum); signatures by unknown
+//     keys never count, and a hybrid witness has only a hybrid verifier,
+//     so its Ed25519 cosignature never counts
 //  4. h.Time <= Now() + MaxClockSkew (ErrHead)
 //  5. with Last set: h.Size >= Last.Size and h.Time >= Last.Time
 //     (ErrConsistency resp. ErrHead); h.Size == Last.Size requires
@@ -712,7 +712,9 @@ func (v *Verifier) checkSigned(h *Head) ([]note.Signature, error) {
 	for _, k := range v.LogKeys {
 		known.list = append(known.list, k.Verifier)
 	}
-	if len(h.Note) > MaxHeadNote {
+	// The limit follows from the form of the pinned identities, checked
+	// by checkConfig, never from the size of the head (Entwurf 2.14).
+	if len(h.Note) > MaxHeadNoteFor(hybridAnchor(v.Identities)) {
 		return nil, fmt.Errorf("%w: signed head too long", ErrHead)
 	}
 	n, err := note.Open(h.Note, known)
@@ -738,19 +740,10 @@ func (v *Verifier) checkSigned(h *Head) ([]note.Signature, error) {
 	if !logOK {
 		return nil, fmt.Errorf("%w: no log signature by a generation valid at the head's time", ErrHead)
 	}
-	// 3. witness quorum, distinct keys (checkConfig refused one key
-	// under two names; counting keys keeps it so)
-	seen := map[string]bool{}
-	for _, s := range n.Sigs {
-		for _, w := range v.Witnesses {
-			if w.Name() == s.Name && w.KeyHash() == s.Hash {
-				k, _ := witnessKey(w)
-				seen[string(k)] = true
-			}
-		}
-	}
-	if len(seen) < v.MinWitnesses {
-		return nil, fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, len(seen), v.MinWitnesses)
+	// 3. witness quorum, distinct keys (checkConfig refused a key or a
+	// part of one under two names; quorum counts each part once)
+	if got := quorum(n.Sigs, v.Witnesses); got < v.MinWitnesses {
+		return nil, fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, got, v.MinWitnesses)
 	}
 	// 4. not in the future
 	if v.Now == nil {
@@ -763,11 +756,13 @@ func (v *Verifier) checkSigned(h *Head) ([]note.Signature, error) {
 }
 
 // checkConfig checks the pinned anchors: the quorum (ErrWitness), the
-// witnesses (built with NewWitnessVerifier, names unique and not the
-// log's name, keys unique; ErrWitness), the identity list and the
+// witnesses (checkWitnessSet: built with NewWitnessVerifier or
+// NewHybridWitnessVerifier, names unique and not the log's name, in the
+// form of the identity list, no part of a key repeated; ErrWitness), the
+// identity list and the
 // revocation list (ErrPin) and the origin (ErrHead).
 func (v *Verifier) checkConfig() error {
-	if err := checkWitnessSet(v.Witnesses, v.MinWitnesses); err != nil {
+	if err := checkWitnessSet(v.Witnesses, v.MinWitnesses, hybridAnchor(v.Identities)); err != nil {
 		return err
 	}
 	if err := CheckIdentities(v.Identities, v.Identity); err != nil {
@@ -781,10 +776,16 @@ func (v *Verifier) checkConfig() error {
 
 // checkWitnessSet checks a witness set with its quorum (ErrWitness):
 // CheckQuorum, at most MaxWitnesses, every verifier built with
-// NewWitnessVerifier, names unique and not LogSignerName, keys unique.
-// The client's pinned set (Verifier) and the operator's working copy
-// (Options.Witnesses, task 11) follow the same rules.
-func checkWitnessSet(ws []note.Verifier, min int) error {
+// NewWitnessVerifier or NewHybridWitnessVerifier, names unique and not
+// LogSignerName, and every witness in the form of the log (hybrid for a
+// log with a hybrid pin, Ed25519 otherwise; 2.7 "Alle Zeugen eines Logs
+// haben die Form des Pins", ErrWitness with keys.ErrForm). No part of a
+// witness key repeats: neither the Ed25519 key nor, under a hybrid pin,
+// the ML-DSA-65 key of one witness is a part of another's (2.7,
+// Entwurf 2.10 "Eindeutigkeit hybrider Zeugen"). The client's pinned
+// set (Verifier) and the operator's working copy (Options.Witnesses,
+// task 11) follow the same rules.
+func checkWitnessSet(ws []note.Verifier, min int, hybrid bool) error {
 	if err := CheckQuorum(min, len(ws)); err != nil {
 		return err
 	}
@@ -799,12 +800,19 @@ func checkWitnessSet(ws []note.Verifier, min int) error {
 		if !ok {
 			return fmt.Errorf("%w: witness verifier not built with NewWitnessVerifier", ErrWitness)
 		}
+		if k.IsHybrid() != hybrid {
+			return fmt.Errorf("%w: %w: witness not in the form of the pin", ErrWitness, keys.ErrForm)
+		}
 		for _, o := range ws[:i] {
 			if o.Name() == w.Name() {
 				return fmt.Errorf("%w: witness names must be unique", ErrWitness)
 			}
-			if ok2, _ := witnessKey(o); bytes.Equal(ok2, k) {
+			ok2, _ := witnessKey(o)
+			if bytes.Equal(ok2.Ed25519, k.Ed25519) {
 				return fmt.Errorf("%w: one witness key under two names", ErrWitness)
+			}
+			if hybrid && ok2.MLDSA.Equal(k.MLDSA) {
+				return fmt.Errorf("%w: one part of a witness key under two names", ErrWitness)
 			}
 		}
 	}
@@ -1078,16 +1086,36 @@ func CheckRecordProof(proof tlog.RecordProof, t int64, th tlog.Hash, n int64, le
 // entry as a pin (field 5) or platform/witnesses.rec lists it: name,
 // Ed25519 key and the ML-DSA-65 key of a hybrid witness (nil
 // otherwise). Every site that builds witness verifiers from a pin or
-// from witnesses.rec uses it (Entwurf 2.10, O13). Until hybrid
-// cosignatures can be verified (P6) an entry with an ML-DSA key is
-// refused with ErrHybridWitness: a verifier of its Ed25519 part alone
-// would count Ed25519 cosignatures of a hybrid witness (3.5 rule 8).
-// An entry without ML-DSA key gets NewWitnessVerifier.
+// from witnesses.rec uses it (Entwurf 2.10, O13). An entry with an
+// ML-DSA key gets only a hybrid verifier (NewHybridWitnessVerifier),
+// never one of its Ed25519 part alone, so an Ed25519 cosignature of a
+// hybrid witness never counts (3.5 rule 8). An entry without ML-DSA key
+// gets NewWitnessVerifier.
 func NewWitnessEntryVerifier(name string, pub ed25519.PublicKey, pubMLDSA *mldsa.PublicKey) (note.Verifier, error) {
 	if pubMLDSA != nil {
-		return nil, ErrHybridWitness
+		return NewHybridWitnessVerifier(name, &keys.HybridPublicKey{Ed25519: pub, MLDSA: pubMLDSA})
 	}
 	return NewWitnessVerifier(name, pub)
+}
+
+// NewHybridWitnessVerifier returns the note verifier of a hybrid witness
+// key (name, Ed25519 and ML-DSA-65 key): the key hash over the hybrid
+// note key (NoteAlgHybrid with NoteHybridID), and only hybrid signatures
+// under keys.DomainNote verify. The verifier keeps both parts of the
+// key, so that checkWitnessSet can refuse a part under two names and the
+// quorum counts each part once (2.7, Entwurf 2.10).
+func NewHybridWitnessVerifier(name string, pub *keys.HybridPublicKey) (note.Verifier, error) {
+	if name == LogSignerName {
+		return nil, fmt.Errorf("%w: a witness cannot use the log's name", ErrWitness)
+	}
+	if pub == nil {
+		return nil, fmt.Errorf("%w: no witness key", ErrWitness)
+	}
+	v, err := newHybridNoteVerifier(name, pub)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrWitness, err)
+	}
+	return &witnessVerifier{Verifier: v, pub: append(ed25519.PublicKey(nil), pub.Ed25519...), ml: pub.MLDSA}, nil
 }
 
 // NewWitnessVerifier returns the note verifier of a witness key (name
@@ -1111,17 +1139,63 @@ func NewWitnessVerifier(name string, pub ed25519.PublicKey) (note.Verifier, erro
 	return &witnessVerifier{Verifier: v, pub: append(ed25519.PublicKey(nil), pub...)}, nil
 }
 
-// witnessVerifier is a note verifier of a witness that knows its key.
+// witnessVerifier is a note verifier of a witness that knows its key:
+// the Ed25519 key, and the ML-DSA-65 key of a hybrid witness (nil
+// otherwise, then the verifier is the Ed25519 one of note).
 type witnessVerifier struct {
 	note.Verifier
 	pub ed25519.PublicKey
+	ml  *mldsa.PublicKey
 }
 
-// witnessKey returns the key of a verifier built with NewWitnessVerifier.
-func witnessKey(v note.Verifier) (ed25519.PublicKey, bool) {
+// witnessKey returns the key of a verifier built with NewWitnessVerifier
+// or NewHybridWitnessVerifier, in its form: hybrid (MLDSA set) for a
+// hybrid witness, Ed25519 alone otherwise.
+func witnessKey(v note.Verifier) (keys.SignerKey, bool) {
 	w, ok := v.(*witnessVerifier)
 	if !ok || w == nil || len(w.pub) != ed25519.PublicKeySize {
-		return nil, false
+		return keys.SignerKey{}, false
 	}
-	return w.pub, true
+	if w.ml != nil && len(w.ml.Bytes()) != keys.MLDSAPublicKeySize {
+		return keys.SignerKey{}, false
+	}
+	return keys.SignerKey{Ed25519: w.pub, MLDSA: w.ml}, true
+}
+
+// quorum returns the number of distinct witnesses of ws with a signature
+// in sigs (signatures verified before, matched to their witness by name
+// and key hash). A signature counts only when neither the Ed25519 nor
+// the ML-DSA-65 part of its witness's key has been counted already (2.7,
+// Entwurf 2.10 "Eindeutigkeit hybrider Zeugen"): counting the combined
+// key instead would let one Ed25519 key with two ML-DSA keys count
+// twice. checkWitnessSet refuses such a set before; quorum does not rely
+// on it. A verifier that does not reveal its key never counts.
+func quorum(sigs []note.Signature, ws []note.Verifier) int {
+	ed := map[string]bool{}
+	ml := map[string]bool{}
+	n := 0
+	for _, s := range sigs {
+		for _, w := range ws {
+			if w == nil || w.Name() != s.Name || w.KeyHash() != s.Hash {
+				continue
+			}
+			k, ok := witnessKey(w)
+			if !ok {
+				continue
+			}
+			var m string
+			if k.IsHybrid() {
+				m = string(k.MLDSA.Bytes())
+			}
+			if ed[string(k.Ed25519)] || m != "" && ml[m] {
+				continue
+			}
+			ed[string(k.Ed25519)] = true
+			if m != "" {
+				ml[m] = true
+			}
+			n++
+		}
+	}
+	return n
 }

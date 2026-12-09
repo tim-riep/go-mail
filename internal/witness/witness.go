@@ -25,7 +25,22 @@
 // key, Q4) and is repeated during an ingest rotation, because the
 // witness cannot verify ingest certificates itself (Reading: the witness
 // operator adds the new key after "gomail-ceremony ingest-rotate").
-// --origin pins the origin. Additions to 9.2, proposed by task 03: 9.2
+// --origin pins the origin.
+//
+// Hybrid witnesses (version 1.5, PLAN 2.7, Entwurf 2.10, task P6): a key
+// file written by KeygenHybrid holds the hybrid private line (0xff, the
+// identifier translog.NoteHybridID, the Ed25519 seed and the ML-DSA-65
+// seed; key.go "Hybrid witness keys"), and the witness cosigns in hybrid
+// form (translog.NewHybridWitnessSigner). A witness cosigns only logs in
+// the form of its own key: every --log-key has that form (a hybrid line
+// "gomail-log+<hash>+<base64(0xff || identifier || Ed25519 || ML-DSA-65)>"
+// for a hybrid witness, an Ed25519 line otherwise), else New fails
+// (ErrKey with keys.ErrForm). The form of the own key also gives the
+// limit of every head the witness reads: translog.MaxHeadNoteHybrid for
+// a hybrid witness, translog.MaxHeadNote otherwise. gomail-witness keygen
+// writes Ed25519 keys (Keygen) until P8; no command or flag changes.
+//
+// Additions to 9.2, proposed by task 03: 9.2
 // names only "gomail-witness serve --log <url> --key <file>"; the
 // command "gomail-witness keygen" and the flags --log-key, --origin,
 // --state and --interval are additions.
@@ -164,8 +179,9 @@
 //     cosign body has exactly two lines (translog.MaxSignatures). The log
 //     signature is forwarded only in its canonical base64 encoding
 //     (ErrProtocol otherwise).
-//   - Repetition: Ed25519 signatures are deterministic, so the
-//     cosignature of an unchanged head is the same line. Poll does not
+//   - Repetition: Ed25519 signatures are deterministic, and hybrid ones
+//     too (keys.SignHybrid signs ML-DSA-65 with SignDeterministic), so
+//     the cosignature of an unchanged head is the same line. Poll does not
 //     post it again when the candidate already carries that exact line,
 //     and Cosign rewrites the state only when the stored note changes.
 //   - POST answers: 200 and 409 end the round without error (409: the
@@ -174,7 +190,7 @@
 //   - HTTP: every request, from sending it to reading the whole
 //     response, ends after Config.Timeout (RequestTimeout by default;
 //     ErrUnavailable). A body is read at most up to its limit plus one
-//     byte (MaxHeadNote, MaxProofBody, MaxErrorBody), then the
+//     byte (maxHead, MaxProofBody, MaxErrorBody), then the
 //     connection is dropped. The protocol knows no redirects: New uses
 //     a copy of a client given in Config.HTTP whose CheckRedirect
 //     returns http.ErrUseLastResponse, so a 3xx is a status like any
@@ -209,6 +225,7 @@ import (
 	"golang.org/x/mod/sumdb/note"
 	"golang.org/x/mod/sumdb/tlog"
 
+	"github.com/tim-riep/go-mail/internal/keys"
 	"github.com/tim-riep/go-mail/internal/store"
 	"github.com/tim-riep/go-mail/internal/translog"
 )
@@ -306,6 +323,10 @@ type Witness struct {
 	signer note.Signer
 	known  note.Verifiers // the configured log keys
 	own    note.Verifiers // the witness's own key
+	// hybrid is the form of the witness's own key (loadKey), which is
+	// the form of every configured log key (logVerifiers); it gives the
+	// limit of every head the witness reads (maxHead).
+	hybrid bool
 	base   *url.URL
 	client *http.Client
 	log    *slog.Logger
@@ -358,7 +379,8 @@ func New(cfg Config) (*Witness, error) {
 		return nil, err
 	}
 	w.base = base
-	if w.known, err = logVerifiers(cfg.LogKeys); err != nil {
+	var logHybrid bool
+	if w.known, logHybrid, err = logVerifiers(cfg.LogKeys); err != nil {
 		return nil, err
 	}
 	if cfg.StateDir == "" || cfg.KeyFile == "" {
@@ -370,11 +392,16 @@ func New(cfg Config) (*Witness, error) {
 	if inside(cfg.KeyFile, cfg.StateDir) {
 		return nil, fmt.Errorf("%w: the key file must not lie in the state directory", ErrKey)
 	}
-	signer, own, err := loadKey(cfg.KeyFile)
+	signer, own, hybrid, err := loadKeyForm(cfg.KeyFile)
 	if err != nil {
 		return nil, err
 	}
-	w.signer, w.own = signer, note.VerifierList(own)
+	// A witness cosigns only logs in the form of its own key (2.7, Entwurf
+	// 2.10 "Eine Form je Log"): every --log-key has that form.
+	if logHybrid != hybrid {
+		return nil, fmt.Errorf("%w: %w: the log keys are not in the form of the witness key", ErrKey, keys.ErrForm)
+	}
+	w.signer, w.own, w.hybrid = signer, note.VerifierList(own), hybrid
 	release, err := store.LockFile(filepath.Join(cfg.StateDir, lockFile))
 	if err != nil {
 		return nil, fmt.Errorf("%w: lock: %w", ErrState, err)
@@ -398,29 +425,60 @@ func parseBase(s string) (*url.URL, error) {
 	return u, nil
 }
 
-// logVerifiers parses the configured verifier keys of the log signer.
-func logVerifiers(vkeys []string) (note.Verifiers, error) {
+// logVerifiers parses the configured verifier keys of the log signer
+// and returns their form. The form of a line is its algorithm byte: 0xff
+// gives a hybrid key, read with ParseHybridVerifierKey (identifier
+// compared byte for byte, canonical base64, hash computed again) and
+// verified only in hybrid form (translog.NewHybridLogVerifier); every
+// other line is read by note as before version 1.5 (algorithm 1,
+// Ed25519). All lines must have one form (ErrKey with keys.ErrForm
+// otherwise): a witness cosigns only logs in the form of its own key,
+// which New compares with the form returned here (2.7, Entwurf 2.10).
+func logVerifiers(vkeys []string) (note.Verifiers, bool, error) {
 	if len(vkeys) == 0 {
-		return nil, fmt.Errorf("%w: no log key", ErrKey)
+		return nil, false, fmt.Errorf("%w: no log key", ErrKey)
 	}
 	var list []note.Verifier
+	hybrid := isHybridLine(vkeys[0])
 	for _, k := range vkeys {
-		v, err := note.NewVerifier(k)
-		if err != nil {
-			return nil, fmt.Errorf("%w: log key: %v", ErrKey, err)
+		if isHybridLine(k) != hybrid {
+			return nil, false, fmt.Errorf("%w: %w: log keys in two forms", ErrKey, keys.ErrForm)
+		}
+		var v note.Verifier
+		if hybrid {
+			name, pub, err := ParseHybridVerifierKey(k)
+			if err != nil {
+				return nil, false, fmt.Errorf("%w: log key: %w", ErrKey, err)
+			}
+			if name != translog.LogSignerName {
+				return nil, false, fmt.Errorf("%w: a log key must have the name %s", ErrKey, translog.LogSignerName)
+			}
+			if v, err = translog.NewHybridLogVerifier(pub); err != nil {
+				return nil, false, fmt.Errorf("%w: log key: %v", ErrKey, err)
+			}
+		} else {
+			var err error
+			if v, err = note.NewVerifier(k); err != nil {
+				return nil, false, fmt.Errorf("%w: log key: %v", ErrKey, err)
+			}
 		}
 		if v.Name() != translog.LogSignerName {
-			return nil, fmt.Errorf("%w: a log key must have the name %s", ErrKey, translog.LogSignerName)
+			return nil, false, fmt.Errorf("%w: a log key must have the name %s", ErrKey, translog.LogSignerName)
 		}
 		for _, o := range list {
 			if o.KeyHash() == v.KeyHash() {
-				return nil, fmt.Errorf("%w: log key given twice", ErrKey)
+				return nil, false, fmt.Errorf("%w: log key given twice", ErrKey)
 			}
 		}
 		list = append(list, v)
 	}
-	return note.VerifierList(list...), nil
+	return note.VerifierList(list...), hybrid, nil
 }
+
+// maxHead is the read limit of a signed head in the form of the
+// witness's own key (translog.MaxHeadNoteFor): MaxHeadNoteHybrid for a
+// hybrid witness, MaxHeadNote otherwise (Entwurf 2.14).
+func (w *Witness) maxHead() int { return translog.MaxHeadNoteFor(w.hybrid) }
 
 // inside reports whether path lies in dir, after resolving symbolic
 // links where possible.
@@ -474,15 +532,16 @@ func (w *Witness) Close() error {
 }
 
 // openHead applies rule 1 to a signed head from the server: at most
-// translog.MaxHeadNote bytes, exactly one valid signature by a
+// maxHead bytes (translog.MaxHeadNote, or translog.MaxHeadNoteHybrid for
+// a hybrid witness), exactly one valid signature by a
 // configured log key (ErrSignature without one, ErrProtocol with two or
 // a non-canonical encoding of it), a strict head text (ErrProtocol) and
 // the configured origin (ErrOrigin).
 func (w *Witness) openHead(msg []byte) (*translog.Head, error) {
-	if len(msg) > translog.MaxHeadNote {
+	if len(msg) > w.maxHead() {
 		return nil, fmt.Errorf("%w: signed head too long", ErrProtocol)
 	}
-	h, err := translog.OpenHead(msg, w.known)
+	h, err := translog.OpenHeadForm(msg, w.known, w.hybrid)
 	if err != nil {
 		var unverified *note.UnverifiedNoteError
 		var invalid *note.InvalidSignatureError
@@ -634,14 +693,14 @@ func (w *Witness) load() error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%w: %w", ErrState, err)
 	}
-	data, err := store.ReadFileLimited(w.path(headExt), translog.MaxHeadNote)
+	data, err := store.ReadFileLimited(w.path(headExt), int64(w.maxHead()))
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrState, err)
 	}
-	h, err := translog.OpenHead(data, w.own)
+	h, err := translog.OpenHeadForm(data, w.own, w.hybrid)
 	if err != nil {
 		return fmt.Errorf("%w: stored head: %v", ErrState, err)
 	}

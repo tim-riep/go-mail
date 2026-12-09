@@ -354,11 +354,27 @@ func resolveExisting(p string) (string, error) {
 	return resolved, nil
 }
 
+// errHybridPin refuses a hybrid pin (version 1.5) in every entry point
+// of the client until P7b. Since P6 the log of a hybrid pin opens with
+// hybrid witness verifiers (openLog), but the ways of mailboxes and
+// generations check the form only from P7b on (PQ-ENTWURF section 4);
+// until then the client must not work under a hybrid pin at all. It
+// wraps keys.ErrForm.
+var errHybridPin = fmt.Errorf("client: a hybrid pin (version 1.5) is not accepted before P7b: %w", keys.ErrForm)
+
 // checkReader checks everything but the client directory, which a
-// client opened with RecoverRead does not use.
+// client opened with RecoverRead does not use. It is the one place where
+// every entry point (Open, Keygen, Restore, DeviceLost, RecoverRead)
+// accepts the pin, so the lock of hybrid pins until P7b lies here
+// (errHybridPin).
 func (cfg *Config) checkReader() error {
 	if cfg.Store == nil || cfg.Pin == nil {
 		return fmt.Errorf("client: incomplete configuration")
+	}
+	// Until P7b (the ways of mailboxes and generations check the form of
+	// the pin only from there on).
+	if cfg.Pin.IsHybrid() {
+		return errHybridPin
 	}
 	if cfg.Pin.Dev && !cfg.AllowDevIdentity {
 		return ErrDevIdentity

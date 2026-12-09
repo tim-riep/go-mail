@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/mod/sumdb/note"
 	"golang.org/x/mod/sumdb/tlog"
@@ -52,8 +54,22 @@ const (
 	MaxHeadText = MaxOrigin + 20 + 45 + 26 + 4
 	// MaxHeadNote is the read limit for a signed head (heads/<n>.sig, the
 	// HTTP bodies of the witness protocol): the text and up to
-	// MaxSignatures signature lines.
+	// MaxSignatures signature lines. It is the limit of every head that
+	// is not hybrid; a head of a log with a hybrid pin has
+	// MaxHeadNoteHybrid (MaxHeadNoteFor).
 	MaxHeadNote = 16 << 10
+	// MaxHeadNoteHybrid is the read limit for a signed head of a log
+	// with a hybrid pin (version 1.5, PLAN 3.8, Entwurf 2.14): the text of
+	// at most MaxHeadText bytes, the hybrid log signature and
+	// MaxWitnesses hybrid cosignatures with names of 64 bytes take at most
+	// 77,928 bytes (a line of a hybrid key is the name, a space and the
+	// base64 of 4 + 3,373 bytes); the largest valid head takes 77,918
+	// bytes (size MaxTreeSize, time math.MaxInt64: its text is 10 bytes
+	// below MaxHeadText). Which limit applies follows from a form
+	// known before the head is read (the pin, the identities a log is
+	// opened with, the witness's own key, loghttp.Config.Hybrid), never
+	// from the size of the head.
+	MaxHeadNoteHybrid = 96 << 10
 	// MaxWitnesses is the most witnesses a pin or platform/witnesses.rec
 	// may list (witness.MaxWitnesses is this constant).
 	MaxWitnesses = 16
@@ -216,6 +232,17 @@ func checkOrigin(o string) error {
 // CheckOrigin reports whether o is a valid origin (see Head).
 func CheckOrigin(o string) error { return checkOrigin(o) }
 
+// MaxHeadNoteFor returns the read limit of a signed head of a log in
+// the given form: MaxHeadNoteHybrid for a log with a hybrid pin,
+// MaxHeadNote otherwise. The caller knows the form before it reads the
+// head (MaxHeadNoteHybrid).
+func MaxHeadNoteFor(hybrid bool) int {
+	if hybrid {
+		return MaxHeadNoteHybrid
+	}
+	return MaxHeadNote
+}
+
 // OpenHead parses a signed head (heads/<size>.sig or an HTTP body). It
 // verifies every signature line whose key is in known (note.Open: a
 // known key with an invalid signature is an error) and parses the text
@@ -235,8 +262,20 @@ func CheckOrigin(o string) error { return checkOrigin(o) }
 // cosignature never reaches heads/. OpenHead keeps note.Open's
 // behaviour (fail closed on any invalid signature by a known key)
 // instead of parsing signature lines itself.
+//
+// OpenHead reads at most MaxHeadNote bytes, the limit of a head that is
+// not hybrid; OpenHeadForm takes the form of the log. Since P6 no code
+// of the module calls OpenHead: it stays for the existing tests (and
+// as the exported form of a head that is not hybrid), every reader
+// calls OpenHeadForm with the form it knows.
 func OpenHead(msg []byte, known note.Verifiers) (*Head, error) {
-	if len(msg) > MaxHeadNote {
+	return OpenHeadForm(msg, known, false)
+}
+
+// OpenHeadForm is OpenHead for a log of the given form: a signed head
+// longer than MaxHeadNoteFor(hybrid) is refused before it is parsed.
+func OpenHeadForm(msg []byte, known note.Verifiers, hybrid bool) (*Head, error) {
+	if len(msg) > MaxHeadNoteFor(hybrid) {
 		return nil, fmt.Errorf("%w: signed head too long", ErrHead)
 	}
 	n, err := note.Open(msg, known)
@@ -304,25 +343,30 @@ func (s *logSigner) Sign(msg []byte) ([]byte, error) {
 }
 
 // Hybrid note keys (version 1.5; 2.7 "Hybride Zeugen und Köpfe", 3.7,
-// D96, D98). The key of a hybrid note signer carries the algorithm byte
-// 0xff, which C2SP "signed-note" reserves for signature types without an
-// identifier byte of their own, directly followed by the fixed ASCII
-// identifier NoteHybridID (30 bytes), the Ed25519 key (32 bytes) and the
-// ML-DSA-65 key (1,952 bytes): 2,015 bytes in all. The key hash is, as
-// for note, the first four bytes (big endian) of SHA-256 over the name,
-// a newline (0x0a) and that key including the algorithm byte and the
-// identifier, so a hybrid key never has the hash of its Ed25519 part
-// alone. A signature line carries the key hash (4 bytes) and the hybrid
-// signature (3,373 bytes) over the text of the note under the reserved
-// short name keys.DomainNote, without the identifier:
+// D96, D98). The key of a hybrid note signer, of the log or of a
+// witness, carries the algorithm byte 0xff, which C2SP "signed-note"
+// reserves for signature types without an identifier byte of their own,
+// directly followed by the fixed ASCII identifier NoteHybridID (30
+// bytes), the Ed25519 key (32 bytes) and the ML-DSA-65 key (1,952
+// bytes): 2,015 bytes in all. The key hash is, as for note, the first
+// four bytes (big endian) of SHA-256 over the name, a newline (0x0a) and
+// that key including the algorithm byte and the identifier, so a hybrid
+// key never has the hash of its Ed25519 part alone. A signature line
+// carries the key hash (4 bytes) and the hybrid signature (3,373 bytes)
+// over the text of the note under the reserved short name
+// keys.DomainNote, without the identifier:
 //
 //	sig = Ed25519(M') || ML-DSA-65(M', context "gomail/v1/hsig"),
 //	M'  = "gomail/v1/hsig/note" || 0x00 || text
 //
-// Which verifier a head is checked with follows from the form of the
-// certified key (3.5 rule 8: a hybrid certificate gives only a hybrid
+// Which verifier a head or a cosignature is checked with follows from
+// the form of the certified key or of the pinned witness entry (3.5 rule
+// 8: a hybrid certificate or witness entry gives only a hybrid
 // verifier), never from the length of a signature or from the Go type of
-// a note.Verifier. Hybrid witnesses and their cosignatures follow in P6.
+// a note.Verifier. An Ed25519 cosignature of a hybrid witness therefore
+// never counts: its line names the key hash of the Ed25519 key, which no
+// verifier of the witness has, and a line with the hybrid key hash and a
+// signature of another length does not verify.
 const (
 	// NoteAlgHybrid is the algorithm byte of a hybrid note key.
 	NoteAlgHybrid = 0xff
@@ -352,6 +396,11 @@ func noteHybridKey(pub *keys.HybridPublicKey) []byte {
 	return append(b, ml...)
 }
 
+// HybridNoteKey returns the hybrid note key of pub (NoteAlgHybrid,
+// NoteHybridID, Ed25519, ML-DSA-65; NoteHybridKeySize bytes), the key
+// data of a verifier key line, or nil when pub is not a valid hybrid key.
+func HybridNoteKey(pub *keys.HybridPublicKey) []byte { return noteHybridKey(pub) }
+
 // noteKeyHash is the key hash of note: the first four bytes of SHA-256
 // over name, a newline and the key with its algorithm byte.
 func noteKeyHash(name string, key []byte) uint32 {
@@ -360,6 +409,18 @@ func noteKeyHash(name string, key []byte) uint32 {
 	h.Write([]byte("\n"))
 	h.Write(key)
 	return binary.BigEndian.Uint32(h.Sum(nil))
+}
+
+// NoteKeyHash returns the key hash of note for name and key (the key
+// with its algorithm byte, for a hybrid key HybridNoteKey): the first
+// four bytes, big endian, of SHA-256(name || 0x0a || key).
+func NoteKeyHash(name string, key []byte) uint32 { return noteKeyHash(name, key) }
+
+// validNoteName reports whether name is a valid note signer name, the
+// rule of golang.org/x/mod/sumdb/note: not empty, valid UTF-8, no space
+// and no "+".
+func validNoteName(name string) bool {
+	return name != "" && utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsSpace) < 0 && !strings.Contains(name, "+")
 }
 
 // hybridVerifier is the note verifier of a hybrid key.
@@ -381,6 +442,9 @@ func newHybridNoteVerifier(name string, pub *keys.HybridPublicKey) (note.Verifie
 	k := noteHybridKey(pub)
 	if k == nil {
 		return nil, fmt.Errorf("%w: not a hybrid key", ErrHead)
+	}
+	if !validNoteName(name) {
+		return nil, fmt.Errorf("%w: invalid note name", ErrHead)
 	}
 	cp := &keys.HybridPublicKey{Ed25519: append(ed25519.PublicKey(nil), pub.Ed25519...), MLDSA: pub.MLDSA}
 	return &hybridVerifier{name: name, hash: noteKeyHash(name, k), pub: cp}, nil
@@ -409,25 +473,49 @@ func NewLogVerifierFor(k keys.SignerKey) (note.Verifier, error) {
 // (keys.SignHybrid, deterministic). The signer keeps a reference to
 // priv, so the caller can zero priv after use.
 func NewHybridLogSigner(priv *keys.HybridPrivateKey) (note.Signer, error) {
+	return newHybridSigner(LogSignerName, priv)
+}
+
+// NewHybridWitnessSigner returns the note signer of a hybrid witness
+// key under name (not LogSignerName): its cosignatures are hybrid
+// signatures of the head text under keys.DomainNote (keys.SignHybrid,
+// deterministic, so the cosignature of an unchanged head is the same
+// line). The signer keeps a reference to priv, so the caller can zero
+// priv after use.
+func NewHybridWitnessSigner(name string, priv *keys.HybridPrivateKey) (note.Signer, error) {
+	if name == LogSignerName {
+		return nil, fmt.Errorf("%w: a witness cannot use the log's name", ErrWitness)
+	}
+	s, err := newHybridSigner(name, priv)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrWitness, err)
+	}
+	return s, nil
+}
+
+func newHybridSigner(name string, priv *keys.HybridPrivateKey) (note.Signer, error) {
 	pub := priv.Public()
 	if pub == nil {
-		return nil, fmt.Errorf("%w: log key is not a hybrid key", ErrHead)
+		return nil, fmt.Errorf("%w: not a hybrid key", ErrHead)
 	}
-	v, err := NewHybridLogVerifier(pub)
+	v, err := newHybridNoteVerifier(name, pub)
 	if err != nil {
 		return nil, err
 	}
-	return &hybridLogSigner{hash: v.KeyHash(), priv: priv}, nil
+	return &hybridSigner{name: name, hash: v.KeyHash(), priv: priv}, nil
 }
 
-type hybridLogSigner struct {
+// hybridSigner is the note signer of a hybrid key (the log's or a
+// witness's).
+type hybridSigner struct {
+	name string
 	hash uint32
 	priv *keys.HybridPrivateKey
 }
 
-func (s *hybridLogSigner) Name() string    { return LogSignerName }
-func (s *hybridLogSigner) KeyHash() uint32 { return s.hash }
-func (s *hybridLogSigner) Sign(msg []byte) ([]byte, error) {
+func (s *hybridSigner) Name() string    { return s.name }
+func (s *hybridSigner) KeyHash() uint32 { return s.hash }
+func (s *hybridSigner) Sign(msg []byte) ([]byte, error) {
 	if bytes.IndexByte(msg, 0) >= 0 {
 		// A head text never holds a NUL (as logSigner).
 		return nil, fmt.Errorf("%w: refusing to sign a text with NUL", ErrHead)

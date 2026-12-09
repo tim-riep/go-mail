@@ -108,10 +108,10 @@ var logHook func(translog.Log) translog.Log
 // checks the revocation list against the current identity
 // (translog.CheckRevoked) when the log is opened. The clock is cfg.Now.
 // Witnesses are built from their complete entries
-// (translog.NewWitnessEntryVerifier): until hybrid cosignatures can be
-// verified (P6) a pin with hybrid witnesses is refused with
-// translog.ErrHybridWitness. The current identity carries field 9, the
-// identity list the ML-DSA keys of a hybrid pin (AnchorFromPin).
+// (translog.NewWitnessEntryVerifier): a hybrid witness of a hybrid pin
+// gets only a hybrid verifier, so its Ed25519 cosignature never counts.
+// The current identity carries field 9, the identity list the ML-DSA
+// keys of a hybrid pin (AnchorFromPin).
 func (cfg *Config) verifier() (*translog.Verifier, error) {
 	pin := cfg.Pin
 	ws := make([]note.Verifier, 0, len(pin.Witnesses))
@@ -131,10 +131,12 @@ func (cfg *Config) verifier() (*translog.Verifier, error) {
 // note was verified when it was accepted (Verifier.CheckHead); state.json
 // lies in the trust zone of the client directory (D57, translog doc.go
 // "Audit"), so only its text is parsed here, strictly
-// (translog.ParseHeadText). The Verifier checks its size again.
-func headFromNote(msg []byte) (*translog.Head, error) {
+// (translog.ParseHeadText). The Verifier checks its size again. The
+// limit is that of the form of the pin (hybrid: translog.MaxHeadNoteHybrid,
+// otherwise translog.MaxHeadNote), never taken from the note itself.
+func headFromNote(msg []byte, hybrid bool) (*translog.Head, error) {
 	i := bytes.Index(msg, []byte("\n\n"))
-	if i < 0 || len(msg) > translog.MaxHeadNote {
+	if i < 0 || len(msg) > translog.MaxHeadNoteFor(hybrid) {
 		return nil, fmt.Errorf("%w: damaged reference head in the state file", ErrLog)
 	}
 	h, err := translog.ParseHeadText(msg[:i+1])
@@ -158,7 +160,7 @@ func openLog(cfg *Config, st *state, mem bool) (*logConn, error) {
 	lc := &logConn{cfg: cfg, st: st, mem: mem, v: v, records: map[int64]pendingMemo{}}
 	if st.Log != nil {
 		if st.Log.Head != "" {
-			if v.Last, err = headFromNote([]byte(st.Log.Head)); err != nil {
+			if v.Last, err = headFromNote([]byte(st.Log.Head), cfg.Pin.IsHybrid()); err != nil {
 				return nil, err
 			}
 		}

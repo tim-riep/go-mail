@@ -73,6 +73,8 @@ type wit struct {
 	verifier note.Verifier
 	pub      ed25519.PublicKey
 	state    string
+	// hpriv is the key of a hybrid witness (task 62).
+	hpriv *keys.HybridPrivateKey
 }
 
 // env is a data directory with a platform, the operator log of the
@@ -97,6 +99,10 @@ type env struct {
 	logs     *logBuf
 	vf       int64
 	mbx      store.ID
+	// hid and hadmin are set for a log with a hybrid pin (task 62):
+	// identity, ingest and admin then hold their Ed25519 parts.
+	hid    *keys.HybridPrivateKey
+	hadmin *keys.HybridPrivateKey
 }
 
 func newEnv(t testing.TB, n, min int) *env {
@@ -214,6 +220,10 @@ func (e *env) verifiers() []note.Verifier {
 }
 
 func (e *env) ids() []translog.Identity {
+	if e.hid != nil {
+		pub := e.hid.Public()
+		return []translog.Identity{{Gen: 1, Pub: pub.Ed25519, PubMLDSA: pub.MLDSA}}
+	}
 	return []translog.Identity{{Gen: 1, Pub: e.identity.Public().(ed25519.PublicKey)}}
 }
 
@@ -236,7 +246,7 @@ func (e *env) openOp() translog.Operator {
 
 func (e *env) config() Config {
 	return Config{Log: e.op, Signer: e.signer, LogKey: e.logKey, Witnesses: e.verifiers(), Now: e.clk.Now,
-		Logger: slog.New(slog.NewTextHandler(e.logs, nil))}
+		Logger: slog.New(slog.NewTextHandler(e.logs, nil)), Hybrid: e.hid != nil}
 }
 
 // start runs a new server process: a new operator log and a new log side
@@ -282,7 +292,11 @@ func (e *env) grow(n int) {
 	for i := 0; i < n; i++ {
 		e.vf++
 		a := &store.AddressAssignment{Address: "info@example.org", MailboxID: e.mbx, ValidFrom: t0 + e.vf, AdminGen: 1}
-		if err := a.Sign(e.admin); err != nil {
+		sign := func() error { return a.Sign(e.admin) }
+		if e.hadmin != nil {
+			sign = func() error { return a.SignHybrid(e.hadmin) }
+		}
+		if err := sign(); err != nil {
 			e.t.Fatal(err)
 		}
 		data, err := a.Encode()
@@ -419,7 +433,7 @@ func (e *env) appendRaw(data []byte) {
 
 // openHead opens a signed head with the log key and every witness.
 func (e *env) openHead(msg []byte) (*translog.Head, error) {
-	return translog.OpenHead(msg, note.VerifierList(append([]note.Verifier{e.logKey}, e.verifiers()...)...))
+	return translog.OpenHeadForm(msg, note.VerifierList(append([]note.Verifier{e.logKey}, e.verifiers()...)...), e.hid != nil)
 }
 
 // do sends a request to the handler directly.

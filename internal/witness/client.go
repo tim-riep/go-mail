@@ -32,7 +32,7 @@ func (w *Witness) Poll(ctx context.Context) error {
 	if st.Fork {
 		return w.fail("state", ErrFork)
 	}
-	body, status, err := w.get(ctx, w.url(PathHead, ""), translog.MaxHeadNote)
+	body, status, err := w.get(ctx, w.url(PathHead, ""), int64(w.maxHead()))
 	if err != nil {
 		return w.fail("fetch head", err)
 	}

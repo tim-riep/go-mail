@@ -28,8 +28,8 @@ import (
 
 // Task 60 (P3b): the log state under a hybrid pin (3.5 rules 8 and 9,
 // field 5 binding, D96 to D98). The hybrid test platform has a hybrid
-// identity list, hybrid certificates, a hybrid log key and Ed25519
-// witnesses outside a pin (hybrid witnesses follow in P6).
+// identity list, hybrid certificates, a hybrid log key and, since P6,
+// hybrid witnesses (P3b used Ed25519 witnesses outside a pin).
 
 func (p *tplat) hkey(t testing.TB, f func(uint32) (*keys.HybridPrivateKey, error), g uint32) *keys.HybridPrivateKey {
 	t.Helper()
@@ -100,15 +100,16 @@ func (p *tplat) hsucc(t testing.TB, gen uint32, pub *keys.HybridPublicKey, valid
 // newHybridEnv is newEnv on a hybrid platform: identity generations 1
 // to idGen of the pin hybrid, admin-1 and ingest-1 hybrid in platform/
 // and in the log, the log signing with the hybrid ingest key, one
-// Ed25519 witness. Use hOpenOp, hVerifier and hClient instead of
-// openOp, verifier and client.
+// hybrid witness (since P6; P3b had an Ed25519 witness outside a pin,
+// which checkWitnessSet now refuses under a hybrid pin). Use hOpenOp,
+// hVerifier and hClient instead of openOp, verifier and client.
 func newHybridEnv(t testing.TB, idGen uint32) *tenv {
 	t.Helper()
 	st, err := store.Init(filepath.Join(t.TempDir(), "data"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &tenv{t: t, st: st, p: newPlat(t), idGen: idGen, ws: newWitnesses(t, 1), min: 1, now: time.UnixMilli(t0)}
+	e := &tenv{t: t, st: st, p: newPlat(t), idGen: idGen, ws: newHybridWitnesses(t, 1), min: 1, now: time.UnixMilli(t0)}
 	e.op = hOpenOp(e)
 	for _, c := range []struct {
 		name string
@@ -817,20 +818,28 @@ func TestCheckIdentitiesForm(t *testing.T) {
 	}
 }
 
-// TestHybridWitnessRefused: until P6 a witness entry with an ML-DSA key
-// gives no verifier (ErrHybridWitness, an ErrWitness), not even one of
-// its Ed25519 part.
+// TestHybridWitnessRefused (P3b, adapted by P6): a witness entry with an
+// ML-DSA key gives only a hybrid verifier, never one of its Ed25519 part
+// (its key hash is not that of the Ed25519 verifier); an entry without
+// ML-DSA key gives the Ed25519 verifier as before.
 func TestHybridWitnessRefused(t *testing.T) {
 	pub := newWitnesses(t, 1)[0].pub
-	if _, err := NewWitnessEntryVerifier("w", pub, otherMLDSA(t, "w")); !errors.Is(err, ErrHybridWitness) || !errors.Is(err, ErrWitness) {
-		t.Fatalf("hybrid witness: %v", err)
+	w, err := NewWitnessVerifier("w", pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hv, err := NewWitnessEntryVerifier("w", pub, otherMLDSA(t, "w"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hv.KeyHash() == w.KeyHash() {
+		t.Fatal("hybrid witness entry gave a verifier of its Ed25519 part")
 	}
 	v, err := NewWitnessEntryVerifier("w", pub, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := NewWitnessVerifier("w", pub)
-	if err != nil || v.KeyHash() != w.KeyHash() {
+	if v.KeyHash() != w.KeyHash() {
 		t.Fatal("NewWitnessEntryVerifier of an Ed25519 witness")
 	}
 }
@@ -1016,8 +1025,7 @@ func TestIndexUserForm(t *testing.T) {
 }
 
 // hServerOptions are the options of the server log of a hybrid test
-// platform (identity list of the pin, origin, the Ed25519 witnesses
-// outside the pin).
+// platform (identity list of the pin, origin, its hybrid witnesses).
 func hServerOptions(e *tenv) Options {
 	var wv []note.Verifier
 	for _, w := range e.ws {

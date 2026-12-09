@@ -703,8 +703,13 @@ func (c *succChain) need(g uint32, by string) error {
 // and the quorum of the pin as Known, Witnesses and MinWitnesses; D80):
 // the tiles must match tree.rec, and the newest published head, if
 // any, must open with a valid log signature (Head). Publish uses it when
-// PublishOptions.Log is nil.
+// PublishOptions.Log is nil. A hybrid pin is refused until P7
+// (errHybridPin).
 func OpenLog(st *store.Store, pin *store.PlatformPin) (translog.Log, error) {
+	// Until P7: the ceremony opens no log of a hybrid pin (errHybridPin).
+	if pin != nil && pin.IsHybrid() {
+		return nil, errHybridPin
+	}
 	ids, err := PinIdentities(pin)
 	if err != nil {
 		return nil, err
@@ -726,6 +731,12 @@ func OpenLog(st *store.Store, pin *store.PlatformPin) (translog.Log, error) {
 	}
 	return l, nil
 }
+
+// errHybridPin refuses a hybrid pin (version 1.5) in OpenLog and
+// Publish until P7. Since P6 translog opens the log of a hybrid pin with
+// hybrid witness verifiers, but publish checks the form of what it
+// logs only from P7 on (PQ-ENTWURF section 4). It wraps keys.ErrForm.
+var errHybridPin = fmt.Errorf("ceremony: a hybrid pin (version 1.5) is not accepted by publish before P7: %w", keys.ErrForm)
 
 // errPlatformLink reports platform/ of the data directory as a symbolic
 // link (review of task 25 A, L1).
@@ -861,6 +872,12 @@ func openPlatformDir(st *store.Store) (*os.Root, fs.FileInfo, error) {
 func runPublish(opts PublishOptions) error {
 	if opts.From == "" || opts.Data == nil || opts.Pin == nil {
 		return fmt.Errorf("%w: From, Data and Pin are required", ErrOptions)
+	}
+	// Until P7: publish refuses a hybrid pin before it looks at anything
+	// (errHybridPin), whether it opens the log itself or gets one in
+	// PublishOptions.Log.
+	if opts.Pin.IsHybrid() {
+		return errHybridPin
 	}
 	ids, err := PinIdentities(opts.Pin)
 	if err != nil {

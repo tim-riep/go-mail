@@ -138,6 +138,14 @@ type Operator interface {
 	// ingest rotation). Whether a line is by the generation that covers
 	// the head time is decided by PublishHead, not by this list.
 	LogKeys() ([]LogKey, error)
+
+	// Hybrid reports whether the log is opened under a hybrid pin
+	// (Options.Identities, checked at Open; version 1.5): its heads are
+	// read with MaxHeadNoteHybrid, the others with MaxHeadNote (Entwurf
+	// 2.14), and its witnesses are hybrid (checkWitnessSet). The log side
+	// of the server compares it with the form of its configuration
+	// (loghttp.Config.Hybrid).
+	Hybrid() bool
 }
 
 // Options configures a log on the data directory.
@@ -230,12 +238,16 @@ type Options struct {
 	Origin string
 	// Witnesses and MinWitnesses are the server's working copy
 	// platform/witnesses.rec (package witness, task 11): the note
-	// verifiers of its witnesses, each built with NewWitnessVerifier
-	// (names unique and not LogSignerName, keys unique), and the number
-	// of distinct cosignatures PublishHead requires. Open of an operator
-	// log refuses a set that violates CheckQuorum (ErrWitness); without
-	// witnesses PublishHead returns ErrWitness. Ignored for a client log,
-	// whose witnesses come from its pin (Verifier.Witnesses).
+	// verifiers of its witnesses, each built from its complete entry
+	// (NewWitnessEntryVerifier: NewWitnessVerifier, or
+	// NewHybridWitnessVerifier for a hybrid witness), all in the form of
+	// the pin (Identities), names unique and not LogSignerName, no part
+	// of a key shared, and the number of distinct cosignatures
+	// PublishHead requires, counted per part of a key (task 62). Open of
+	// an operator log refuses a set that violates CheckQuorum or these
+	// rules (ErrWitness; a witness in the other form also keys.ErrForm);
+	// without witnesses PublishHead returns ErrWitness. Ignored for a
+	// client log, whose witnesses come from its pin (Verifier.Witnesses).
 	Witnesses    []note.Verifier
 	MinWitnesses int
 	// Now is the injected clock. For a client log it takes precedence

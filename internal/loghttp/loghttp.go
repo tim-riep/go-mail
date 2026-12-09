@@ -50,8 +50,9 @@
 //	                              to above the size of the head GET /head serves: 404;
 //	                              200 with witness.FormatProof(ConsistencyProof(from, to))
 //	POST /gomail/log/cosign       text/plain; charset=utf-8, checked before the body is read (400);
-//	                              body at most translog.MaxHeadNote bytes (413, a declared length
-//	                              above it before the body is read); read in full, then verified
+//	                              body at most translog.MaxHeadNote bytes, for a log with a
+//	                              hybrid pin (Config.Hybrid) translog.MaxHeadNoteHybrid (413, a
+//	                              declared length above it before the body is read); read in full, then verified
 //	                              in a slot of MaxVerifying: none free within SlotWait 503;
 //	                              opened with the log key, witnesses.rec and the
 //	                              logged ingest keys of the committed tree (Operator.LogKeys):
@@ -83,7 +84,8 @@
 // as on any HTTP server (no limit of connections, below), and a slot is
 // held for the CPU time of note.Open and the merge only. The price: the
 // bodies read at once are bounded by the connections, not by
-// MaxVerifying (each at most translog.MaxHeadNote bytes, and for at most
+// MaxVerifying (each at most translog.MaxHeadNote bytes, or
+// translog.MaxHeadNoteHybrid for a log with a hybrid pin, and for at most
 // ReadTimeout). A request that finds every slot taken waits up to
 // SlotWait (or until the client goes away) before it answers 503, so
 // that a short burst does not turn the witnesses away.
@@ -220,7 +222,8 @@ const MaxVerifying = witness.MaxWitnesses
 // The times add up. A request reads its body within ReadTimeout and then
 // waits up to SlotWait, so it lives up to about ReadTimeout + SlotWait,
 // and a waiting request holds its connection and its body (at most
-// translog.MaxHeadNote) up to SlotWait longer than a slow body alone.
+// translog.MaxHeadNote, or translog.MaxHeadNoteHybrid with Config.Hybrid)
+// up to SlotWait longer than a slow body alone.
 // net/http sets the write deadline (WriteTimeout) once the headers are
 // read, so the time of the body plus SlotWait (plus the verification)
 // has to stay below WriteTimeout, else the answer is not written: a body
@@ -241,9 +244,20 @@ type Config struct {
 	Log translog.Operator
 	// Signer is the log key (translog.NewLogSigner with the ingest key of
 	// the generation that covers the time, Q4); LogKey is its verifier
-	// (translog.NewLogVerifier of the same key).
+	// (translog.NewLogVerifier of the same key; for a hybrid ingest key
+	// translog.NewHybridLogSigner and translog.NewHybridLogVerifier).
 	Signer note.Signer
 	LogKey note.Verifier
+	// Hybrid is the form of the log, a statement of the configuration of
+	// its own (version 1.5, PLAN 17 "Umsetzung", PLAN 3.8 last paragraph):
+	// true for a log with a hybrid pin, whose LogKey, Signer and Witnesses
+	// are hybrid. The form of LogKey is never taken from its Go type or
+	// from the length of a key or signature. New refuses a Hybrid that
+	// differs from the form of Log (translog.Operator.Hybrid). It gives
+	// the limit of a POST /cosign body: translog.MaxHeadNoteHybrid when
+	// set, translog.MaxHeadNote otherwise (Entwurf 2.14). The zero value
+	// is the form of every log before version 1.5.
+	Hybrid bool
 	// Witnesses are the verifiers of witnesses.rec (the same as
 	// Options.Witnesses of Log): only their cosignatures are merged.
 	Witnesses []note.Verifier
@@ -296,6 +310,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Signer.Name() != translog.LogSignerName || cfg.LogKey.Name() != translog.LogSignerName || cfg.LogKey.KeyHash() != cfg.Signer.KeyHash() {
 		return nil, fmt.Errorf("%w: signer and log key do not belong together", ErrConfig)
+	}
+	if cfg.Hybrid != cfg.Log.Hybrid() {
+		return nil, fmt.Errorf("%w: the form of the configuration is not that of the log", ErrConfig)
 	}
 	if len(cfg.Witnesses) == 0 || len(cfg.Witnesses) > witness.MaxWitnesses {
 		return nil, fmt.Errorf("%w: %d witnesses", ErrConfig, len(cfg.Witnesses))
@@ -685,12 +702,15 @@ func (s *Server) serveCosign(w http.ResponseWriter, r *http.Request) (int, []any
 		reply(w, http.StatusBadRequest, []byte("content type\n"))
 		return http.StatusBadRequest, nil
 	}
-	if r.ContentLength > translog.MaxHeadNote {
+	// The limit follows from the form of the configuration (Config.Hybrid),
+	// never from the size of the body.
+	limit := int64(translog.MaxHeadNoteFor(s.cfg.Hybrid))
+	if r.ContentLength > limit {
 		w.Header().Set("Connection", "close")
 		reply(w, http.StatusRequestEntityTooLarge, []byte("request too large\n"))
 		return http.StatusRequestEntityTooLarge, nil
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, translog.MaxHeadNote))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {

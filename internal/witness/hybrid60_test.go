@@ -14,7 +14,7 @@ import (
 
 // Task 60 (P3b): witnesses.rec carries field 3 (the ML-DSA-65 key of a
 // hybrid witness); a list is hybrid entirely or not at all, no part of a
-// key repeats, and until P6 a hybrid key gives no verifier.
+// key repeats, and (since P6) a hybrid key gives only a hybrid verifier.
 
 func mlKey(t testing.TB, label string) *mldsa.PublicKey {
 	t.Helper()
@@ -91,10 +91,14 @@ func TestWitnessesHybrid(t *testing.T) {
 	if !a.Same(Key{Name: a.Name, Pub: bytes.Clone(a.Pub), PubMLDSA: mlKey(t, "1")}) || !ed.List[0].Same(Key{Name: "w1", Pub: edKey(1)}) {
 		t.Fatal("Same of equal keys")
 	}
-	// Until P6 a hybrid witness has no verifier, not even of its
-	// Ed25519 part.
-	if _, err := a.Verifier(); !errors.Is(err, translog.ErrHybridWitness) {
+	// Since P6 a hybrid witness has a hybrid verifier only, never one of
+	// its Ed25519 part.
+	hv, err := a.Verifier()
+	if err != nil {
 		t.Fatalf("Verifier of a hybrid witness: %v", err)
+	}
+	if edv, err := translog.NewWitnessVerifier(a.Name, a.Pub); err != nil || edv.KeyHash() == hv.KeyHash() {
+		t.Fatalf("Verifier of a hybrid witness in Ed25519 form: %v", err)
 	}
 	v, err := ed.List[0].Verifier()
 	if err != nil {

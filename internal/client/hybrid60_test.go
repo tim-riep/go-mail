@@ -13,9 +13,9 @@ import (
 	"github.com/tim-riep/go-mail/internal/translog"
 )
 
-// Task 60 (P3b): until hybrid cosignatures can be verified (P6) the
-// client refuses a pin with hybrid witnesses (translog.ErrHybridWitness,
-// from the constructor of witness verifiers), and its identityKey never
+// Task 60 (P3b), adapted by P6: the client builds hybrid witness
+// verifiers from a hybrid pin (the constructor of witness verifiers; P3b
+// refused them with an error of its own until P6), and its identityKey never
 // gives the Ed25519 part of a hybrid identity.
 
 func mlPub60(t testing.TB, label string) *mldsa.PublicKey {
@@ -49,13 +49,17 @@ func hybridPin60(t testing.TB) *store.PlatformPin {
 	return d
 }
 
-func TestHybridPinRefused(t *testing.T) {
+func TestHybridPinVerifier(t *testing.T) {
 	cfg := &Config{Pin: hybridPin60(t)}
-	if _, err := cfg.verifier(); !errors.Is(err, translog.ErrHybridWitness) {
+	// Since P6 the witnesses of a hybrid pin get hybrid verifiers only:
+	// the verifier of the pin's witness is not that of its Ed25519 part.
+	hv, err := cfg.verifier()
+	if err != nil || len(hv.Witnesses) != 1 || hv.Identity.PubMLDSA == nil {
 		t.Fatalf("pin with hybrid witnesses: %v", err)
 	}
-	if _, err := openLog(cfg, &state{}, true); !errors.Is(err, translog.ErrHybridWitness) {
-		t.Fatalf("openLog with a hybrid pin: %v", err)
+	edv, err := translog.NewWitnessVerifier("w1", edPub60(2))
+	if err != nil || hv.Witnesses[0].KeyHash() == edv.KeyHash() {
+		t.Fatalf("hybrid witness of the pin verified in Ed25519 form: %v", err)
 	}
 	c := &Client{cfg: *cfg}
 	if _, err := c.identityKey(1); !errors.Is(err, ErrPlatform) || !errors.Is(err, keys.ErrForm) {

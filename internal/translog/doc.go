@@ -42,7 +42,8 @@
 // Files are written with store.CreateFileAtomic (entries, tiles, keys:
 // exclusive, never replaced) or store.WriteFileAtomic (tree.rec, heads:
 // replaced atomically), with the rights of section 9.1, and read with
-// store.ReadFileLimited (entries MaxEntryFile, heads MaxHeadNote, tiles
+// store.ReadFileLimited (entries MaxEntryFile, heads MaxHeadNote or, in a
+// log with a hybrid pin, MaxHeadNoteHybrid (see "Heads"), tiles
 // 256*32 bytes, tree.rec and keys rec-sized). Two exceptions of task 07,
 // both for files that only a writer past Append can have put there: a
 // tile that exists with exactly the bytes to write is accepted (other
@@ -125,7 +126,8 @@
 // (Head, ParseHeadText). The log signs with signer name LogSignerName
 // ("gomail-log"); the key is a parameter (NewLogSigner), with Q4 the
 // ingest key of the current generation. Witnesses sign the same text
-// with their own note keys (plain note signatures, Ed25519, algorithm 1),
+// with their own note keys (plain note signatures, Ed25519, algorithm 1;
+// under a hybrid pin hybrid, see "Hybrid witnesses" below),
 // so the time line is covered by every signature. Reading: plain note
 // cosignatures instead of the C2SP "cosignature/v1" format, because the
 // specification names the note format and x/mod/sumdb/note verifies only
@@ -145,11 +147,37 @@
 // bytes) over the note text. The Ed25519 part alone verifies nothing.
 // x/mod/sumdb/note opens such a line through the Verifier interface
 // (note.Open calls Verify with the bytes after the key hash); it never
-// parses the key. MaxHeadNote stays 16 KiB for both forms; the larger
-// limit for heads with hybrid cosignatures comes with the hybrid
-// witnesses (P6). Hybrid witnesses are refused until then
-// (ErrHybridWitness, NewWitnessEntryVerifier); a hybrid log key with
-// Ed25519 witnesses outside a pin is what the tests exercise.
+// parses the key.
+//
+// Hybrid witnesses (version 1.5, PLAN 2.7, Entwurf 2.10, task P6). Under
+// a hybrid pin every witness is hybrid (pin field 5 with field 3; 3.5
+// rule 9) and cosigns in the same form: its note key is the hybrid note key
+// above under its own name, its cosignature line the key hash and a
+// hybrid signature over the head text (NewHybridWitnessSigner,
+// NewHybridWitnessVerifier). NewWitnessEntryVerifier builds for an entry
+// with an ML-DSA key only the hybrid verifier, so an Ed25519
+// cosignature of a hybrid witness never counts (3.5 rule 8): its line
+// carries the key hash of the Ed25519 key, which no verifier of the
+// witness has. checkWitnessSet requires every witness of a Verifier or of
+// Options.Witnesses to have the form of the identity list and refuses a
+// part of a witness key (Ed25519 or ML-DSA-65) under two names; the
+// quorum (CheckHead step 3, PublishHead) counts a cosignature only when
+// neither part of its witness's key counted before (quorum).
+//
+// Head size by form (Entwurf 2.14). MaxHeadNote stays 16 KiB for every
+// head that is not hybrid; a head of a log with a hybrid pin may take
+// MaxHeadNoteHybrid (96 KiB): the text, the hybrid log signature and 16
+// hybrid cosignatures with names of 64 bytes take at most 77,928 bytes
+// (the bound of Entwurf 2.14; the largest valid head takes 77,918).
+// Every reader takes the limit from a form it knows before it reads the
+// head, never from the size of the head: the log from the identities it
+// is opened with (fileLog.maxHeadNote: heads/<n>.sig, PublishHead,
+// RepairTree), the client's Verifier from its pinned identities, the
+// client from its pin, the witness from the form of its own key (which
+// is the form of all its --log-key), the log side of the server from
+// loghttp.Config.Hybrid, which it compares with Operator.Hybrid. A head
+// that is too long for the form is refused before it is parsed;
+// OpenHead keeps 16 KiB and OpenHeadForm takes the form.
 //
 // heads/<size>.sig holds the signed note: the log signature and every
 // witness cosignature collected for that text. The server writes it only
@@ -1125,9 +1153,9 @@
 // checks the same for an anchor). ML-DSA keys are distinct within the
 // identity list and within the witnesses, and no part of a witness key
 // repeats in another witness. A pin without these fields is encoded
-// byte for byte as before 1.5. Hybrid witnesses are refused until P6
-// (ErrHybridWitness), so a hybrid pin does not open a log yet; the
-// server refuses every hybrid pin until P4.
+// byte for byte as before 1.5. Since P6 a hybrid pin opens a client
+// log with hybrid witness verifiers (NewWitnessEntryVerifier, see
+// "Heads"); the server refuses every hybrid pin until P4.
 //
 // A pin that violates field 6 is rejected when it is decoded (finding
 // S1), as is one whose field 8 fails CheckIdentities: generations 1 to

@@ -223,10 +223,19 @@ func (f *files) newestHeadSize() (int64, error) {
 // before the original is removed, so a crash leaves the head in one place
 // at least; a copy that exists already holds the same bytes (its name
 // is their sum) and is checked. A file whose content changed since the
-// repair judged it is ErrConsistency, and nothing is moved.
+// repair judged it is ErrConsistency, and nothing is moved. It reads at
+// most MaxHeadNote bytes; RepairTree calls moveHeadAsideMax with the
+// limit of the log's form. moveHeadAside stays only for the existing
+// tests (P6).
 func (f *files) moveHeadAside(size int64, sum [32]byte) (string, error) {
+	return f.moveHeadAsideMax(size, sum, MaxHeadNote)
+}
+
+// moveHeadAsideMax is moveHeadAside with the limit max of a head in the
+// form of the log (fileLog.maxHeadNote, Entwurf 2.14).
+func (f *files) moveHeadAsideMax(size int64, sum [32]byte, max int) (string, error) {
 	src := f.path(HeadPath(size))
-	data, err := store.ReadFileLimited(src, MaxHeadNote)
+	data, err := store.ReadFileLimited(src, int64(max))
 	if err != nil {
 		return "", logErr("revoked head", err)
 	}
@@ -234,7 +243,7 @@ func (f *files) moveHeadAside(size int64, sum [32]byte) (string, error) {
 		return "", fmt.Errorf("%w: heads/%d.sig changed during the repair", ErrConsistency, size)
 	}
 	rel := RevokedHeadPath(size, sum)
-	if err := f.createOrSame(rel, data, MaxHeadNote); err != nil {
+	if err := f.createOrSame(rel, data, int64(max)); err != nil {
 		return "", err
 	}
 	return rel, logErr("revoked head", store.RemoveDurable(src))

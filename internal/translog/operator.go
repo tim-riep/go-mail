@@ -158,9 +158,15 @@ func verifierList(vs ...note.Verifier) note.Verifiers { return &verifierSet{list
 
 // splitNote splits a signed note into its text (ending in a newline) and
 // its signature lines (without newline), as note.Open does: the text
-// ends at the last blank line.
-func splitNote(msg []byte) ([]byte, [][]byte, error) {
-	if len(msg) > MaxHeadNote {
+// ends at the last blank line. A note longer than MaxHeadNote is refused
+// before it is split; the log calls splitNoteMax with the limit of its
+// form. splitNote stays only for the existing tests (P6).
+func splitNote(msg []byte) ([]byte, [][]byte, error) { return splitNoteMax(msg, MaxHeadNote) }
+
+// splitNoteMax is splitNote with the limit max, the limit of the log's
+// form (fileLog.maxHeadNote, Entwurf 2.14).
+func splitNoteMax(msg []byte, max int) ([]byte, [][]byte, error) {
+	if len(msg) > max {
 		return nil, nil, fmt.Errorf("%w: signed head too long", ErrHead)
 	}
 	i := bytes.LastIndex(msg, []byte("\n\n"))
@@ -244,11 +250,11 @@ func (l *fileLog) heads(s *state) *headReader {
 // server cannot account for).
 func (r *headReader) read(size int64) (*Head, error) {
 	l := r.l
-	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
+	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
 	if err != nil {
 		return nil, fmt.Errorf("%w: heads/%d.sig: %v", ErrConsistency, size, err)
 	}
-	text, lines, err := splitNote(msg)
+	text, lines, err := splitNoteMax(msg, l.maxHeadNote())
 	if err != nil {
 		return nil, fmt.Errorf("%w: heads/%d.sig is no signed note", ErrConsistency, size)
 	}
@@ -324,11 +330,11 @@ func hasLogSig(sigs []note.Signature) bool {
 // size with Options.Origin when that is set. Every violation wraps the
 // error variable class.
 func (l *fileLog) headLines(size int64, known note.Verifiers, class error) (*Head, []byte, error) {
-	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
+	msg, err := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: heads/%d.sig: %v", class, size, err)
 	}
-	text, lines, err := splitNote(msg)
+	text, lines, err := splitNoteMax(msg, l.maxHeadNote())
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: heads/%d.sig is no signed note", class, size)
 	}
@@ -631,7 +637,7 @@ func (o *operatorLog) PublishHead(h *Head) error {
 	if l.opts.Origin == "" {
 		return fmt.Errorf("%w: no origin configured", ErrHead)
 	}
-	text, lines, err := splitNote(h.Note)
+	text, lines, err := splitNoteMax(h.Note, l.maxHeadNote())
 	if err != nil {
 		return err
 	}
@@ -690,7 +696,7 @@ func (o *operatorLog) PublishHead(h *Head) error {
 		if newest == hd.Size {
 			// Keep the cosignatures of the stored head when they are for
 			// the same text (merge, one line per key).
-			if ptext, plines, err := splitNote(prev.Note); err == nil && bytes.Equal(ptext, text) {
+			if ptext, plines, err := splitNoteMax(prev.Note, l.maxHeadNote()); err == nil && bytes.Equal(ptext, text) {
 				lines = append(plines, lines...)
 			}
 		}
@@ -712,16 +718,17 @@ func (o *operatorLog) PublishHead(h *Head) error {
 	if len(logSig) != 1 {
 		return fmt.Errorf("%w: no log signature by the generation that covers the head time", ErrHead)
 	}
-	// verifyLines keeps one line per key, and Open refused one key under
-	// two names (checkWitnessSet), so every line is another witness.
-	if len(cos) < l.opts.MinWitnesses {
-		return fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, len(cos), l.opts.MinWitnesses)
+	// verifyLines keeps one line per key, and Open refused a key or a
+	// part of one under two names (checkWitnessSet); quorum counts every
+	// part of a witness key once all the same (2.7, Entwurf 2.10).
+	if got := quorum(cos, l.opts.Witnesses); got < l.opts.MinWitnesses {
+		return fmt.Errorf("%w: %d of %d required cosignatures", ErrWitness, got, l.opts.MinWitnesses)
 	}
 	msg, err := note.Sign(&note.Note{Text: string(text), Sigs: append(logSig, cos...)})
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrHead, err)
 	}
-	if len(msg) > MaxHeadNote {
+	if len(msg) > l.maxHeadNote() {
 		return fmt.Errorf("%w: signed head too long", ErrHead)
 	}
 	return logErr("head", store.WriteFileAtomic(l.f.path(HeadPath(hd.Size)), msg))
@@ -878,7 +885,7 @@ func repairTree(opts Options, res *RepairResult) error {
 		}
 		h, err := heads.read(size)
 		if errors.Is(err, ErrRevokedHead) {
-			data, rerr := store.ReadFileLimited(l.f.path(HeadPath(size)), MaxHeadNote)
+			data, rerr := store.ReadFileLimited(l.f.path(HeadPath(size)), int64(l.maxHeadNote()))
 			if rerr != nil {
 				return logErr("revoked head", rerr)
 			}
@@ -911,7 +918,7 @@ func repairTree(opts Options, res *RepairResult) error {
 	// 5. heads that do not belong to the log under the pin, tiles, keys,
 	// tree.rec
 	for _, a := range revoked {
-		to, err := l.f.moveHeadAside(a.size, a.sum)
+		to, err := l.f.moveHeadAsideMax(a.size, a.sum, l.maxHeadNote())
 		if err != nil {
 			return err
 		}

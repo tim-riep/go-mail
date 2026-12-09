@@ -20,8 +20,8 @@ var ErrWitnesses = errors.New("witness: invalid witness list")
 
 // WitnessSchema is one witness: its note name and Ed25519 public key,
 // and since version 1.5 (3.8) field 3, the ML-DSA-65 key of a hybrid
-// witness. The verifier key line is derived (note.NewEd25519VerifierKey),
-// so the key hash is never stored and cannot disagree with the key. The
+// witness. The verifier key line is derived (note.NewEd25519VerifierKey,
+// for a hybrid witness HybridVerifierKey), so the key hash is never stored and cannot disagree with the key. The
 // element is shared with the client pin (field 5, translog doc.go "Pin")
 // and is defined in store (store.WitnessSchema, task 07); MaxName equals
 // store.MaxWitnessName.
@@ -53,9 +53,9 @@ type Key struct {
 }
 
 // Verifier returns the note verifier of the key, built from the complete
-// entry (translog.NewWitnessEntryVerifier): until hybrid cosignatures
-// can be verified (P6) a hybrid key is refused with
-// translog.ErrHybridWitness.
+// entry (translog.NewWitnessEntryVerifier): a hybrid key gets only a
+// hybrid verifier, never one of its Ed25519 part, so an Ed25519
+// cosignature of a hybrid witness never counts (3.5 rule 8).
 func (k Key) Verifier() (note.Verifier, error) {
 	if err := CheckName(k.Name); err != nil {
 		return nil, err
