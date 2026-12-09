@@ -2,7 +2,6 @@ package translog
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"os"
@@ -954,8 +953,10 @@ func (l *fileLog) CheckPlatform(name string, data []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if hasType(data, keys.PlatformSuccessionSchema) {
+		// Both parts of the key against the pin (Entwurf 2.8): the
+		// Ed25519 key and the ML-DSA-65 key (or its absence).
 		if sc, err := keys.DecodePlatformSuccession(data); err == nil {
-			if k, ok := IdentityKey(l.ids, sc.Gen); ok && !k.Equal(sc.Pub) {
+			if k, ok := IdentitySignerKey(l.ids, sc.Gen); ok && !sameKey(k, sc.Key()) {
 				return fmt.Errorf("%w: succession %d names another key than the pin", ErrMismatch, sc.Gen)
 			}
 		}
@@ -1204,10 +1205,11 @@ func (l *fileLog) newestHead(logKeys []LogKey) (*Head, error) {
 	return l.openHead(size, l.known(logKeys))
 }
 
-// candidate is a LogKey with the certified key it came from.
+// candidate is a LogKey with the certified key it came from, in its
+// form.
 type candidate struct {
 	key LogKey
-	pub ed25519.PublicKey
+	pub keys.SignerKey
 }
 
 // candidates builds the log keys of doc.go "Platform generations" (task
@@ -1216,17 +1218,30 @@ type candidate struct {
 // named by a succession (logged, or from platform/ in a chain from the
 // list), logged or not; and every valid ingest certificate of s, the
 // state of the tree of the head being opened.
+//
+// Form (3.5 rules 8 and 9, Entwurf 2.8): the identity keys of the chain
+// carry their ML-DSA-65 part; a succession or certificate in platform/
+// whose form is not that of the pin is not taken over, and a hybrid
+// certificate gives only a hybrid verifier (NewLogVerifierFor), never
+// one of its Ed25519 part alone. Otherwise an attacker able to forge
+// Ed25519 signatures could plant an Ed25519 succession or certificate
+// and sign heads.
 func (l *fileLog) candidates(s *state) []candidate {
-	idk := map[uint32]ed25519.PublicKey{}
+	hybrid := hybridAnchor(l.ids)
+	idk := map[uint32]keys.SignerKey{}
 	for _, id := range l.ids {
-		idk[id.Gen] = id.Pub
+		idk[id.Gen] = id.Key()
 	}
 	// Generations above the pinned list: at most MaxIdentities of them
 	// (task 11, addendum point 4: an explicit bound instead of one that
 	// rests on the successions running out).
 	for n, g := 0, uint32(len(l.ids))+1; n < MaxIdentities && g > 1; n, g = n+1, g+1 {
 		if sc := s.Succs[g]; sc != nil {
-			idk[g] = sc.Pub
+			k, err := sc.key()
+			if err != nil || k.IsHybrid() != hybrid {
+				break
+			}
+			idk[g] = k
 			continue
 		}
 		data, err := l.st.ReadPlatformFile(succName(g))
@@ -1234,19 +1249,23 @@ func (l *fileLog) candidates(s *state) []candidate {
 			break
 		}
 		sc, err := keys.DecodePlatformSuccession(data)
-		if err != nil || sc.Gen != g || sc.Verify(idk[g-1], g-1) != nil {
+		prev, ok := idk[g-1]
+		if err != nil || !ok || sc.Gen != g || sc.IsHybrid() != hybrid || sc.VerifyBy(prev, g-1) != nil {
 			break
 		}
-		idk[g] = sc.Pub
+		idk[g] = sc.Key()
 	}
 	var out []candidate
-	add := func(gen uint32, pub ed25519.PublicKey, validFrom int64, issuer uint32) {
+	add := func(gen uint32, pub keys.SignerKey, validFrom int64, issuer uint32) {
+		if pub.IsHybrid() != hybrid {
+			return
+		}
 		for _, c := range out {
-			if c.key.Gen == gen && c.pub.Equal(pub) && c.key.ValidFrom == validFrom {
+			if c.key.Gen == gen && sameKey(c.pub, pub) && c.key.ValidFrom == validFrom {
 				return
 			}
 		}
-		v, err := NewLogVerifier(pub)
+		v, err := NewLogVerifierFor(pub)
 		if err != nil {
 			return
 		}
@@ -1263,15 +1282,21 @@ func (l *fileLog) candidates(s *state) []candidate {
 				continue
 			}
 			c, err := keys.DecodePlatformCert(data)
-			if err != nil || c.Role != keys.RoleIngest || c.Gen != g || idk[c.IdentityGen] == nil || c.Verify(idk[c.IdentityGen]) != nil {
+			if err != nil || c.Role != keys.RoleIngest || c.Gen != g || c.IsHybrid() != hybrid {
 				continue
 			}
-			add(c.Gen, c.Pub, c.ValidFrom, c.IdentityGen)
+			ik, ok := idk[c.IdentityGen]
+			if !ok || c.VerifyBy(ik) != nil {
+				continue
+			}
+			add(c.Gen, c.Key(), c.ValidFrom, c.IdentityGen)
 		}
 	}
 	for _, c := range s.Certs {
 		if c.Role == uint8(keys.RoleIngest) {
-			add(c.Gen, ed25519.PublicKey(c.Pub), c.ValidFrom, c.IdentityGen)
+			if k, err := c.key(); err == nil {
+				add(c.Gen, k, c.ValidFrom, c.IdentityGen)
+			}
 		}
 	}
 	return out
@@ -1283,7 +1308,7 @@ func mergeCandidates(a, b []candidate) []candidate {
 	for _, c := range b {
 		dup := false
 		for _, o := range a {
-			if o.key.Gen == c.key.Gen && o.pub.Equal(c.pub) && o.key.ValidFrom == c.key.ValidFrom {
+			if o.key.Gen == c.key.Gen && sameKey(o.pub, c.pub) && o.key.ValidFrom == c.key.ValidFrom {
 				dup = true
 				break
 			}
@@ -1293,6 +1318,13 @@ func mergeCandidates(a, b []candidate) []candidate {
 		}
 	}
 	return out
+}
+
+// sameCertKey reports whether the valid certificate c of the index
+// certifies exactly k (both parts).
+func sameCertKey(c *certState, k keys.SignerKey) bool {
+	ck, err := c.key()
+	return err == nil && sameKey(ck, k)
 }
 
 // judge sets Logged, Until, Revoked and RevokedAt of every candidate
@@ -1306,7 +1338,7 @@ func judge(s *state, cands []candidate) []LogKey {
 	for _, c := range cands {
 		k := c.key
 		lc := s.Certs[certName(keys.RoleIngest, k.Gen)]
-		k.Logged = lc != nil && bytes.Equal(lc.Pub, c.pub) && lc.ValidFrom == k.ValidFrom
+		k.Logged = lc != nil && sameCertKey(lc, c.pub) && lc.ValidFrom == k.ValidFrom
 		if k.Logged {
 			k.IdentityGen = lc.IdentityGen
 		}

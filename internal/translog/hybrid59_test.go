@@ -52,12 +52,13 @@ func hybridUserRec(t testing.TB, u *tuser, gens uint32) []byte {
 	return b
 }
 
-// TestHybridUserNotAdmitted (task 59, PLAN 17 Vorgabe 4): since P3
-// store.DecodeUser reads a hybrid user.rec, but the log does not bind
-// field 5 yet (3.5 rule 9, P3b). Until then every user.rec with field 5
-// is an invalid entry (ErrEntry, class "entry"): Append refuses it, an
-// entry written past Append occupies no key, Lookup and CheckUser never
-// return it. A user.rec without field 5 stays admitted.
+// TestHybridUserNotAdmitted (task 59, PLAN 17 Vorgabe 4; task 60): since
+// P3 store.DecodeUser reads a hybrid user.rec. Under a pin that is not
+// hybrid (this environment) every user.rec with field 5 is an invalid
+// entry by 3.5 rule 9 (task 60: ErrForm, an ErrOrder, class "order";
+// task 59 refused it with ErrEntry until the log bound field 5): Append
+// refuses it, an entry written past Append occupies no key, Lookup and
+// CheckUser never return it. A user.rec without field 5 stays admitted.
 func TestHybridUserNotAdmitted(t *testing.T) {
 	e := newEnv(t, 1, 1)
 	h := newUser(t)
@@ -68,10 +69,10 @@ func TestHybridUserNotAdmitted(t *testing.T) {
 		"AppendUser":     e.op.AppendUser(h.id, hyb),
 		"Append, 2 gens": func() error { _, err := e.op.Append(KindUser, hyb2); return err }(),
 	} {
-		if !errors.Is(err, ErrEntry) || !strings.Contains(err.Error(), errHybridUser) {
+		if !errors.Is(err, ErrForm) || !strings.Contains(err.Error(), "hybrid user under Ed25519 pin") {
 			t.Fatalf("%s of a hybrid user.rec: %v", name, err)
 		}
-		if errClass(err) != "entry" {
+		if errClass(err) != "order" {
 			t.Fatalf("%s: class %q", name, errClass(err))
 		}
 	}
@@ -104,7 +105,7 @@ func TestHybridUserNotAdmitted(t *testing.T) {
 	}
 	e.op = e.openOp()
 	got := e.op.(*operatorLog).Invalid()
-	if len(got) != 1 || got[0].Class != "entry" {
+	if len(got) != 1 || got[0].Class != "order" {
 		t.Fatalf("invalid entries %v", got)
 	}
 	if err := e.op.CheckUser(h2.id, hraw); err == nil {
@@ -115,7 +116,7 @@ func TestHybridUserNotAdmitted(t *testing.T) {
 	if _, err := c.Refresh(e.now); err != nil {
 		t.Fatal(err)
 	}
-	if inv := c.Invalid(); len(inv) != 1 || inv[0].Class != "entry" {
+	if inv := c.Invalid(); len(inv) != 1 || inv[0].Class != "order" {
 		t.Fatalf("client invalid entries %v", inv)
 	}
 	if es, err := c.Lookup(KindUser, h2.id[:]); err != nil || len(es) != 0 {

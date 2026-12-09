@@ -3,6 +3,7 @@ package translog
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"golang.org/x/mod/sumdb/note"
 	"golang.org/x/mod/sumdb/tlog"
 
+	"github.com/tim-riep/go-mail/internal/keys"
 	"github.com/tim-riep/go-mail/internal/store"
 )
 
@@ -124,6 +126,22 @@ var (
 // identity generation issued, with a time at or after revoked_at_time.
 // It wraps ErrOrder: no later entry can repair it.
 var ErrRevoked = fmt.Errorf("%w: platform generation revoked by the pin", ErrOrder)
+
+// ErrForm: the entry is not in the form of the pin (3.5 rules 8 and 9,
+// D98): under a hybrid pin a user without ML-DSA root (field 5), an
+// epoch of suite 1, a certificate or succession without ML-DSA key;
+// under a pin that is not hybrid the hybrid counterparts; an epoch whose
+// signer is not in the form of its suite. The form of a platform never
+// changes, so no later entry can repair it: it wraps ErrOrder (class
+// "order").
+var ErrForm = fmt.Errorf("%w: entry not in the form of the pin", ErrOrder)
+
+// ErrHybridWitness: a witness entry (of a pin or of witnesses.rec) with
+// an ML-DSA key. Until hybrid cosignatures can be verified (task P6,
+// Entwurf 2.10 "Zwischenstand bis P6", O13), NewWitnessEntryVerifier
+// refuses it, so that no Ed25519 cosignature ever counts for a hybrid
+// witness. It wraps ErrWitness.
+var ErrHybridWitness = fmt.Errorf("%w: hybrid witnesses are not supported yet", ErrWitness)
 
 // ErrRevokedHead: a file heads/<size>.sig holds a head of this log and
 // size whose log signature verifies only with an ingest generation that
@@ -272,10 +290,12 @@ func revokedSince(list []Revoked, role uint8, gen, issuer uint32) (bool, int64) 
 // revocation list (pin field 7) of a decoded pin in the form of Verifier
 // and Options. The pin passed store.DecodePlatformPin or Encode, whose
 // rules equal CheckIdentities and CheckRevoked; the slices are copies.
+// The ML-DSA key of a hybrid identity (field 3 of field 8) is carried
+// over, so that the anchor keeps the form of the pin.
 func AnchorFromPin(p *store.PlatformPin) ([]Identity, []Revoked) {
 	ids := make([]Identity, 0, len(p.Identities))
 	for _, id := range p.Identities {
-		ids = append(ids, Identity{Gen: id.Gen, Pub: append(ed25519.PublicKey(nil), id.Pub...)})
+		ids = append(ids, Identity{Gen: id.Gen, Pub: append(ed25519.PublicKey(nil), id.Pub...), PubMLDSA: id.PubMLDSA})
 	}
 	var rev []Revoked
 	for _, r := range p.Revoked {
@@ -287,10 +307,32 @@ func AnchorFromPin(p *store.PlatformPin) ([]Identity, []Revoked) {
 // Identity is a platform identity generation and its public key: the
 // anchor against which platform certificates and successions in the log
 // are validated (doc.go "Validity rules"). For a client it comes from
-// the pin, never from the data directory.
+// the pin, never from the data directory. PubMLDSA is the ML-DSA-65 key
+// of a hybrid identity (pin field 3 of field 8, field 9 for the current
+// one), nil otherwise (version 1.5, additive).
 type Identity struct {
-	Gen uint32
-	Pub ed25519.PublicKey
+	Gen      uint32
+	Pub      ed25519.PublicKey
+	PubMLDSA *mldsa.PublicKey
+}
+
+// Key returns the identity key in its form: hybrid with PubMLDSA,
+// Ed25519 alone otherwise.
+func (id Identity) Key() keys.SignerKey {
+	return keys.SignerKey{Ed25519: id.Pub, MLDSA: id.PubMLDSA}
+}
+
+// hybridAnchor reports whether the identity list ids is the one of a
+// hybrid pin. A list that passed CheckIdentities is hybrid entirely or
+// not at all, so its last element decides.
+func hybridAnchor(ids []Identity) bool {
+	return len(ids) > 0 && ids[len(ids)-1].PubMLDSA != nil
+}
+
+// sameKey reports whether a and b are the same key in the same form:
+// equal Ed25519 parts and both without ML-DSA part or with equal ones.
+func sameKey(a, b keys.SignerKey) bool {
+	return bytes.Equal(a.Ed25519, b.Ed25519) && len(a.Ed25519) == ed25519.PublicKeySize && store.SameMLDSAPub(a.MLDSA, b.MLDSA)
 }
 
 // MaxIdentities is the longest identity list of a pin (field 8). Reading:
@@ -303,13 +345,20 @@ type Identity struct {
 // MaxPinFile.
 const MaxIdentities = 256
 
-// MaxPinFile is the read limit for identity-<gen>.pin (task 07:
-// store.ReadFileLimited with this limit wherever a pin is read, client
-// and server). It covers the largest pin, about 23 KiB with
-// MaxIdentities generations, MaxWitnesses witnesses and an origin of
-// MaxOrigin bytes, and about 61 KiB with MaxRevoked elements in field 7
-// besides (TestPinSize).
-const MaxPinFile = 64 << 10
+// MaxPinFile is the read limit for identity-<gen>.pin in either form
+// (task 07: store.ReadFileLimited with this limit wherever a pin is
+// read, client and server; version 1.5: 640 KiB, 3.8). A pin carries its
+// form itself, so every pin is read with the limit of the hybrid form:
+// the largest hybrid pin, with MaxIdentities generations, MaxWitnesses
+// witnesses, MaxRevoked elements in field 7 and an origin of MaxOrigin
+// bytes, takes 596,525 bytes (TestPinSize).
+const MaxPinFile = 640 << 10
+
+// MaxPinFileEd25519 is the limit of a pin that is not hybrid, checked
+// after decoding (store.DecodePlatformPin, 3.8): the limit it had before
+// version 1.5. The largest such pin takes about 23 KiB, and about 61 KiB
+// with MaxRevoked elements in field 7 besides (TestPinSize).
+const MaxPinFileEd25519 = 64 << 10
 
 // MaxRevoked is the most elements pin field 7 may hold (D93 (1), doc.go
 // "Pin", task 07 finding Q10 (1); store.MaxPinRevoked). With MaxRevoked
@@ -323,11 +372,15 @@ const MaxRevoked = 2 * MaxIdentities
 // "Pin", task 03c finding 3): 1 to MaxIdentities elements with the
 // generations 1, 2, ... in this order, every key of ed25519.PublicKeySize
 // bytes and distinct from the others, and the last element equal to
-// current (pin fields 1 and 2). Errors wrap ErrPin.
+// current (pin fields 1 and 2). The list has the form of current (3.5
+// rule 9, 3.8): with current.PubMLDSA set (pin field 9) every element
+// carries a distinct ML-DSA-65 key and the last one equals field 9;
+// without it no element carries one. Errors wrap ErrPin.
 func CheckIdentities(list []Identity, current Identity) error {
 	if len(list) == 0 || len(list) > MaxIdentities {
 		return fmt.Errorf("%w: identity list has %d generations", ErrPin, len(list))
 	}
+	hybrid := current.PubMLDSA != nil
 	for i, id := range list {
 		if id.Gen != uint32(i+1) {
 			return fmt.Errorf("%w: identity generations must run from 1 without gaps", ErrPin)
@@ -335,28 +388,49 @@ func CheckIdentities(list []Identity, current Identity) error {
 		if len(id.Pub) != ed25519.PublicKeySize {
 			return fmt.Errorf("%w: identity key has wrong length", ErrPin)
 		}
+		if (id.PubMLDSA != nil) != hybrid {
+			return fmt.Errorf("%w: %w: identity generation %d is not in the form of the pin", ErrPin, keys.ErrForm, id.Gen)
+		}
+		if hybrid && len(id.PubMLDSA.Bytes()) != keys.MLDSAPublicKeySize {
+			return fmt.Errorf("%w: identity ML-DSA key has wrong length", ErrPin)
+		}
 		for _, o := range list[:i] {
-			if bytes.Equal(o.Pub, id.Pub) {
+			if bytes.Equal(o.Pub, id.Pub) || hybrid && o.PubMLDSA.Equal(id.PubMLDSA) {
 				return fmt.Errorf("%w: identity key repeated", ErrPin)
 			}
 		}
 	}
 	last := list[len(list)-1]
-	if last.Gen != current.Gen || !bytes.Equal(last.Pub, current.Pub) {
+	if last.Gen != current.Gen || !bytes.Equal(last.Pub, current.Pub) || !store.SameMLDSAPub(last.PubMLDSA, current.PubMLDSA) {
 		return fmt.Errorf("%w: identity list does not end with the current generation", ErrPin)
 	}
 	return nil
 }
 
-// IdentityKey returns the key of identity generation gen from a list
-// that passed CheckIdentities, and false when the list does not reach
-// gen (the key then comes from a valid succession in the log, doc.go
-// "Validity rules").
+// IdentityKey returns the Ed25519 key of identity generation gen from a
+// list that passed CheckIdentities, and false when the list does not
+// reach gen (the key then comes from a valid succession in the log,
+// doc.go "Validity rules"). It sees only the Ed25519 form: for a hybrid
+// identity (PubMLDSA set) it reports false (PLAN 17 "Umsetzung"), so
+// that no caller verifies with the Ed25519 part of a hybrid key alone;
+// the full key comes from IdentitySignerKey.
 func IdentityKey(list []Identity, gen uint32) (ed25519.PublicKey, bool) {
-	if gen == 0 || uint64(gen) > uint64(len(list)) || list[gen-1].Gen != gen {
+	k, ok := IdentitySignerKey(list, gen)
+	if !ok || k.IsHybrid() {
 		return nil, false
 	}
-	return list[gen-1].Pub, true
+	return k.Ed25519, true
+}
+
+// IdentitySignerKey returns the key of identity generation gen in its
+// form (Ed25519 alone, or hybrid with the ML-DSA-65 key) from a list
+// that passed CheckIdentities, and false when the list does not reach
+// gen.
+func IdentitySignerKey(list []Identity, gen uint32) (keys.SignerKey, bool) {
+	if gen == 0 || uint64(gen) > uint64(len(list)) || list[gen-1].Gen != gen {
+		return keys.SignerKey{}, false
+	}
+	return list[gen-1].Key(), true
 }
 
 // LogKey is a key that may sign heads (Q4: an ingest generation) together
@@ -1000,10 +1074,28 @@ func CheckRecordProof(proof tlog.RecordProof, t int64, th tlog.Hash, n int64, le
 	return nil
 }
 
+// NewWitnessEntryVerifier returns the note verifier of a complete witness
+// entry as a pin (field 5) or platform/witnesses.rec lists it: name,
+// Ed25519 key and the ML-DSA-65 key of a hybrid witness (nil
+// otherwise). Every site that builds witness verifiers from a pin or
+// from witnesses.rec uses it (Entwurf 2.10, O13). Until hybrid
+// cosignatures can be verified (P6) an entry with an ML-DSA key is
+// refused with ErrHybridWitness: a verifier of its Ed25519 part alone
+// would count Ed25519 cosignatures of a hybrid witness (3.5 rule 8).
+// An entry without ML-DSA key gets NewWitnessVerifier.
+func NewWitnessEntryVerifier(name string, pub ed25519.PublicKey, pubMLDSA *mldsa.PublicKey) (note.Verifier, error) {
+	if pubMLDSA != nil {
+		return nil, ErrHybridWitness
+	}
+	return NewWitnessVerifier(name, pub)
+}
+
 // NewWitnessVerifier returns the note verifier of a witness key (name
-// and Ed25519 public key as in witnesses.rec and the pin). The verifier
-// keeps the key, so that Verifier.checkConfig can refuse one key under
-// two names (task 07b finding 8).
+// and Ed25519 public key as in witnesses.rec and the pin) of a witness
+// that is not hybrid; entries of a pin or of witnesses.rec go through
+// NewWitnessEntryVerifier. The verifier keeps the key, so that
+// Verifier.checkConfig can refuse one key under two names (task 07b
+// finding 8).
 func NewWitnessVerifier(name string, pub ed25519.PublicKey) (note.Verifier, error) {
 	if name == LogSignerName {
 		return nil, fmt.Errorf("%w: a witness cannot use the log's name", ErrWitness)

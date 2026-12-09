@@ -283,10 +283,9 @@ func (e *Env) beforeRefresh() {
 // platform/witnesses.rec.
 func openOperator(t testing.TB, st *store.Store, pin *store.PlatformPin) translog.Operator {
 	t.Helper()
-	ids := make([]translog.Identity, 0, len(pin.Identities))
-	for _, id := range pin.Identities {
-		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: id.Pub})
-	}
+	// The identity list through AnchorFromPin (with the ML-DSA keys of a
+	// hybrid pin); field 7 stays out, as before.
+	ids, _ := translog.AnchorFromPin(pin)
 	wr, err := st.ReadPlatformFile("witnesses.rec")
 	if err != nil {
 		t.Fatal(err)

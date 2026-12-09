@@ -756,15 +756,28 @@ func DecodeHybridPlatformKey(data []byte) (role uint8, gen uint32, priv *keys.Hy
 
 // Limits of the pin and of the witness list (translog doc.go "Pin"). The
 // package translog keeps constants of the same value (MaxPinFile,
-// MaxOrigin, MaxWitnesses, MaxIdentities; store.MaxOrigin is in
-// checkpoint.go) and its tests check that they
+// MaxPinFileEd25519, MaxOrigin, MaxWitnesses, MaxIdentities;
+// store.MaxOrigin is in checkpoint.go) and its tests check that they
 // agree; store cannot import translog.
+//
+// Version 1.5 (3.8, Entwurf 2.14): a pin carries its form itself, so no
+// form is known before it is read. Every pin is therefore read with the
+// limit of the hybrid form, MaxPinFile = 640 KiB (the largest hybrid pin
+// of 256 identities, 16 witnesses and 512 revoked generations takes
+// 596,525 bytes), and a pin that is not hybrid is refused after decoding
+// when its encoding exceeds MaxPinFileEd25519 = 64 KiB, the limit it had
+// before version 1.5 (the largest pin without ML-DSA keys takes about 23
+// KiB, with MaxPinRevoked elements in field 7 (D93) about 61 KiB;
+// translog TestPinSize). DecodePlatformPin and PlatformPin.Encode apply
+// both; ReadPlatformPin and the pin reader of gomail-server read with
+// MaxPinFile.
 const (
-	// MaxPinFile is the read limit for identity-<gen>.pin
-	// (ReadPlatformPin): the largest pin of fields 1 to 6 and 8 takes about
-	// 23 KiB, and with MaxPinRevoked elements in field 7 (D93) about 61
-	// KiB (translog TestPinSize).
-	MaxPinFile = 64 << 10
+	// MaxPinFile is the read limit for identity-<gen>.pin in either form
+	// (ReadPlatformPin, the pin reader of gomail-server).
+	MaxPinFile = 640 << 10
+	// MaxPinFileEd25519 is the largest encoding of a pin that is not
+	// hybrid (no field 9), checked after decoding.
+	MaxPinFileEd25519 = 64 << 10
 	// MaxPinWitnesses is the most witnesses of a pin
 	// (translog.MaxWitnesses).
 	MaxPinWitnesses = 16
@@ -786,17 +799,24 @@ const logSignerName = "gomail-log"
 // (translog doc.go "Pin", field 5; the element of platform/witnesses.rec,
 // package witness). The verifier key line is derived
 // (note.NewEd25519VerifierKey), so the key hash is never stored and cannot
-// disagree with the key.
+// disagree with the key. Version 1.5 (3.8) adds field 3 pub_mldsa, the
+// ML-DSA-65 key of a hybrid witness: present exactly in a hybrid pin or
+// witness list, which carries it for every witness (ganz oder gar
+// nicht, 3.5 rule 9).
 var WitnessSchema = rec.MustSchema("gomail/v1/rec/witness",
 	rec.Field{Num: 1, Name: "name", Kind: rec.String, MaxLen: MaxWitnessName, Required: true},
 	rec.Field{Num: 2, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
+	rec.Field{Num: 3, Name: "pub_mldsa", Kind: rec.Bytes, Size: keys.MLDSAPublicKeySize},
 )
 
 // PlatformIdentitySchema is one generation of the platform identity in
-// the identity list of a pin (field 8).
+// the identity list of a pin (field 8). Version 1.5 (3.8) adds field 3
+// pub_mldsa, the ML-DSA-65 key of a hybrid identity generation: present
+// exactly in a hybrid pin, for every generation of its list.
 var PlatformIdentitySchema = rec.MustSchema("gomail/v1/rec/platform-identity",
 	rec.Field{Num: 1, Name: "gen", Kind: rec.U32, Required: true},
 	rec.Field{Num: 2, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
+	rec.Field{Num: 3, Name: "pub_mldsa", Kind: rec.Bytes, Size: keys.MLDSAPublicKeySize},
 )
 
 // PlatformRevokedSchema is one revoked platform key generation in field 7
@@ -825,10 +845,18 @@ var PlatformRevokedSchema = rec.MustSchema("gomail/v1/rec/platform-revoked",
 //	6 min_witnesses  quorum: 1 <= min <= len(witnesses), 2*min > len(witnesses)
 //	7 revoked        optional: revoked generations (PlatformRevokedSchema, CheckPinRevoked)
 //	8 identities     every identity generation from 1 to gen (PlatformIdentitySchema)
+//	9 pub_mldsa      optional: the ML-DSA-65 key of the current identity (version 1.5)
 //
 // Field 7 (D93 (1)) is optional and never encoded empty: a pin without
 // revoked generations has no field 7 and keeps the encoding it had before
 // D93 byte for byte; a pin with a present but empty field 7 is refused.
+//
+// Field 9 (version 1.5, 3.8) makes the pin hybrid: it is present exactly
+// when every element of fields 8 and 5 carries its field 3, and then
+// equals field 3 of the last element of field 8, as field 2 equals its
+// Ed25519 key. A pin is hybrid entirely or not at all (3.5 rule 9); a
+// pin that mixes the forms is refused (CheckPinForm). A pin without
+// field 9 has the encoding it had before version 1.5, byte for byte.
 var PlatformPinSchema = rec.MustSchema("gomail/v1/rec/platform-pin",
 	rec.Field{Num: 1, Name: "gen", Kind: rec.U32, Required: true},
 	rec.Field{Num: 2, Name: "pub", Kind: rec.Bytes, Size: ed25519.PublicKeySize, Required: true},
@@ -838,18 +866,52 @@ var PlatformPinSchema = rec.MustSchema("gomail/v1/rec/platform-pin",
 	rec.Field{Num: 6, Name: "min_witnesses", Kind: rec.U32, Required: true},
 	rec.Field{Num: 7, Name: "revoked", Kind: rec.List, Elem: PlatformRevokedSchema, MaxCount: MaxPinRevoked},
 	rec.Field{Num: 8, Name: "identities", Kind: rec.List, Elem: PlatformIdentitySchema, MaxCount: MaxPinIdentities, Required: true},
+	rec.Field{Num: 9, Name: "pub_mldsa", Kind: rec.Bytes, Size: keys.MLDSAPublicKeySize},
 )
 
-// Witness is a pinned witness.
+// Witness is a pinned witness. PubMLDSA is the ML-DSA-65 key of a hybrid
+// witness (field 3), nil otherwise.
 type Witness struct {
-	Name string
-	Pub  ed25519.PublicKey
+	Name     string
+	Pub      ed25519.PublicKey
+	PubMLDSA *mldsa.PublicKey
 }
 
-// PlatformIdentity is one generation of the platform identity.
+// PlatformIdentity is one generation of the platform identity. PubMLDSA
+// is its ML-DSA-65 key in a hybrid pin (field 3), nil otherwise.
 type PlatformIdentity struct {
-	Gen uint32
-	Pub ed25519.PublicKey
+	Gen      uint32
+	Pub      ed25519.PublicKey
+	PubMLDSA *mldsa.PublicKey
+}
+
+// Key returns the identity key of the generation in its form.
+func (id PlatformIdentity) Key() keys.SignerKey {
+	return keys.SignerKey{Ed25519: id.Pub, MLDSA: id.PubMLDSA}
+}
+
+// SameMLDSAPub reports whether a and b are the same optional ML-DSA-65
+// key: both absent, or both present and equal. Copy and comparison
+// sites of pin and witness entries (Entwurf 2.10, O13) compare both
+// parts of a key with it.
+func SameMLDSAPub(a, b *mldsa.PublicKey) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Equal(b)
+}
+
+// decodeMLDSAPub decodes an optional ML-DSA-65 field of exactly
+// keys.MLDSAPublicKeySize bytes (the schema fixes the length).
+func decodeMLDSAPub(r *rec.Record, n uint8) (*mldsa.PublicKey, error) {
+	if !r.Has(n) {
+		return nil, nil
+	}
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), r.Bytes(n))
+	if err != nil {
+		return nil, fmt.Errorf("%w: field %d is not an ML-DSA-65 key", ErrRecord, n)
+	}
+	return pk, nil
 }
 
 // PlatformRevoked is a revoked platform key generation (pin field 7,
@@ -870,8 +932,11 @@ type PlatformRevoked struct {
 // PlatformPin is a trusted platform identity together with the anchor of
 // the transparency log.
 type PlatformPin struct {
-	Gen          uint32
-	Pub          ed25519.PublicKey
+	Gen uint32
+	Pub ed25519.PublicKey
+	// PubMLDSA is field 9, the ML-DSA-65 key of the current identity:
+	// set exactly for a hybrid pin (IsHybrid).
+	PubMLDSA     *mldsa.PublicKey
 	Dev          bool
 	Origin       string
 	Witnesses    []Witness
@@ -884,6 +949,15 @@ type PlatformPin struct {
 	// ascending order; the last element is (Gen, Pub).
 	Identities []PlatformIdentity
 }
+
+// IsHybrid reports whether p is a hybrid pin: its current identity
+// carries an ML-DSA-65 key (field 9, 2.3). A pin that passed
+// DecodePlatformPin or Encode then carries one for every identity and
+// every witness (CheckPinForm).
+func (p *PlatformPin) IsHybrid() bool { return p != nil && p.PubMLDSA != nil }
+
+// Key returns the current identity key (fields 2 and 9) in its form.
+func (p *PlatformPin) Key() keys.SignerKey { return keys.SignerKey{Ed25519: p.Pub, MLDSA: p.PubMLDSA} }
 
 // FindRevoked returns the element of field 7 for (role, gen) and whether
 // there is one.
@@ -984,7 +1058,10 @@ func CheckWitnessQuorum(min, n int) error {
 
 // CheckWitnesses checks a witness list with its quorum: at most
 // MaxPinWitnesses witnesses, valid and unique names, keys of
-// ed25519.PublicKeySize bytes and unique, and CheckWitnessQuorum.
+// ed25519.PublicKeySize bytes and unique, and CheckWitnessQuorum. A
+// hybrid list (ML-DSA keys, CheckWitnessForms) must also have unique
+// ML-DSA keys: no part of a witness key repeats between two witnesses
+// (2.7, Entwurf 2.10).
 func CheckWitnesses(list []Witness, min int) error {
 	if len(list) > MaxPinWitnesses {
 		return fmt.Errorf("%w: %d witnesses", ErrRecord, len(list))
@@ -999,11 +1076,43 @@ func CheckWitnesses(list []Witness, min int) error {
 		if len(w.Pub) != ed25519.PublicKeySize {
 			return fmt.Errorf("%w: witness key length", ErrRecord)
 		}
+		if w.PubMLDSA != nil && !validMLDSAPub(w.PubMLDSA) {
+			return fmt.Errorf("%w: witness ML-DSA key", ErrRecord)
+		}
 		for _, o := range list[:i] {
 			if o.Name == w.Name || o.Pub.Equal(w.Pub) {
 				return fmt.Errorf("%w: duplicate witness", ErrRecord)
 			}
+			if o.PubMLDSA != nil && w.PubMLDSA != nil && o.PubMLDSA.Equal(w.PubMLDSA) {
+				return fmt.Errorf("%w: duplicate witness ML-DSA key", ErrRecord)
+			}
 		}
+	}
+	return nil
+}
+
+// CheckPinForm checks the form of a pin (3.8, 3.5 rule 9): field 9
+// (pubMLDSA) is present exactly when every identity of field 8 and every
+// witness of field 5 carries its ML-DSA key (field 3), and then equals
+// the ML-DSA key of the last identity. A pin that mixes the forms is
+// refused (keys.ErrForm).
+func CheckPinForm(pubMLDSA *mldsa.PublicKey, ids []PlatformIdentity, ws []Witness) error {
+	hybrid := pubMLDSA != nil
+	if hybrid && !validMLDSAPub(pubMLDSA) {
+		return fmt.Errorf("%w: field 9 is not an ML-DSA-65 key", ErrRecord)
+	}
+	for _, id := range ids {
+		if (id.PubMLDSA != nil) != hybrid {
+			return fmt.Errorf("%w: %w: identity generation %d is not in the form of the pin", ErrRecord, keys.ErrForm, id.Gen)
+		}
+	}
+	for _, w := range ws {
+		if (w.PubMLDSA != nil) != hybrid {
+			return fmt.Errorf("%w: %w: witness is not in the form of the pin", ErrRecord, keys.ErrForm)
+		}
+	}
+	if hybrid && (len(ids) == 0 || !ids[len(ids)-1].PubMLDSA.Equal(pubMLDSA)) {
+		return fmt.Errorf("%w: field 9 differs from the ML-DSA key of the current identity", ErrRecord)
 	}
 	return nil
 }
@@ -1011,8 +1120,10 @@ func CheckWitnesses(list []Witness, min int) error {
 // CheckPinIdentities checks the identity list of a pin (field 8,
 // translog.CheckIdentities): 1 to MaxPinIdentities elements with the
 // generations 1, 2, ... in this order, every key of
-// ed25519.PublicKeySize bytes and distinct from the others, and the last
-// element equal to (gen, pub).
+// ed25519.PublicKeySize bytes and distinct from the others (an ML-DSA
+// key, where present, as well), and the last element equal to (gen,
+// pub). The form of the list (field 3 of its elements) is checked by
+// CheckPinForm.
 func CheckPinIdentities(list []PlatformIdentity, gen uint32, pub ed25519.PublicKey) error {
 	if len(list) == 0 || len(list) > MaxPinIdentities {
 		return fmt.Errorf("%w: identity list has %d generations", ErrRecord, len(list))
@@ -1024,9 +1135,15 @@ func CheckPinIdentities(list []PlatformIdentity, gen uint32, pub ed25519.PublicK
 		if len(id.Pub) != ed25519.PublicKeySize {
 			return fmt.Errorf("%w: identity key length", ErrRecord)
 		}
+		if id.PubMLDSA != nil && !validMLDSAPub(id.PubMLDSA) {
+			return fmt.Errorf("%w: identity ML-DSA key", ErrRecord)
+		}
 		for _, o := range list[:i] {
 			if o.Pub.Equal(id.Pub) {
 				return fmt.Errorf("%w: identity key repeated", ErrRecord)
+			}
+			if o.PubMLDSA != nil && id.PubMLDSA != nil && o.PubMLDSA.Equal(id.PubMLDSA) {
+				return fmt.Errorf("%w: identity ML-DSA key repeated", ErrRecord)
 			}
 		}
 	}
@@ -1050,7 +1167,20 @@ func (p *PlatformPin) check() error {
 	if err := CheckPinRevoked(p.Revoked, p.Gen); err != nil {
 		return err
 	}
-	return CheckPinIdentities(p.Identities, p.Gen, p.Pub)
+	if err := CheckPinIdentities(p.Identities, p.Gen, p.Pub); err != nil {
+		return err
+	}
+	return CheckPinForm(p.PubMLDSA, p.Identities, p.Witnesses)
+}
+
+// checkPinSize refuses a pin that is not hybrid and whose encoding
+// exceeds MaxPinFileEd25519 (3.8): its form is known only after
+// decoding, the read limit MaxPinFile is that of the hybrid form.
+func (p *PlatformPin) checkPinSize(n int) error {
+	if !p.IsHybrid() && n > MaxPinFileEd25519 {
+		return fmt.Errorf("%w: pin without ML-DSA keys of %d bytes, at most %d", ErrRecord, n, MaxPinFileEd25519)
+	}
+	return nil
 }
 
 // Encode returns the canonical encoding after checking every rule that
@@ -1065,14 +1195,27 @@ func (p *PlatformPin) Encode() ([]byte, error) {
 	}
 	ws := make([]*rec.Record, 0, len(p.Witnesses))
 	for _, w := range p.Witnesses {
-		ws = append(ws, rec.New(WitnessSchema).SetString(1, w.Name).SetBytes(2, w.Pub))
+		wr := rec.New(WitnessSchema).SetString(1, w.Name).SetBytes(2, w.Pub)
+		if w.PubMLDSA != nil {
+			wr.SetBytes(3, w.PubMLDSA.Bytes())
+		}
+		ws = append(ws, wr)
 	}
 	ids := make([]*rec.Record, 0, len(p.Identities))
 	for _, id := range p.Identities {
-		ids = append(ids, rec.New(PlatformIdentitySchema).SetU32(1, id.Gen).SetBytes(2, id.Pub))
+		ir := rec.New(PlatformIdentitySchema).SetU32(1, id.Gen).SetBytes(2, id.Pub)
+		if id.PubMLDSA != nil {
+			ir.SetBytes(3, id.PubMLDSA.Bytes())
+		}
+		ids = append(ids, ir)
 	}
 	r := rec.New(PlatformPinSchema).SetU32(1, p.Gen).SetBytes(2, p.Pub).SetU8(3, dev).
 		SetString(4, p.Origin).SetList(5, ws).SetU32(6, uint32(p.MinWitnesses)).SetList(8, ids)
+	if p.PubMLDSA != nil {
+		// Absent in a pin that is not hybrid, which keeps its encoding
+		// from before version 1.5 byte for byte.
+		r.SetBytes(9, p.PubMLDSA.Bytes())
+	}
 	if len(p.Revoked) > 0 {
 		// An empty field 7 is never encoded (canonical form): a pin
 		// without revoked generations keeps its encoding byte for byte.
@@ -1082,14 +1225,23 @@ func (p *PlatformPin) Encode() ([]byte, error) {
 		}
 		r.SetList(7, rv)
 	}
-	return r.Encode()
+	b, err := r.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.checkPinSize(len(b)); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // DecodePlatformPin decodes a pin strictly: the dev flag 0 or 1, a valid
 // origin, a witness list with unique names and keys and an admissible
 // quorum (CheckWitnesses, translog doc.go "Witness quorum"), field 7
-// absent or a non-empty list that passes CheckPinRevoked, and an
-// identity list that passes CheckPinIdentities.
+// absent or a non-empty list that passes CheckPinRevoked, an identity
+// list that passes CheckPinIdentities, the form of CheckPinForm (field
+// 9 exactly when every identity and witness carries an ML-DSA key) and,
+// for a pin that is not hybrid, at most MaxPinFileEd25519 bytes.
 func DecodePlatformPin(data []byte) (*PlatformPin, error) {
 	r, err := rec.Decode(PlatformPinSchema, data)
 	if err != nil {
@@ -1099,8 +1251,15 @@ func DecodePlatformPin(data []byte) (*PlatformPin, error) {
 		return nil, fmt.Errorf("%w: invalid platform pin", ErrRecord)
 	}
 	p := &PlatformPin{Gen: r.U32(1), Pub: ed25519.PublicKey(r.Bytes(2)), Dev: r.U8(3) == 1, Origin: r.String(4), MinWitnesses: int(r.U32(6))}
+	if p.PubMLDSA, err = decodeMLDSAPub(r, 9); err != nil {
+		return nil, err
+	}
 	for _, e := range r.List(5) {
-		p.Witnesses = append(p.Witnesses, Witness{Name: e.String(1), Pub: ed25519.PublicKey(e.Bytes(2))})
+		w := Witness{Name: e.String(1), Pub: ed25519.PublicKey(e.Bytes(2))}
+		if w.PubMLDSA, err = decodeMLDSAPub(e, 3); err != nil {
+			return nil, err
+		}
+		p.Witnesses = append(p.Witnesses, w)
 	}
 	if r.Has(7) {
 		// An empty list is never encoded (canonical form).
@@ -1114,9 +1273,16 @@ func DecodePlatformPin(data []byte) (*PlatformPin, error) {
 		}
 	}
 	for _, e := range r.List(8) {
-		p.Identities = append(p.Identities, PlatformIdentity{Gen: e.U32(1), Pub: ed25519.PublicKey(e.Bytes(2))})
+		id := PlatformIdentity{Gen: e.U32(1), Pub: ed25519.PublicKey(e.Bytes(2))}
+		if id.PubMLDSA, err = decodeMLDSAPub(e, 3); err != nil {
+			return nil, err
+		}
+		p.Identities = append(p.Identities, id)
 	}
 	if err := p.check(); err != nil {
+		return nil, err
+	}
+	if err := p.checkPinSize(len(data)); err != nil {
 		return nil, err
 	}
 	return p, nil

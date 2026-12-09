@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -40,19 +38,23 @@ var platformName = regexp.MustCompile(`^(identity|admin|ingest)-([1-9][0-9]{0,9}
 // new successions and certificates against another identity list than
 // the clients. A file that does not decode is refused as well (fail
 // closed). Other files of platform/ (witnesses.rec, temporary files)
-// are not looked at.
+// are not looked at. Keys are compared in full (version 1.5): an
+// identity-<g>.pub must hold the key in the form of the pin
+// (store.PlatformPubMatches: 32 bytes Ed25519, or 1,984 bytes with the
+// ML-DSA-65 key of a hybrid pin), and a succession must name both parts
+// of the listed key.
 func checkPlatformPin(st *store.Store, pin *store.PlatformPin) error {
 	entries, err := store.ReadDir(st.Path("platform"))
 	if err != nil {
 		return err
 	}
-	listed := func(g uint32) ed25519.PublicKey {
+	listed := func(g uint32) (keys.SignerKey, bool) {
 		for _, id := range pin.Identities {
 			if id.Gen == g {
-				return id.Pub
+				return id.Key(), true
 			}
 		}
-		return nil
+		return keys.SignerKey{}, false
 	}
 	unknown := func(name string, g uint32) error {
 		return fmt.Errorf("%w: platform/%s nennt die Identitätsgeneration %d, der Pin (--pin) kennt nur 1 bis %d; "+
@@ -83,9 +85,12 @@ func checkPlatformPin(st *store.Store, pin *store.PlatformPin) error {
 			if err != nil {
 				return err
 			}
-			want := listed(g)
+			want, ok := listed(g)
+			if !ok {
+				return contradicts(name)
+			}
 			if m[3] == "pub" {
-				if !bytes.Equal(data, want) {
+				if !store.PlatformPubMatches(data, want) {
 					return contradicts(name)
 				}
 				continue
@@ -94,7 +99,7 @@ func checkPlatformPin(st *store.Store, pin *store.PlatformPin) error {
 			if err != nil {
 				return fmt.Errorf("platform/%s: %w", name, err)
 			}
-			if s.Gen != g || !s.Pub.Equal(want) {
+			if s.Gen != g || !s.Pub.Equal(want.Ed25519) || !store.SameMLDSAPub(s.PubMLDSA, want.MLDSA) {
 				return contradicts(name)
 			}
 		case m[3] == "cert":

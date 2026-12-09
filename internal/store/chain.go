@@ -95,7 +95,7 @@ func (c *Chain) Add(e *Epoch, data []byte) error {
 	}
 	enc, err := e.Encode()
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrChain, err)
+		return fmt.Errorf("%w: %w", ErrChain, err)
 	}
 	if !bytes.Equal(enc, data) {
 		return fmt.Errorf("%w: epoch %d does not match its encoding", ErrChain, e.Number)
@@ -116,7 +116,7 @@ func (c *Chain) Add(e *Epoch, data []byte) error {
 			return fmt.Errorf("%w: epoch %d does not name epoch %d", ErrChain, e.Number, prev.Number)
 		}
 		if err := envelope.CheckSuiteTransition(prev.Suite, e.Suite); err != nil {
-			return fmt.Errorf("%w: %v", ErrChain, err)
+			return fmt.Errorf("%w: %w", ErrChain, err)
 		}
 		if _, ok := prev.Member(e.SignerID); !ok {
 			return fmt.Errorf("%w: epoch %d signed by a non-member of epoch %d", ErrChain, e.Number, prev.Number)

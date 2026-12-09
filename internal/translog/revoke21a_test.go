@@ -676,7 +676,8 @@ func TestInvalidEntriesErrorRevoked(t *testing.T) {
 // TestPinSizeWithRevoked measures the largest pin with field 7 through
 // store.PlatformPin (TestPinSize measures the proposal's schema): with
 // MaxIdentities generations, MaxWitnesses witnesses, an origin of
-// MaxOrigin bytes and MaxRevoked revocations it stays below MaxPinFile
+// MaxOrigin bytes and MaxRevoked revocations it stays below
+// MaxPinFileEd25519 (the limit of a pin without ML-DSA keys)
 // and decodes again byte for byte.
 func TestPinSizeWithRevoked(t *testing.T) {
 	list := testIdentities(t, MaxIdentities)
@@ -700,9 +701,9 @@ func TestPinSizeWithRevoked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("largest pin with field 7: %d bytes; read limit %d", len(enc), MaxPinFile)
-	if len(enc) > MaxPinFile {
-		t.Fatalf("pin of %d bytes exceeds MaxPinFile", len(enc))
+	t.Logf("largest pin with field 7: %d bytes; limit without ML-DSA keys %d", len(enc), MaxPinFileEd25519)
+	if len(enc) > MaxPinFileEd25519 {
+		t.Fatalf("pin of %d bytes exceeds MaxPinFileEd25519", len(enc))
 	}
 	d, err := store.DecodePlatformPin(enc)
 	if err != nil {

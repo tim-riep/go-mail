@@ -150,7 +150,8 @@ func TestAnchorErrors(t *testing.T) {
 // of 64 bytes and an origin of MaxOrigin bytes. Field 7 (D93) is
 // measured with MaxRevoked elements of the four components
 // (revoked_at_time included) to show that the largest pin stays below
-// MaxPinFile (task 07 finding Q10 (1); TestPinSizeWithRevoked measures it
+// MaxPinFileEd25519, the limit of a pin without ML-DSA keys (task 07
+// finding Q10 (1); TestPinSizeWithRevoked measures it
 // through store.PlatformPin). The schemas of fields 5, 7 and 8 must
 // agree with those of store.
 func TestPinSize(t *testing.T) {
@@ -211,12 +212,12 @@ func TestPinSize(t *testing.T) {
 	}
 	per := (len(without) - len(one)) / (MaxIdentities - 1)
 	t.Logf("largest pin: %d bytes without field 7 (%d bytes per identity generation), %d bytes with %d revoked generations; read limit %d",
-		len(without), per, len(with), len(rv), MaxPinFile)
+		len(without), per, len(with), len(rv), MaxPinFileEd25519)
 	if len(without) <= 20<<10 || len(without) > 24<<10 {
 		t.Fatalf("doc.go states about 23 KiB, got %d bytes", len(without))
 	}
-	if len(with) > MaxPinFile {
-		t.Fatalf("pin of %d bytes exceeds MaxPinFile", len(with))
+	if len(with) > MaxPinFileEd25519 {
+		t.Fatalf("pin of %d bytes exceeds MaxPinFileEd25519", len(with))
 	}
 	// store encodes the same pin byte for byte (fields 1 to 6 and 8).
 	sp := &store.PlatformPin{Gen: last.Gen, Pub: last.Pub, Origin: strings.Repeat("o", MaxOrigin), MinWitnesses: MaxWitnesses}
@@ -244,7 +245,7 @@ func TestPinSize(t *testing.T) {
 // TestStoreLimits: store cannot import translog and keeps constants of
 // the same value.
 func TestStoreLimits(t *testing.T) {
-	if store.MaxPinFile != MaxPinFile || store.MaxOrigin != MaxOrigin || store.MaxPinWitnesses != MaxWitnesses ||
+	if store.MaxPinFile != MaxPinFile || store.MaxPinFileEd25519 != MaxPinFileEd25519 || store.MaxOrigin != MaxOrigin || store.MaxPinWitnesses != MaxWitnesses ||
 		store.MaxPinIdentities != MaxIdentities || store.MaxCheckpointSize != MaxTreeSize {
 		t.Fatal("limits of store and translog differ")
 	}

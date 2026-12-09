@@ -365,7 +365,7 @@ func TestPinRevoked(t *testing.T) {
 		big.Revoked = append(big.Revoked, PlatformRevoked{Role: KeyRoleIngest, Gen: uint32(i + 1), AtSize: 1, AtTime: 0})
 	}
 	bb := mustEncode(t, big)
-	if len(bb) > MaxPinFile {
+	if len(bb) > MaxPinFileEd25519 {
 		t.Fatalf("pin with %d revoked generations: %d bytes", MaxPinRevoked, len(bb))
 	}
 	if d, err := DecodePlatformPin(bb); err != nil || len(d.Revoked) != MaxPinRevoked {

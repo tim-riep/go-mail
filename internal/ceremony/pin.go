@@ -41,7 +41,10 @@ func checkTrust(origin string, ws []witness.Key, min int) ([]byte, error) {
 
 // newPin checks d and returns the pin and its encoding, fields 1 to 6
 // and 8, and 7 when d.Revoked is not empty (store.PlatformPin.Encode);
-// it is the only place of this package that makes a pin.
+// it is the only place of this package that makes a pin. The ML-DSA keys
+// of identities and witnesses are copied with them, and field 9 is the
+// ML-DSA key of the current identity; store.PlatformPin.Encode refuses a
+// pin that mixes the forms (Entwurf 2.10, O13).
 func newPin(d *pinData) (*store.PlatformPin, []byte, error) {
 	if len(d.Identities) == 0 {
 		return nil, nil, fmt.Errorf("%w: empty identity list", translog.ErrPin)
@@ -53,12 +56,12 @@ func newPin(d *pinData) (*store.PlatformPin, []byte, error) {
 	if _, err := checkTrust(d.Origin, d.Witnesses, d.MinWitnesses); err != nil {
 		return nil, nil, err
 	}
-	p := &store.PlatformPin{Gen: cur.Gen, Pub: bytes.Clone(cur.Pub), Origin: d.Origin, MinWitnesses: d.MinWitnesses}
+	p := &store.PlatformPin{Gen: cur.Gen, Pub: bytes.Clone(cur.Pub), PubMLDSA: cur.PubMLDSA, Origin: d.Origin, MinWitnesses: d.MinWitnesses}
 	for _, w := range d.Witnesses {
-		p.Witnesses = append(p.Witnesses, store.Witness{Name: w.Name, Pub: bytes.Clone(w.Pub)})
+		p.Witnesses = append(p.Witnesses, store.Witness{Name: w.Name, Pub: bytes.Clone(w.Pub), PubMLDSA: w.PubMLDSA})
 	}
 	for _, id := range d.Identities {
-		p.Identities = append(p.Identities, store.PlatformIdentity{Gen: id.Gen, Pub: bytes.Clone(id.Pub)})
+		p.Identities = append(p.Identities, store.PlatformIdentity{Gen: id.Gen, Pub: bytes.Clone(id.Pub), PubMLDSA: id.PubMLDSA})
 	}
 	if len(d.Revoked) > 0 {
 		p.Revoked = append([]store.PlatformRevoked(nil), d.Revoked...)
@@ -74,9 +77,10 @@ func newPin(d *pinData) (*store.PlatformPin, []byte, error) {
 }
 
 // PinIdentities returns a copy of the identity list (field 8) of a pin
-// of the real ceremony, checked against fields 1 and 2
-// (translog.CheckIdentities). A development pin (dev = 1, InitDev) is
-// never an anchor of the real ceremony (ErrIdentity).
+// of the real ceremony, with the ML-DSA keys of a hybrid pin, checked
+// against fields 1, 2 and 9 (translog.CheckIdentities). A development
+// pin (dev = 1, InitDev) is never an anchor of the real ceremony
+// (ErrIdentity).
 func PinIdentities(p *store.PlatformPin) ([]translog.Identity, error) {
 	if p == nil || len(p.Pub) != ed25519.PublicKeySize || p.Gen == 0 {
 		return nil, fmt.Errorf("%w: invalid pin", ErrIdentity)
@@ -86,25 +90,28 @@ func PinIdentities(p *store.PlatformPin) ([]translog.Identity, error) {
 	}
 	ids := make([]translog.Identity, 0, len(p.Identities))
 	for _, id := range p.Identities {
-		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: bytes.Clone(id.Pub)})
+		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: bytes.Clone(id.Pub), PubMLDSA: id.PubMLDSA})
 	}
-	if err := translog.CheckIdentities(ids, translog.Identity{Gen: p.Gen, Pub: p.Pub}); err != nil {
+	if err := translog.CheckIdentities(ids, translog.Identity{Gen: p.Gen, Pub: p.Pub, PubMLDSA: p.PubMLDSA}); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrIdentity, err)
 	}
 	return ids, nil
 }
 
-// pinWitnesses returns the witnesses of a pin (field 5).
+// pinWitnesses returns the witnesses of a pin (field 5), with the
+// ML-DSA key of a hybrid witness.
 func pinWitnesses(p *store.PlatformPin) []witness.Key {
 	ws := make([]witness.Key, 0, len(p.Witnesses))
 	for _, w := range p.Witnesses {
-		ws = append(ws, witness.Key{Name: w.Name, Pub: bytes.Clone(w.Pub)})
+		ws = append(ws, witness.Key{Name: w.Name, Pub: bytes.Clone(w.Pub), PubMLDSA: w.PubMLDSA})
 	}
 	return ws
 }
 
 // sameWitnesses reports whether a and b are the same witnesses with the
-// same quorum, in any order.
+// same quorum, in any order; a witness is the same only with both parts
+// of its key (witness.Key.Same), so a list that differs only in an
+// ML-DSA key is not the same.
 func sameWitnesses(a []witness.Key, minA int, b []witness.Key, minB int) bool {
 	if minA != minB || len(a) != len(b) {
 		return false
@@ -112,7 +119,7 @@ func sameWitnesses(a []witness.Key, minA int, b []witness.Key, minB int) bool {
 	for _, x := range a {
 		found := false
 		for _, y := range b {
-			found = found || (x.Name == y.Name && x.Pub.Equal(y.Pub))
+			found = found || x.Same(y)
 		}
 		if !found {
 			return false

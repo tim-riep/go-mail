@@ -164,7 +164,7 @@ func initWitnesses(pinFile, wFile string) (*store.PlatformPin, []byte, error) {
 	}
 	want := &witness.Witnesses{Min: pin.MinWitnesses}
 	for _, w := range pin.Witnesses {
-		want.List = append(want.List, witness.Key{Name: w.Name, Pub: w.Pub})
+		want.List = append(want.List, witness.Key{Name: w.Name, Pub: w.Pub, PubMLDSA: w.PubMLDSA})
 	}
 	if wFile == "" {
 		b, err := want.Encode()
@@ -191,7 +191,8 @@ func initWitnesses(pinFile, wFile string) (*store.PlatformPin, []byte, error) {
 }
 
 // sameWitnessSet reports whether a and b hold the same witnesses (name
-// and key) with the same quorum, in any order.
+// and both parts of the key, witness.Key.Same) with the same quorum, in
+// any order: a list that differs only in an ML-DSA key is not the same.
 func sameWitnessSet(a, b *witness.Witnesses) bool {
 	if a.Min != b.Min || len(a.List) != len(b.List) {
 		return false
@@ -199,7 +200,7 @@ func sameWitnessSet(a, b *witness.Witnesses) bool {
 	for _, x := range a.List {
 		found := false
 		for _, y := range b.List {
-			found = found || (x.Name == y.Name && x.Pub.Equal(y.Pub))
+			found = found || x.Same(y)
 		}
 		if !found {
 			return false

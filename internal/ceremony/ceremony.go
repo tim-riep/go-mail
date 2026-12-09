@@ -104,5 +104,29 @@ func ReadKey(path string, role uint8) (ed25519.PrivateKey, uint32, error) {
 	return priv, gen, nil
 }
 
+// ReadHybridKey reads a private platform key file of a platform with a
+// hybrid pin, with both seeds (Ed25519 and ML-DSA-65, field 4;
+// store.DecodeHybridPlatformKey), and checks its role. It is the
+// counterpart of ReadKey, which reads the Ed25519 form and refuses a
+// file with field 4 (Entwurf 2.11: the server reads the ML-DSA seed of
+// its ingest key for the head signature of the log). The caller zeroes
+// the key (keys.HybridPrivateKey.Zero).
+func ReadHybridKey(path string, role uint8) (*keys.HybridPrivateKey, uint32, error) {
+	data, err := store.ReadFileLimited(path, 4096)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer keys.Wipe(data)
+	r, gen, priv, err := store.DecodeHybridPlatformKey(data)
+	if err != nil {
+		return nil, 0, err
+	}
+	if r != role {
+		priv.Zero()
+		return nil, 0, fmt.Errorf("ceremony: %s is not a key of the expected role", filepath.Base(path))
+	}
+	return priv, gen, nil
+}
+
 // ReadPin reads a platform pin (read limit store.MaxPinFile).
 func ReadPin(path string) (*store.PlatformPin, error) { return store.ReadPlatformPin(path) }

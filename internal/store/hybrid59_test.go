@@ -229,25 +229,24 @@ func TestEpochLengthsBySuite(t *testing.T) {
 	}
 	junk := bytes.Repeat([]byte{0xff}, 1216)
 	cases := map[string][]byte{
-		"suite 2 relabelled as 1":       rawEpoch(e2, 1, c2, m2, s2),
-		"suite 1 relabelled as 2":       rawEpoch(e1, 2, c1, m1, s1),
-		"suite 3 with hybrid fields":    rawEpoch(e2, 3, c2, m2, s2),
-		"suite 3 with X25519 fields":    rawEpoch(e1, 3, c1, m1, s1),
-		"suite 0":                       rawEpoch(e1, 0, c1, m1, s1),
-		"suite 2 with 64-byte sig":      rawEpoch(e2, 2, c2, m2, s2[:64]),
-		"suite 1 with 3373-byte sig":    rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), make([]byte, 3309)...)),
-		"suite 2 sig 3372":              rawEpoch(e2, 2, c2, m2, s2[:3372]),
-		"suite 1 sig 65":                rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), 0)),
-		"suite 2 with X25519 content":   rawEpoch(e2, 2, c1, m2, s2),
-		"suite 2 with X25519 meta":      rawEpoch(e2, 2, c2, m1, s2),
-		"suite 1 with hybrid content":   rawEpoch(e1, 1, c2, m1, s1),
-		"suite 2 content 1215":          rawEpoch(e2, 2, c2[:1215], m2, s2),
-		"suite 2 content not a key":     rawEpoch(e2, 2, junk, m2, s2),
-		"suite 1 content 33":            rawEpoch(e1, 1, append(append([]byte(nil), c1...), 0), m1, s1),
-		"suite 2 meta empty":            rawEpoch(e2, 2, c2, nil, s2),
-		"suite 2 Ed25519 part of sig":   rawEpoch(e2, 2, c2, m2, s2[:64]),
-		"suite 2 ML-DSA part of sig":    rawEpoch(e2, 2, c2, m2, s2[64:]),
-		"suite 1 sig of hybrid length0": rawEpoch(e1, 1, c1, m1, make([]byte, 3373)),
+		"suite 2 relabelled as 1":     rawEpoch(e2, 1, c2, m2, s2),
+		"suite 1 relabelled as 2":     rawEpoch(e1, 2, c1, m1, s1),
+		"suite 3 with hybrid fields":  rawEpoch(e2, 3, c2, m2, s2),
+		"suite 3 with X25519 fields":  rawEpoch(e1, 3, c1, m1, s1),
+		"suite 0":                     rawEpoch(e1, 0, c1, m1, s1),
+		"suite 1 with 3373-byte sig":  rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), make([]byte, 3309)...)),
+		"suite 2 sig 3372":            rawEpoch(e2, 2, c2, m2, s2[:3372]),
+		"suite 1 sig 65":              rawEpoch(e1, 1, c1, m1, append(append([]byte(nil), s1...), 0)),
+		"suite 2 with X25519 content": rawEpoch(e2, 2, c1, m2, s2),
+		"suite 2 with X25519 meta":    rawEpoch(e2, 2, c2, m1, s2),
+		"suite 1 with hybrid content": rawEpoch(e1, 1, c2, m1, s1),
+		"suite 2 content 1215":        rawEpoch(e2, 2, c2[:1215], m2, s2),
+		"suite 2 content not a key":   rawEpoch(e2, 2, junk, m2, s2),
+		"suite 1 content 33":          rawEpoch(e1, 1, append(append([]byte(nil), c1...), 0), m1, s1),
+		"suite 2 meta empty":          rawEpoch(e2, 2, c2, nil, s2),
+		"suite 2 Ed25519 part of sig": rawEpoch(e2, 2, c2, m2, s2[:64]),
+		"suite 2 ML-DSA part of sig":  rawEpoch(e2, 2, c2, m2, s2[64:]),
+		"suite 1 sig of zeros, 3373":  rawEpoch(e1, 1, c1, m1, make([]byte, 3373)),
 	}
 	for name, data := range cases {
 		if data == nil {
@@ -344,11 +343,13 @@ func TestEpochVerifySignatureRejectsSuite2(t *testing.T) {
 	// Unknown suites.
 	bad := *e1
 	bad.Suite = 3
-	if err := bad.VerifySignature(tu.identity.Public().(ed25519.PublicKey)); err == nil {
-		t.Fatal("suite 3 verified")
+	// VerifySignature checks only suite 1 (the Ed25519 form): every
+	// other suite is the other form to it, refused before any signature.
+	if err := bad.VerifySignature(tu.identity.Public().(ed25519.PublicKey)); !errors.Is(err, keys.ErrForm) || errors.Is(err, keys.ErrSignature) {
+		t.Fatalf("suite 3 by VerifySignature: %v, want keys.ErrForm before any signature", err)
 	}
-	if err := bad.VerifySignatureBy(keys.SignerKey{Ed25519: tu.identity.Public().(ed25519.PublicKey)}); !errors.Is(err, ErrRecord) {
-		t.Fatal("suite 3 verified by VerifySignatureBy")
+	if err := bad.VerifySignatureBy(keys.SignerKey{Ed25519: tu.identity.Public().(ed25519.PublicKey)}); !errors.Is(err, ErrRecord) || errors.Is(err, keys.ErrSignature) {
+		t.Fatalf("suite 3 by VerifySignatureBy: %v, want ErrRecord before any signature", err)
 	}
 }
 
@@ -785,6 +786,23 @@ func TestUserHybrid(t *testing.T) {
 	if _, err := DecodeUser(cases["generation of another root"]); !errors.Is(err, ErrRecord) || !errors.Is(err, keys.ErrSignature) {
 		t.Fatalf("generation of another root: %v", err)
 	}
+	// Rev-59-2 N1: User.Encode checks what DecodeUser checks, in every
+	// run (TestUserHybridGenerationLimit, which also encodes, is skipped
+	// with -short): a flipped bit in either part of the hybrid signature
+	// is keys.ErrSignature, an Ed25519 generation in a hybrid user is
+	// keys.ErrForm.
+	for _, pos := range []int{0, 64, keys.HybridSignatureSize - 1} {
+		f := *hu.user
+		f.Signature = bytes.Clone(hu.user.Signature)
+		f.Signature[pos] ^= 1
+		if _, err := f.Encode(); !errors.Is(err, keys.ErrSignature) {
+			t.Fatalf("Encode with signature bit %d flipped: %v, want keys.ErrSignature", pos, err)
+		}
+	}
+	edUser := withGens(hu.user, g[0], edGen(hu.root.Ed25519, d, 2))
+	if _, err := edUser.Encode(); !errors.Is(err, ErrRecord) || !errors.Is(err, keys.ErrForm) {
+		t.Fatalf("Encode of a hybrid user with an Ed25519 generation: %v, want ErrRecord and keys.ErrForm", err)
+	}
 	// Field 5 of the wrong length is rejected by the schema.
 	short := bytes.Replace(data, hu.user.RootMLDSAPub.Bytes(), hu.user.RootMLDSAPub.Bytes()[:100], 1)
 	if _, err := DecodeUser(short); err == nil {
@@ -984,22 +1002,39 @@ func TestRecoveryPubField4(t *testing.T) {
 		}
 		return b
 	}
+	// Rev-59-2 N3: every case states where it is refused, nothing is
+	// skipped: a wrong length by the schema (rec refuses to encode it,
+	// and the decoder applies the same schema), a key of the right length
+	// that does not parse by DecodeRecoveryPub.
 	for name, k := range map[string][]byte{
-		"zero key":  make([]byte, 1216),
-		"junk key":  bytes.Repeat([]byte{0xff}, 1216),
 		"1215":      uh.PublicKey().Bytes()[:1215],
+		"1217":      append(uh.PublicKey().Bytes(), 0),
 		"X25519 32": p.UnwrapPub.Bytes(),
+	} {
+		if enc4(k) != nil {
+			t.Fatalf("%s: the schema encodes field 4 of %d bytes", name, len(k))
+		}
+	}
+	for name, k := range map[string][]byte{
+		"zero key": make([]byte, 1216),
+		"junk key": bytes.Repeat([]byte{0xff}, 1216),
 	} {
 		b := enc4(k)
 		if b == nil {
-			continue // the schema refuses the length already
+			t.Fatalf("%s: not encodable", name)
 		}
-		if _, err := DecodeRecoveryPub(b); err == nil {
-			t.Fatalf("%s accepted", name)
+		if _, err := DecodeRecoveryPub(b); !errors.Is(err, ErrRecovery) {
+			t.Fatalf("%s: %v, want ErrRecovery", name, err)
 		}
 	}
-	dh, _ := hpke.NewDHKEMPublicKey(p.UnwrapPub)
-	zero, _ := hpke.MLKEM768X25519().NewPublicKey(make([]byte, 1216))
+	dh, err := hpke.NewDHKEMPublicKey(p.UnwrapPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, err := hpke.MLKEM768X25519().NewPublicKey(make([]byte, 1216))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, k := range map[string]hpke.PublicKey{"none": nil, "DHKEM": dh, "zero": zero} {
 		c := *p
 		c.UnwrapHybridPub = k

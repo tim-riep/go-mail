@@ -112,11 +112,12 @@ func TestAuditIndex(t *testing.T) {
 		return nil
 	}
 	cases := map[string][]byte{
-		"not json": []byte("{"),
-		"version":  mutate(func(m map[string]any) { m["version"] = 2 }),
-		"size":     mutate(func(m map[string]any) { m["size"] = -1 }),
-		"size 0":   mutate(func(m map[string]any) { m["size"] = 0 }),
-		"key":      mutate(func(m map[string]any) { m["valid"].(map[string]any)["user/xx/1"] = map[string]any{"i": 0} }),
+		"not json":  []byte("{"),
+		"version":   mutate(func(m map[string]any) { m["version"] = 1 }), // the index before task 60
+		"version 3": mutate(func(m map[string]any) { m["version"] = 3 }),
+		"size":      mutate(func(m map[string]any) { m["size"] = -1 }),
+		"size 0":    mutate(func(m map[string]any) { m["size"] = 0 }),
+		"key":       mutate(func(m map[string]any) { m["valid"].(map[string]any)["user/xx/1"] = map[string]any{"i": 0} }),
 		"key kind": mutate(func(m map[string]any) {
 			m["valid"].(map[string]any)["x/"+strings.Repeat("0", 64)+"/1"] = map[string]any{"i": 0, "seq": 1}
 		}),

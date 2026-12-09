@@ -116,6 +116,26 @@
 // specification names the note format and x/mod/sumdb/note verifies only
 // algorithm 1.
 //
+// Hybrid log key (version 1.5, PLAN 2.7, Entwurf 2.13). Under a hybrid
+// pin the log signs heads with the hybrid ingest key in hybrid form
+// (NewHybridLogSigner, NewHybridLogVerifier, NewLogVerifierFor picks the
+// form from the key, never from a length). Its note key is
+//
+//	0xff || "gomail/v1/note/ed25519-mldsa65" || Ed25519 (32 B) || ML-DSA-65 (1,952 B)
+//
+// (NoteAlgHybrid, NoteHybridID; 2,015 bytes), its key hash the first
+// four bytes, big endian, of SHA-256(name || "\n" || note key) as for
+// every note key, and its signature line holds that hash followed by the
+// hybrid signature (keys.SignHybrid, domain keys.DomainNote, 3,373
+// bytes) over the note text. The Ed25519 part alone verifies nothing.
+// x/mod/sumdb/note opens such a line through the Verifier interface
+// (note.Open calls Verify with the bytes after the key hash); it never
+// parses the key. MaxHeadNote stays 16 KiB for both forms; the larger
+// limit for heads with hybrid cosignatures comes with the hybrid
+// witnesses (P6). Hybrid witnesses are refused until then
+// (ErrHybridWitness, NewWitnessEntryVerifier); a hybrid log key with
+// Ed25519 witnesses outside a pin is what the tests exercise.
+//
 // heads/<size>.sig holds the signed note: the log signature and every
 // witness cosignature collected for that text. The server writes it only
 // once the head has the minimum number of cosignatures of its working
@@ -205,6 +225,38 @@
 //     (a server that signs over it did not check, or someone wrote
 //     log/ past Append; the tree is append-only, so it stays there).
 //
+// Form (3.5 rules 8 and 9, version 1.5, D96 to D98). The form of a log
+// is the form of its anchor: hybrid when the pin carries ML-DSA keys
+// (field 9 and field 3 of every identity and witness), otherwise Ed25519
+// (Identity.PubMLDSA, AnchorFromPin). Under a hybrid anchor the log
+// admits only hybrid users (store.User.IsHybrid), epochs of suite 2,
+// hybrid certificates and successions; under an Ed25519 anchor only the
+// form from before 1.5 (users without field 5, suite 1, certificates and
+// successions without ML-DSA key). An entry of the other form is invalid
+// (ErrForm, an ErrOrder: it can never become valid under this anchor);
+// the check comes before the signature. A signature is verified in the
+// form of the key the log provides (keys.VerifyAs through VerifyBy), never
+// in the form its length suggests: the Ed25519 part of a hybrid key
+// verifies nothing alone. The same form rule selects the keys that open
+// heads (candidates, LogKeys, the revoked certificates of the
+// operator): a certificate or succession in platform/ of the other form
+// yields no verifier.
+//
+// Error classes (InvalidEntry.Class, errClass). An entry that decodes
+// but violates the form, or whose signature fails (also a 3,373-byte
+// signature beside an Ed25519 key, or an S2 epoch under an Ed25519 pin),
+// is of class "order": its validity depends on the anchor and the
+// entries before it, not on the record alone. Class "entry" remains for
+// what does not decode or does not re-encode, and for a record of a type
+// the state does not know ("unknown record"). ErrEntry itself is wider:
+// Append and the Check methods also return it for a record that does
+// not belong to the named subject, and CheckAddress for an address that
+// is not normalized; these are refused calls, not invalid log entries,
+// and carry no class. Errors of package store and keys are wrapped
+// with %w (store.ErrChain with envelope.ErrSuite, keys.ErrForm), so
+// errors.Is finds them; they are no translog errors and do not change
+// the class.
+//
 // Rules by kind (all signatures with keys the log itself provides; the
 // prerequisite entries must be valid and logged before the entry):
 //
@@ -214,9 +266,16 @@
 //     user has exactly one generation; the entry with n generations
 //     follows the entry with n-1 of the same user (ErrPrerequisite if
 //     missing), with the same user ID and root key and byte-identical
-//     certificates 1..n-1 (binds ID and root, S16; ErrOrder).
+//     certificates 1..n-1 (binds ID and root, S16; ErrOrder). A hybrid
+//     user entry also names the same ML-DSA root key (field 5) as the
+//     first entry (ErrOrder), and every generation has the form of the
+//     user (ErrForm).
 //   - epoch (m, n), checked against the valid epoch entries (m, 1) to
 //     (m, n-1) replayed through store.Chain, so that:
+//     The suite (field 5) is that of the form of the anchor: 2 under a
+//     hybrid pin, 1 otherwise (ErrForm, checked first; the members need
+//     not be logged, their form follows from rule 9 for every logged
+//     member).
 //     n > 1: the entry (m, n-1) is valid and logged before
 //     (ErrPrerequisite); prev_hash equals SHA-256 of the content of
 //     (m, n-1); the signer is a user member of (m, n-1) and of (m, n)
@@ -231,9 +290,10 @@
 //     generation is valid only from its entry on), the user entry
 //     (signer_id, signer_gen+1), which revokes it, is not logged before
 //     (ErrOrder; 2.2 rule 4: a thief of a revoked device cannot take
-//     epoch numbers away from the remaining members), and the signature
+//     epoch numbers away from the remaining members), the signer's user
+//     entry has the form of the suite (ErrForm), and the signature
 //     verifies with the identity key of generation signer_gen from the
-//     logged user entry (ErrOrder).
+//     logged user entry, in its form (ErrOrder).
 //     Every chain violation is ErrOrder. Without these rules any
 //     registered user with write access could log (m, n) for a foreign
 //     mailbox and, first entry wins, lock its members out (finding A2).
@@ -242,8 +302,10 @@
 //     assignment could be inserted between two existing ones); the
 //     admin certificate admin-<admin_gen>.cert is valid and logged
 //     before (ErrPrerequisite), its valid_from is <= the assignment's
-//     valid_from, and the admin signature verifies with its key
-//     (ErrOrder).
+//     valid_from, it has the form of the anchor (ErrForm), and the admin
+//     signature verifies with its full key, in its form (ErrOrder: an
+//     Ed25519 signature by the Ed25519 part of a hybrid admin key
+//     fails).
 //   - platform: a certificate <role>-<g>.cert with g > 1 follows
 //     <role>-<g-1>.cert (ErrPrerequisite). The key of identity
 //     generation i is the one in the anchor's identity list (pin field
@@ -259,7 +321,8 @@
 //     generation g-1 exists only by pin, without a succession, and the
 //     rule "g > 2 follows g-1" could never be met). A succession
 //     identity-<g>.succ whose g is in the list must name exactly the
-//     list's key of generation g (ErrMismatch otherwise: the log
+//     list's key of generation g, both parts under a hybrid anchor
+//     (ErrMismatch otherwise: the log
 //     contradicts the pin; the entry is invalid for this anchor and the
 //     client warns; finding 03c-3). The anchor of an operator log is
 //     the identity list of its pin (Options.Identities, finding 03d-2),
@@ -727,7 +790,14 @@
 // the index and rebuilds it from entry 0 against the new identity list
 // and revocation list (finding 03d-2, D93; the anchor hash of the index
 // covers both, and for a pin without field 7 it is the hash of the
-// identity list alone, as before). Decoding is not free (finding A-11): a
+// identity list alone, as before). For a hybrid anchor the anchor hash
+// appends "\x00gomail/v1/translog-anchor-mldsa\x00" and the ML-DSA-65
+// key of every identity in list order (D98); for an Ed25519 anchor it is
+// byte for byte the hash from before 1.5, so a pin that differs only in
+// its ML-DSA keys forces a rebuild and an Ed25519 pin does not. The
+// index format carries stateVersion 2 since version 1.5 (the form of
+// users, the ML-DSA keys of users, certificates and successions); an
+// index of an older version is discarded and rebuilt. Decoding is not free (finding A-11): a
 // user entry with 1,024 generations costs about 100 ms, because
 // store.DecodeUser verifies every certificate. MaxContent stays at
 // store.MaxUserFile, which bounds that cost per entry.
@@ -1020,18 +1090,34 @@
 //	2 pub            32 B    as today: its key
 //	3 dev            u8      as today; accepted only with client.Config.AllowDevIdentity (tests; task 14)
 //	4 origin         string  log origin, CheckOrigin rules
-//	5 witnesses      list of gomail/v1/rec/witness (1 name string, 2 pub 32 B)
+//	5 witnesses      list of gomail/v1/rec/witness (1 name string, 2 pub 32 B,
+//	                 3 pub_mldsa 1,952 B optional, version 1.5)
 //	6 min_witnesses  u32     CheckQuorum: 1 <= min <= len(witnesses) and 2*min > len(witnesses)
 //	7 revoked        optional (D93 (1)): list of gomail/v1/rec/platform-revoked
 //	                 (1 role u8, 2 gen u32, 3 revoked_at_size i64,
 //	                 4 revoked_at_time i64), at most MaxRevoked
 //	8 identities     list of gomail/v1/rec/platform-identity (1 gen u32,
-//	                 2 pub 32 B): every identity generation from 1 to gen
-//	                 in ascending order, at most MaxIdentities
+//	                 2 pub 32 B, 3 pub_mldsa 1,952 B optional, version
+//	                 1.5): every identity generation from 1 to gen in
+//	                 ascending order, at most MaxIdentities
+//	9 pub_mldsa      1,952 B optional (version 1.5): the ML-DSA-65 key of
+//	                 the current identity generation
+//
+// Hybrid pin (version 1.5, PLAN 3.8, D96 to D98): all or nothing. Field 9
+// is present exactly when every identity of field 8 and every witness of
+// field 5 carries field 3, and then equals field 3 of the last identity
+// (store.CheckPinForm, ErrRecord with keys.ErrForm; CheckIdentities
+// checks the same for an anchor). ML-DSA keys are distinct within the
+// identity list and within the witnesses, and no part of a witness key
+// repeats in another witness. A pin without these fields is encoded
+// byte for byte as before 1.5. Hybrid witnesses are refused until P6
+// (ErrHybridWitness), so a hybrid pin does not open a log yet; the
+// server refuses every hybrid pin until P4.
 //
 // A pin that violates field 6 is rejected when it is decoded (finding
 // S1), as is one whose field 8 fails CheckIdentities: generations 1 to
-// gen without gap, distinct keys, last element equal to fields 1 and 2.
+// gen without gap, distinct keys, last element equal to fields 1 and 2
+// (and 9).
 //
 // Built by task 07 (store.PlatformPin, store.DecodePlatformPin): fields
 // 4 to 6 and 8 are required. Field 7 is built by task 21a (D93):
@@ -1067,7 +1153,14 @@
 // MaxPinFile = 64 KiB (store.ReadPlatformPin), which also covers field
 // 7: at most MaxRevoked = 512 elements (task 07 finding Q10 (1), D93);
 // with all of them, of the four components, the largest pin stays below
-// MaxPinFile (TestPinSize, with store.PlatformPin.Encode).
+// MaxPinFile (TestPinSize, with store.PlatformPin.Encode). Version 1.5
+// (PLAN 3.8): an ML-DSA key adds about 1,957 bytes per identity and
+// witness, so the read limit MaxPinFile is 640 KiB for either form (the
+// form is known only after decoding), and a pin without ML-DSA keys is
+// refused after decoding when it exceeds MaxPinFileEd25519 = 64 KiB, the
+// limit it had before (store.DecodePlatformPin, store.PlatformPin.Encode;
+// both read sites, store.ReadPlatformPin and readPinFile of
+// gomail-server, use MaxPinFile).
 //
 // Field 8 (finding 03c-3). Reading: a new device gets the pin of the
 // current generation, say identity-2.pin, and has to check admin-1.cert

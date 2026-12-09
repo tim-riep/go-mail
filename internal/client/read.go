@@ -152,11 +152,18 @@ func (c *Client) checkReceivedCovered(t int64) error {
 // valid successions identity-<g>.succ in the log, each verified with the
 // key of generation g-1 (translog doc.go "Validity rules", "Pin"); never
 // from the data directory alone.
+//
+// It returns an Ed25519 key, with which its callers check Ed25519
+// certificates and signatures. Under a hybrid pin (field 9) every
+// identity is hybrid, and its Ed25519 part alone must never verify
+// anything (3.5 rule 8): identityKey then refuses (ErrPlatform, with
+// keys.ErrForm) until the client checks platform keys in hybrid form
+// (P5). The identity list comes with its ML-DSA keys (AnchorFromPin).
 func (c *Client) identityKey(gen uint32) (ed25519.PublicKey, error) {
-	ids := make([]translog.Identity, 0, len(c.cfg.Pin.Identities))
-	for _, id := range c.cfg.Pin.Identities {
-		ids = append(ids, translog.Identity{Gen: id.Gen, Pub: id.Pub})
+	if c.cfg.Pin.IsHybrid() {
+		return nil, fmt.Errorf("%w: %w: hybrid platform identity", ErrPlatform, keys.ErrForm)
 	}
+	ids, _ := translog.AnchorFromPin(c.cfg.Pin)
 	if k, ok := translog.IdentityKey(ids, gen); ok {
 		return k, nil
 	}

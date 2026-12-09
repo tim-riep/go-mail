@@ -50,10 +50,21 @@ const DevBuild = true
 // pins it with quorum 1 of 1. TODO(ask): 9.2 names no witness option
 // for "gomail-ceremony init --dev"; until the real ceremony (task 10)
 // the command uses that development witness.
+//
+// A witness with an ML-DSA key (PubMLDSA) is refused with
+// witness.ErrWitnesses before anything is written: InitDev creates an
+// Ed25519 platform only, and pinning such a witness without its ML-DSA
+// part would downgrade it silently. The hybrid development platform
+// comes with task P7 (PQ-ENTWURF 2.10, "InitDev creates a hybrid
+// platform exactly when the witnesses are hybrid"); until then the
+// ceremony fails closed (task 60, Nachzug 1).
 func InitDev(dataDir, keyDir string, now time.Time, witnesses []witness.Key, minWitnesses int) (*Result, error) {
 	devWitness := len(witnesses) == 0 && minWitnesses == 0
 	pinned := make([]store.Witness, 0, len(witnesses))
 	for _, w := range witnesses {
+		if w.PubMLDSA != nil {
+			return nil, fmt.Errorf("%w: witness %q is hybrid; the development ceremony pins hybrid witnesses only from task P7 on", witness.ErrWitnesses, w.Name)
+		}
 		pinned = append(pinned, store.Witness{Name: w.Name, Pub: w.Pub})
 	}
 	if !devWitness {

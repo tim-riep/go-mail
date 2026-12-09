@@ -107,11 +107,16 @@ var logHook func(translog.Log) translog.Log
 // D93; Verifier.Revoked, empty for a pin without field 7). The Verifier
 // checks the revocation list against the current identity
 // (translog.CheckRevoked) when the log is opened. The clock is cfg.Now.
+// Witnesses are built from their complete entries
+// (translog.NewWitnessEntryVerifier): until hybrid cosignatures can be
+// verified (P6) a pin with hybrid witnesses is refused with
+// translog.ErrHybridWitness. The current identity carries field 9, the
+// identity list the ML-DSA keys of a hybrid pin (AnchorFromPin).
 func (cfg *Config) verifier() (*translog.Verifier, error) {
 	pin := cfg.Pin
 	ws := make([]note.Verifier, 0, len(pin.Witnesses))
 	for _, w := range pin.Witnesses {
-		v, err := translog.NewWitnessVerifier(w.Name, w.Pub)
+		v, err := translog.NewWitnessEntryVerifier(w.Name, w.Pub, w.PubMLDSA)
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +124,7 @@ func (cfg *Config) verifier() (*translog.Verifier, error) {
 	}
 	ids, rev := translog.AnchorFromPin(pin)
 	return &translog.Verifier{Origin: pin.Origin, Witnesses: ws, MinWitnesses: pin.MinWitnesses,
-		Identity: translog.Identity{Gen: pin.Gen, Pub: pin.Pub}, Identities: ids, Revoked: rev, Now: cfg.Now}, nil
+		Identity: translog.Identity{Gen: pin.Gen, Pub: pin.Pub, PubMLDSA: pin.PubMLDSA}, Identities: ids, Revoked: rev, Now: cfg.Now}, nil
 }
 
 // headFromNote returns the head of a signed note kept in state.json. The

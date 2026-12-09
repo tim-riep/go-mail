@@ -2,7 +2,6 @@ package translog
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -110,13 +109,21 @@ func (e *InvalidEntriesError) Unwrap() error {
 // certificate; doc.go "Platform generations"). For the operator s is
 // the committed tree, which may be larger than the head being judged:
 // a certificate at or above size is not in the tree of that head.
+// The verifier has the form of the certificate (NewLogVerifierFor): a
+// hybrid certificate gives only a hybrid verifier (3.5 rule 8), and a
+// certificate of another form than the pin gives none (admitCert never
+// admits one; rule 9).
 func logKeysOf(s *state, size int64) []LogKey {
 	var out []LogKey
 	for _, c := range s.Certs {
 		if c.Role != uint8(keys.RoleIngest) || c.Index >= size {
 			continue
 		}
-		v, err := NewLogVerifier(ed25519.PublicKey(c.Pub))
+		ck, err := c.key()
+		if err != nil || ck.IsHybrid() != s.hybrid() {
+			continue
+		}
+		v, err := NewLogVerifierFor(ck)
 		if err != nil {
 			continue
 		}
@@ -288,10 +295,12 @@ func (r *headReader) revokedCerts() []note.Verifier {
 		}
 		_, obj, err := decodeEntry(data, x.Index)
 		c, ok := obj.(*keys.PlatformCert)
-		if err != nil || !ok || c.Role != keys.RoleIngest {
+		// Only a certificate in the form of the pin, with a verifier of
+		// its full key (3.5 rules 8 and 9).
+		if err != nil || !ok || c.Role != keys.RoleIngest || c.IsHybrid() != r.s.hybrid() {
 			continue
 		}
-		if v, err := NewLogVerifier(ed25519.PublicKey(c.Pub)); err == nil {
+		if v, err := NewLogVerifierFor(c.Key()); err == nil {
 			r.revoked = append(r.revoked, v)
 		}
 	}

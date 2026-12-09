@@ -3,7 +3,9 @@ package translog
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -12,6 +14,8 @@ import (
 
 	"golang.org/x/mod/sumdb/note"
 	"golang.org/x/mod/sumdb/tlog"
+
+	"github.com/tim-riep/go-mail/internal/keys"
 )
 
 // ErrHead reports a tree head that is malformed, has a wrong origin,
@@ -297,4 +301,136 @@ func (s *logSigner) Sign(msg []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: refusing to sign a text with NUL", ErrHead)
 	}
 	return ed25519.Sign(s.priv, msg), nil
+}
+
+// Hybrid note keys (version 1.5; 2.7 "Hybride Zeugen und Köpfe", 3.7,
+// D96, D98). The key of a hybrid note signer carries the algorithm byte
+// 0xff, which C2SP "signed-note" reserves for signature types without an
+// identifier byte of their own, directly followed by the fixed ASCII
+// identifier NoteHybridID (30 bytes), the Ed25519 key (32 bytes) and the
+// ML-DSA-65 key (1,952 bytes): 2,015 bytes in all. The key hash is, as
+// for note, the first four bytes (big endian) of SHA-256 over the name,
+// a newline (0x0a) and that key including the algorithm byte and the
+// identifier, so a hybrid key never has the hash of its Ed25519 part
+// alone. A signature line carries the key hash (4 bytes) and the hybrid
+// signature (3,373 bytes) over the text of the note under the reserved
+// short name keys.DomainNote, without the identifier:
+//
+//	sig = Ed25519(M') || ML-DSA-65(M', context "gomail/v1/hsig"),
+//	M'  = "gomail/v1/hsig/note" || 0x00 || text
+//
+// Which verifier a head is checked with follows from the form of the
+// certified key (3.5 rule 8: a hybrid certificate gives only a hybrid
+// verifier), never from the length of a signature or from the Go type of
+// a note.Verifier. Hybrid witnesses and their cosignatures follow in P6.
+const (
+	// NoteAlgHybrid is the algorithm byte of a hybrid note key.
+	NoteAlgHybrid = 0xff
+	// NoteHybridID is the identifier that follows NoteAlgHybrid; it is
+	// compared byte for byte.
+	NoteHybridID = "gomail/v1/note/ed25519-mldsa65"
+	// NoteHybridKeySize is the size of a hybrid note key with algorithm
+	// byte and identifier.
+	NoteHybridKeySize = 1 + len(NoteHybridID) + ed25519.PublicKeySize + keys.MLDSAPublicKeySize
+)
+
+// noteHybridKey returns the encoding of the hybrid note key of pub
+// (NoteAlgHybrid, NoteHybridID, Ed25519, ML-DSA-65), or nil when pub is
+// not a valid hybrid key.
+func noteHybridKey(pub *keys.HybridPublicKey) []byte {
+	if pub == nil || len(pub.Ed25519) != ed25519.PublicKeySize || pub.MLDSA == nil {
+		return nil
+	}
+	ml := pub.MLDSA.Bytes()
+	if len(ml) != keys.MLDSAPublicKeySize {
+		return nil
+	}
+	b := make([]byte, 0, NoteHybridKeySize)
+	b = append(b, NoteAlgHybrid)
+	b = append(b, NoteHybridID...)
+	b = append(b, pub.Ed25519...)
+	return append(b, ml...)
+}
+
+// noteKeyHash is the key hash of note: the first four bytes of SHA-256
+// over name, a newline and the key with its algorithm byte.
+func noteKeyHash(name string, key []byte) uint32 {
+	h := sha256.New()
+	h.Write([]byte(name))
+	h.Write([]byte("\n"))
+	h.Write(key)
+	return binary.BigEndian.Uint32(h.Sum(nil))
+}
+
+// hybridVerifier is the note verifier of a hybrid key.
+type hybridVerifier struct {
+	name string
+	hash uint32
+	pub  *keys.HybridPublicKey
+}
+
+func (v *hybridVerifier) Name() string    { return v.name }
+func (v *hybridVerifier) KeyHash() uint32 { return v.hash }
+func (v *hybridVerifier) Verify(msg, sig []byte) bool {
+	return keys.VerifyHybrid(v.pub, keys.DomainNote, msg, sig)
+}
+
+// newHybridNoteVerifier returns the note verifier of the hybrid key pub
+// under name.
+func newHybridNoteVerifier(name string, pub *keys.HybridPublicKey) (note.Verifier, error) {
+	k := noteHybridKey(pub)
+	if k == nil {
+		return nil, fmt.Errorf("%w: not a hybrid key", ErrHead)
+	}
+	cp := &keys.HybridPublicKey{Ed25519: append(ed25519.PublicKey(nil), pub.Ed25519...), MLDSA: pub.MLDSA}
+	return &hybridVerifier{name: name, hash: noteKeyHash(name, k), pub: cp}, nil
+}
+
+// NewHybridLogVerifier returns the note verifier of a hybrid log key
+// (an ingest key with a hybrid certificate): name LogSignerName, key
+// hash over the hybrid note key (NoteAlgHybrid with NoteHybridID).
+func NewHybridLogVerifier(pub *keys.HybridPublicKey) (note.Verifier, error) {
+	return newHybridNoteVerifier(LogSignerName, pub)
+}
+
+// NewLogVerifierFor returns the note verifier of a log key in its form,
+// taken from a verified certificate (keys.PlatformCert.Key): a hybrid
+// key gives only a hybrid verifier (NewHybridLogVerifier), never one of
+// its Ed25519 part; an Ed25519 key gives NewLogVerifier.
+func NewLogVerifierFor(k keys.SignerKey) (note.Verifier, error) {
+	if k.IsHybrid() {
+		return NewHybridLogVerifier(&keys.HybridPublicKey{Ed25519: k.Ed25519, MLDSA: k.MLDSA})
+	}
+	return NewLogVerifier(k.Ed25519)
+}
+
+// NewHybridLogSigner returns the note signer of the log for a hybrid
+// key: it signs the head text in hybrid form under keys.DomainNote
+// (keys.SignHybrid, deterministic). The signer keeps a reference to
+// priv, so the caller can zero priv after use.
+func NewHybridLogSigner(priv *keys.HybridPrivateKey) (note.Signer, error) {
+	pub := priv.Public()
+	if pub == nil {
+		return nil, fmt.Errorf("%w: log key is not a hybrid key", ErrHead)
+	}
+	v, err := NewHybridLogVerifier(pub)
+	if err != nil {
+		return nil, err
+	}
+	return &hybridLogSigner{hash: v.KeyHash(), priv: priv}, nil
+}
+
+type hybridLogSigner struct {
+	hash uint32
+	priv *keys.HybridPrivateKey
+}
+
+func (s *hybridLogSigner) Name() string    { return LogSignerName }
+func (s *hybridLogSigner) KeyHash() uint32 { return s.hash }
+func (s *hybridLogSigner) Sign(msg []byte) ([]byte, error) {
+	if bytes.IndexByte(msg, 0) >= 0 {
+		// A head text never holds a NUL (as logSigner).
+		return nil, fmt.Errorf("%w: refusing to sign a text with NUL", ErrHead)
+	}
+	return keys.SignHybrid(s.priv, keys.DomainNote, msg)
 }

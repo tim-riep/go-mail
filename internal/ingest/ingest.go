@@ -210,6 +210,14 @@ func New(cfg Config) (*Ingest, error) {
 	if _, ok := translog.FindRevoked(cfg.Revoked, store.KeyRoleIdentity, cert.IdentityGen); ok {
 		return nil, fmt.Errorf("%w: %w: generation %d, certified by the revoked identity generation %d", ErrConfig, ErrRevoked, cfg.IngestGen, cert.IdentityGen)
 	}
+	// Config.IngestKey is an Ed25519 key; a hybrid ingest-<gen>.cert
+	// (field 7, version 1.5) needs the hybrid key, whose ingest arrives
+	// with the hybrid delivery (P4). Until then it is refused here by the
+	// form of the certificate (keys.ErrForm), never matched by its
+	// Ed25519 part alone (3.5 rule 8).
+	if cert.IsHybrid() {
+		return nil, fmt.Errorf("%w: %w: ingest-%d.cert is hybrid, the ingest key is Ed25519", ErrConfig, keys.ErrForm, cfg.IngestGen)
+	}
 	if !cert.Pub.Equal(cfg.IngestKey.Public()) {
 		return nil, fmt.Errorf("%w: the ingest key does not match ingest-%d.cert", ErrConfig, cfg.IngestGen)
 	}

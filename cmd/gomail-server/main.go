@@ -334,7 +334,16 @@ const adminKeyMismatch = "der Admin-Schlüssel passt nicht zu admin-<gen>.cert"
 // of generation g-1 (translog doc.go "Validity rules", "Pin"); never from
 // the data directory alone. It is the derivation of client/read.go
 // identityKey.
+//
+// It returns an Ed25519 key, with which "address add" checks the Ed25519
+// certificate of its admin key. A hybrid identity (ids of a hybrid pin)
+// is refused (keys.ErrForm): its Ed25519 part alone must never verify
+// anything (3.5 rule 8). Until the hybrid delivery (P4) the server
+// refuses every hybrid pin anyway (readPinFile, errHybridPin).
 func identityKey(tl translog.Log, ids []translog.Identity, gen uint32) (ed25519.PublicKey, error) {
+	if len(ids) > 0 && ids[len(ids)-1].PubMLDSA != nil {
+		return nil, fmt.Errorf("%w: hybrid platform identity", keys.ErrForm)
+	}
 	if k, ok := translog.IdentityKey(ids, gen); ok {
 		return k, nil
 	}
@@ -376,7 +385,18 @@ func checkDevPin(pin *store.PlatformPin) error {
 	return nil
 }
 
-// readPinFile reads and decodes a pin file (readRegular, store.MaxPinFile).
+// errHybridPin refuses a hybrid pin (field 9, version 1.5). Every
+// command that reads a pin reads it with readPinFile (init, serve,
+// address add, log repair; invite create reads none), and until the
+// server delivers and signs in hybrid form (P4) each of them refuses a
+// hybrid pin here, by the form of the pin, not by a key file or a
+// certificate (PLAN 17 "Umsetzung", Entwurf Vorgabe 4).
+var errHybridPin = errors.New("der Pin ist hybrid (ML-DSA-Schlüssel, Version 1.5); gomail-server nimmt einen hybriden Pin noch nicht an")
+
+// readPinFile reads and decodes a pin file (readRegular, store.MaxPinFile:
+// the read limit of either form; store.DecodePlatformPin refuses a pin
+// without ML-DSA keys above store.MaxPinFileEd25519). A hybrid pin is
+// refused (errHybridPin).
 func readPinFile(path string) (*store.PlatformPin, error) {
 	data, err := readRegular(path, store.MaxPinFile)
 	if err != nil {
@@ -385,6 +405,9 @@ func readPinFile(path string) (*store.PlatformPin, error) {
 	pin, err := store.DecodePlatformPin(data)
 	if err != nil {
 		return nil, fmt.Errorf("Pin: %w", err)
+	}
+	if pin.IsHybrid() {
+		return nil, fmt.Errorf("Pin: %w", errHybridPin)
 	}
 	return pin, nil
 }
@@ -425,8 +448,17 @@ func readRegular(path string, max int64) ([]byte, error) {
 	return data, nil
 }
 
+// errWitnessForm stops the server when platform/witnesses.rec does not
+// have the form of the pin (hybrid or not; 2.7 "Alle Zeugen eines Logs
+// haben die Form des Pins", Entwurf 2.10 "Eine Form je Log"). A
+// difference in the members alone stays a warning.
+var errWitnessForm = errors.New("platform/witnesses.rec hat nicht die Form des Pins (hybride und nicht hybride Zeugen gemischt)")
+
 // readWitnesses reads platform/witnesses.rec, the server's working copy
-// of the witnesses, and reports whether it differs from the pin.
+// of the witnesses, and reports whether it differs from the pin: a
+// witness counts as the same only with its name and both parts of its
+// key (witness.Key.Same), so a list that differs only in an ML-DSA key
+// differs. A list whose form is not that of the pin is errWitnessForm.
 func readWitnesses(st *store.Store, pin *store.PlatformPin) (*witness.Witnesses, bool, error) {
 	data, err := st.ReadPlatformFile("witnesses.rec")
 	if err != nil {
@@ -436,11 +468,14 @@ func readWitnesses(st *store.Store, pin *store.PlatformPin) (*witness.Witnesses,
 	if err != nil {
 		return nil, false, err
 	}
+	if w.IsHybrid() != pin.IsHybrid() {
+		return nil, false, errWitnessForm
+	}
 	same := w.Min == pin.MinWitnesses && len(w.List) == len(pin.Witnesses)
 	for _, k := range w.List {
 		found := false
 		for _, p := range pin.Witnesses {
-			found = found || (p.Name == k.Name && p.Pub.Equal(k.Pub))
+			found = found || k.Same(witness.Key{Name: p.Name, Pub: p.Pub, PubMLDSA: p.PubMLDSA})
 		}
 		same = same && found
 	}
@@ -638,8 +673,15 @@ var logListenHook func(lln net.Listener)
 // ids, revocation list rev) and the log
 // side of the server (task 11) and returns the log signer of key. A
 // development pin reaches it only in a build with the development
-// ceremony, which warns.
+// ceremony, which warns. The log signer and verifier are those of the
+// Ed25519 key: a hybrid pin, whose heads are signed in hybrid form
+// (translog.NewHybridLogSigner), is refused here as in readPinFile
+// (errHybridPin) until P4. platform/witnesses.rec must have the form
+// of the pin (errWitnessForm, readWitnesses).
 func openLogSide(st *store.Store, pin *store.PlatformPin, ids []translog.Identity, rev []translog.Revoked, key ed25519.PrivateKey, interval time.Duration, logger *slog.Logger) (translog.Operator, *loghttp.Server, note.Signer, error) {
+	if pin.IsHybrid() {
+		return nil, nil, nil, errHybridPin
+	}
 	if pin.Dev {
 		logger.Warn("development pin (gomail-ceremony init --dev)")
 	}
