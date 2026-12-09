@@ -44,9 +44,15 @@ Einzige Ausnahme: `recovery-pub` ohne Feld 4 wird ab P3 abgelehnt, und `Recovery
 9. **Restpunkt P3/P3b (Rev-57-1 N4):** Die Sperre gegen hybride Unterzeichner in `User.Verify` und `Epoch.VerifySignature` testest du ausdrücklich.
 10. **Kettentests:** S1 → S2 → S1 wird abgelehnt, auch über verworfene Epochen. `store/epoch_test.go:72` und der Kommentar `:403-404` ändern sich (4.2 P3).
 
+11. **Restpunkte aus Prüfung 58 (nur Tests in `envelope`):**
+    - 58-2 N1 (niedrig): In `internal/envelope/suite2_test.go` (`TestSuite2TrailerLimit`) den Fall „Suite 1, Trailer genau 1.024 Byte Müll“ → `ErrTrailer` ergänzen; dazu 1.023/1.025 als Rand, falls noch nicht da.
+    - 58-2 H1: Test „Suite 3 mit kaputtem Kopf“ → `ErrSuite`.
+    - Mutante R21 (Grenze S1 = 1.023) wird damit rot.
+12. **Restpunkt `CheckSuiteTransition`** (siehe `50-restpunkte.md`, Impl-58): unbekannte Suite (z. B. 1 → 3) ablehnen oder begründen, warum jeder Aufrufer sie schon abfängt; Test.
+
 ## Grenzen
 
-- Dateien: die aus Entwurf 4, Zeile P3, also `internal/store/{epoch,records,recovery,user,store,accept,checkpoint,chain}.go` mit Tests, `internal/client/recovery.go` (nur `RecoveryKeygen`) und `recovery_test.go`, dazu rein mechanische Anpassungen von Aufrufern. Jede andere Änderung am Verhalten außerhalb von `store` ist ein Halt.
+- Dateien: die aus Entwurf 4, Zeile P3, also `internal/store/{epoch,records,recovery,user,store,accept,checkpoint,chain}.go` mit Tests, `internal/client/recovery.go` (nur `RecoveryKeygen`) und `recovery_test.go`, dazu rein mechanische Anpassungen von Aufrufern, `internal/envelope/suite2_test.go` (Punkt 11) und, nur für Punkt 12, `internal/envelope/envelope.go` (`CheckSuiteTransition`) mit Test. Jede andere Änderung am Verhalten außerhalb von `store` ist ein Halt.
 - **Nicht in P3:** Pin (`platform-pin`, `MaxPinFile`), Prüfindex und `admit*` (alles P3b); `ingest` (P4); Client-Abläufe außer `RecoveryKeygen` (P5/P7b).
 - Formate, Labels und Prüfregeln nur nach PLAN 1.5. Bei Unklarheit `TODO(ask)` und halten.
 - Die Vektoren aus Phase 0 und die neuen Vektoren aus P1/P2 bleiben byte-gleich.
